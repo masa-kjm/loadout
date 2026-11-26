@@ -11,12 +11,12 @@ The [CLI](cli.md) specification owns shared help, configuration-selection, outpu
 
 ## Read-Only Invariants
 
-Every command in this specification MUST leave the target tree, source store, portable configuration, runtime configuration, state directory, and operation record unchanged.
+Inspection commands themselves MUST leave the target tree, source store, portable configuration, state directory, and operation record unchanged. `status` may update only machine-local runtime configuration when the user explicitly chooses permanent task-observe approval; all other inspection commands leave it unchanged. An approved task observe is an author-defined process whose external effects Loadout cannot guarantee absent.
 It MUST NOT:
 
 - acquire the exclusive apply lock;
 - recover, close, amend, delete, or write an active operation;
-- create a state directory, lock file, operation record, temporary entry, or target parent;
+- create a state directory, lock file, operation record, state or target temporary entry, or target parent;
 - invoke the planner, preflight, executor, or authoring workflow; or
 - infer ownership, adoption, or an executable action from a declaration, target path, source path, or matching link.
 
@@ -26,7 +26,7 @@ They MUST NOT parse raw YAML, normalize a path, or inspect a target through a se
 ## Command Surface
 
 ```text
-loadout status [--config <path>] [<profile-id>]
+loadout status [--config <path>] [<profile-id>] [--allow-observe]
 
 loadout profile list [--config <path>]
 loadout profile show [--config <path>] <profile-id>
@@ -78,7 +78,7 @@ They do not invoke any other source check that is required only for a later file
 
 `resource list` reports resources in lexicographic fully qualified resource-ID order.
 `resource show` reports one exact fully qualified resource ID from the selected Resolved Desired set.
-The output identifies the root profile and the resource's fully qualified identity, type, resolved source path, resolved target path, and operation. It also identifies the effective phase or absence of one; its source as the resource declaration or the winning include-alias path; and normalized direct dependencies with their declaration sources. Source locations use stable profile ID, include-alias path, and resource ID, never YAML position or include order as identity. These are Desired facts and do not establish ownership.
+The output identifies the root profile and the resource's fully qualified identity, type, and applicable type-specific fields. File resources report resolved source path, target path, and operation; tasks have no target path and report their normalized execution definition without implying ownership. It also identifies the effective phase or absence of one; its source as the resource declaration or the winning include-alias path; and normalized direct dependencies with their declaration sources. Source locations use stable profile ID, include-alias path, and resource ID, never YAML position or include order as identity. These are Desired facts and do not establish ownership.
 
 ### Known Resources
 
@@ -86,7 +86,7 @@ With `--known`, `resource list` and `resource show` read only the validated stat
 They do not select or read portable configuration, a profile, a store, a source entry, or a target.
 They validate the complete state document, including an active operation when present, but do not report it or make a decision from it.
 `resource list --known` reports Known resources in lexicographic fully qualified resource-ID order.
-`resource show --known` reports one exact Known resource identity and its recorded type-specific ownership facts.
+`resource show --known` reports one exact Known resource identity and its recorded type-specific facts. File effects include ownership evidence; task Known records do not prove exclusive ownership.
 
 An absent state file is an empty Known set, as specified in [State and Recovery](state-and-recovery.md).
 An unsupported, malformed, unreadable, or invariant-violating state document is an error; the command MUST NOT rewrite, migrate, or otherwise repair it.
@@ -103,7 +103,8 @@ If state cannot be read and validated, `status` MUST fail without inspecting a t
 If state is valid but selected-declaration loading or resolution fails, `status` MUST report the active operation when one exists, report that Desired state is unavailable, return the applicable failure status, and MUST NOT inspect a target.
 
 When both Desired and Known state are available, `status` compares the union of their fully qualified resource IDs in lexicographic order.
-For every Known resource it performs the effect-specific no-follow target and parent observation required by [File Links](file-link.md), [File Copies](file-copy.md), or [Directory Links](directory-link.md), using that record's ownership evidence.
+For every file Known resource it performs the effect-specific no-follow target and parent observation required by [File Links](file-link.md), [File Copies](file-copy.md), or [Directory Links](directory-link.md), using that record's ownership evidence.
+For a task Known record it uses approved old observe and its recorded environment configuration ID and reports the typed result; it does not infer external-effect ownership from `satisfied`. For a Desired task it uses approved new observe. An unapproved observe is `unobserved` and is not launched. Multiple unapproved observes are listed before a single permission choice, as specified in [Tasks](task.md#command-and-outcome-boundaries). `status` neither executes apply/remove nor recovers the active operation.
 For every Desired-only resource it performs the corresponding observation using the resolved desired effect.
 An observation is informational only and does not prove ownership for a Desired-only resource.
 
@@ -136,7 +137,7 @@ When all required reads and observations complete, inspection commands return st
 
 Invalid arguments, an unknown requested ID, invalid declaration input, unsupported configuration or profile schema, unsupported state schema version, declaration-resolution failure, or an unavailable required default profile return status `2`.
 Unreadable state or configuration files, malformed JSON, state invariant or unknown-field failures, and unrecoverable filesystem-observation failures return status `1`.
-The command MUST perform no mutation for either outcome.
+The command MUST perform no state, target, or store mutation for either outcome. A previously confirmed permanent task-observe approval may already have updated only the machine-local runtime file.
 
 An unsafe parent or unexpected target entry that the no-follow inspector can classify is a reported observation, not an I/O failure.
 If an observation cannot be established because of an I/O failure, the report identifies that resource as unavailable and returns status `1` after reporting any independently completed observations.
@@ -148,6 +149,6 @@ Inspection does not provide configuration editing, state repair, operation recov
 ## Schema Gate
 
 Before an inspection command observes a target, it validates every profile or state document in that command's read set against the [Current Profile Schema](profiles.md#current-profile-schema) and [Current State Schema](state-and-recovery.md#current-state-schema).
-A schema-5, earlier, or unknown profile/state document returns status `2` and prevents target observation; malformed state contents return status `1` and likewise prevent target observation.
+A schema-6 or earlier, or unknown profile/state document returns status `2` and prevents target or task observation; malformed state contents return status `1` and likewise prevent observation.
 Both outcomes preserve the target tree, state file, and active operation.
 In particular, `status` and Known-resource inspection do not inspect or adopt a target recorded by an older state file, and they do not recover its active operation. Inspection reports canonical resolved phase/dependency facts and durable operation graph/skip facts only as read-only data; it neither creates a plan nor interprets a dependency relation as ownership evidence.

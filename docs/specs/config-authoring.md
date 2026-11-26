@@ -75,8 +75,8 @@ Declining or omitting required confirmation returns status 2 without a new write
 
 ## Runtime Selection Write
 
-If the runtime loadout.yaml is absent, config use may create its parent directory and a complete version-1 runtime configuration containing only schema_version and config_path.
-If it exists, it must be a regular non-symlink file with a safe parent path and a valid version-1 runtime configuration.
+If the runtime loadout.yaml is absent, config use may create its parent directory and a complete schema-2 runtime configuration containing `schema_version` and `config_path` with an empty approval list.
+If it exists, it must be a regular non-symlink file with a safe parent path and a valid schema-1 or schema-2 runtime configuration. `config use` writes schema 2, preserves every existing `task_observe_approvals` triple, and changes only `config_path`; schema 1 has no approvals to preserve.
 config use rejects another entry kind, an unsafe parent, an unsupported schema, or an invalid existing document without mutation.
 
 The selected path is stored in normalized absolute form.

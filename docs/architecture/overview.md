@@ -17,6 +17,10 @@ Profiles may additionally declare stable stages and direct prerequisites between
 
 The current contract does not expose an external resource-plugin API.
 
+## Current Task Extension
+
+The current contract also admits [tasks](../specs/task.md) alongside file effects. A task observes and changes an author-defined external effect through explicit processes, with no managed target path or exclusive ownership proof. An approved observation can have external effects, and an explicit permanent approval choice can update machine-local runtime configuration. The responsibility boundaries below apply to task actions with these task-specific exceptions.
+
 ## System Model
 
 The architecture separates declarations, past confirmed effects, and current observations.
@@ -70,13 +74,13 @@ It contains no YAML syntax, store ID, home-directory shorthand, relative path, p
 
 ### Known
 
-Known state is the durable record of resource effects that Loadout has successfully verified and committed.
-It records enough applied facts to prove ownership before a later destructive operation and the Applied Lifecycle Topology actually committed by verified actions.
-Known state is evidence of a past operation, not proof that the current filesystem still has the expected entry.
+Known state is the durable record of resource effects Loadout has successfully verified and committed or a task effect explicitly resolved by the user.
+File-effect Known records applied facts needed for later ownership checks; task Known records the old execution and observation materials without proving exclusive external-effect ownership. Applied Lifecycle Topology retains only committed action facts.
+Known state is evidence of a past operation or manual task resolution, not proof that the current environment still has the expected effect.
 
 ### Actual
 
-Actual state is the current observation of a resource target and its relevant parents.
+Actual state is the current observation of a file resource target and its relevant parents, or the typed result of an approved task observation.
 For a file-link resource it distinguishes the expected link from other links and entries; for a file-copy resource it distinguishes a regular file whose bytes match the recorded ownership fingerprint from another regular file, other entries, and unsafe paths; and for a directory-link resource it distinguishes the typed expected directory symbolic link from unmanaged links, file links, junctions, reparse points, other entries, and unsafe paths.
 Actual state is not persisted as an assertion of ownership.
 
@@ -89,7 +93,7 @@ Conflicts are diagnostics that make a plan non-executable; they are not executab
 ### Resource Execution Plan
 
 A Resource Execution Plan is the executor-ready payload for one planned action.
-It identifies the resolved target, the expected precondition, the required post-condition, and the state update and topology delta that become eligible only after successful verification.
+It identifies any resolved target, the expected precondition, the required post-condition, and the state update and topology delta that become eligible only after action-specific success verification.
 
 ## Lifecycle Flow
 
@@ -108,7 +112,7 @@ The planner does not read the filesystem, access stores, mutate state, invoke co
 Apply acquires the state lock before it observes mutable state for execution.
 It resolves and validates the selected profile, obtains Known and Actual state, creates a fresh plan, runs preflight checks, records operation progress, executes the plan, verifies each result, and commits verified Known state.
 
-The executor rechecks safety-sensitive filesystem preconditions immediately before mutation because the filesystem may have changed after planning.
+The executor rechecks safety-sensitive file preconditions or task execution inputs immediately before mutation or launch because the environment may have changed after planning.
 If a recheck fails, the executor aborts the action; it does not reinterpret the action or select a replacement action.
 
 ### Determinism
@@ -122,13 +126,13 @@ Apply is sequential in v0.8.0. The planner first classifies lifecycle actions, t
 | Command adapter | Parse command input, invoke or coordinate the application workflow, request confirmation, render diagnostics and reports, and choose exit status. |
 | Configuration loader | Locate and parse machine-local configuration and portable profiles. |
 | Resolver and validator | Compose profiles, bind paths and stores, normalize declarations, and reject invalid desired state. |
-| Actual state inspector | Observe managed targets and safety-relevant filesystem facts without mutation. |
+| Actual state inspector | Observe managed file targets and safety-relevant filesystem facts, and run only approved task observations. |
 | Planner | Classify Resolved Desired, Known, and Actual state into a deterministic Plan. |
 | Executor | Perform planned actions, recheck immediate mutation safety, and verify post-conditions. |
 | State repository | Own the state lock, operation records, durable Known state, and atomic commits. |
 | Migration facade | Register private adjacent-generation routes, plan the complete mixed inventory, prove compatibility, bind and compare the confirmed snapshot, and sequence separate internal state and profile migration responsibilities; expose only request, presentation, and outcome data to the command adapter. |
 | Filesystem implementation | Perform platform-specific filesystem observation and mutation behind the executor's contract. |
-| Inspection query | Assemble typed read-only reports from declarations, Resolved Desired, Known state, and Actual observations without making a lifecycle decision. |
+| Inspection query | Assemble typed reports from declarations, Resolved Desired, Known state, and Actual observations without making a lifecycle decision; task approval is handled at the command boundary. |
 
 ## Resource-Type Evolution
 

@@ -28,10 +28,10 @@ On success, `init` creates this complete directory tree:
 ```
 
 The generated `config.yaml` is a version-2 environment configuration that selects `base`, discovers `./profiles`, and declares the current directory as the `native` local store through `properties.path: ..`.
-The generated `base.yaml` is a version-5 profile with ID `base` and an empty resource set.
+The generated `base.yaml` is a schema-7 profile with ID `base` and an empty resource set.
 
 The bundle contains Loadout control metadata.
-Native source assets remain outside `.loadout` and Loadout lifecycle commands MUST NOT create, edit, remove, or otherwise mutate control files.
+Native source assets remain outside `.loadout` and Loadout lifecycle commands MUST NOT create, edit, remove, or otherwise mutate portable control files.
 `init` is the narrow authoring exception: it creates only a previously absent initial bundle and never edits an existing control file.
 
 The generated configuration is not automatically selected.

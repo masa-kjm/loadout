@@ -24,17 +24,22 @@ The state directory is owned by Loadout and is not configurable by an environmen
 It selects the portable environment configuration and must not contain resources, profiles, or state.
 
 ```yaml
-schema_version: 1
+schema_version: 2
 config_path: /home/example/dotfiles/loadout/config.yaml
+task_observe_approvals: []
 ```
 
-`schema_version` is REQUIRED and must be `1`.
+`schema_version` is REQUIRED and must be `2` for new runtime writes. A schema-1 runtime file remains readable with no task observation approvals; it is never upgraded implicitly.
 `config_path` is optional.
 When omitted, Loadout uses the default portable environment configuration file.
 
 The path is resolved relative to the directory containing `loadout.yaml` when it is relative.
 An absolute path and a home-relative path beginning with `~/` are also allowed.
 Unknown fields are errors.
+
+Schema 2 adds optional `task_observe_approvals`, defaulting to an empty array. Each closed entry has `environment_config` (the normalized absolute selected portable configuration path), fully qualified `resource_id`, and `observe_hash` in canonical `sha256:<lowercase-hex>` form. Duplicate triples and unknown fields are invalid. Approvals are machine-local and are never stored in portable `config.yaml`. The exact approval and observation contract is [Tasks](task.md#hashes-and-observation).
+
+Among task-observation commands, only an explicit interactive choice to allow the listed observations permanently may create or update `loadout.yaml`. `config use` has its separate explicit runtime-selection write contract in [Configuration Authoring](config-authoring.md#runtime-selection-write). A permanent-approval update preserves `config_path` and existing approvals, deduplicates additions, safely rechecks the destination, and publishes atomically from the same directory before the observations run. If the runtime parent is absent, its creation follows the no-follow component and failure-retention rules in [Runtime Parent Creation](config-authoring.md#runtime-parent-creation). It upgrades schema 1 to 2, or creates schema 2 with omitted `config_path` if absent. Publication failure preserves the previous file, prevents those observations, and reports runtime failure. Denial, one-time permission, and `--allow-observe` do not write runtime configuration. To revoke saved permission, locate the file with `loadout config path --system` and remove only the selected triple or set `task_observe_approvals: []`; keep schema 2 and `config_path`. Loadout does not prune old approvals.
 
 ## Environment Configuration
 

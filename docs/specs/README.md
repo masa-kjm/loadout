@@ -11,10 +11,11 @@ These documents own the current version observable contracts. [Architecture](../
 | File symbolic links and shared target-path safety | [File Links](file-link.md) |
 | Regular-file copies and content ownership | [File Copies](file-copy.md) |
 | Directory symbolic links | [Directory Links](directory-link.md) |
+| Local task declarations, observation, planning, execution, and manual resolution | [Tasks](task.md) |
 | Desired/Known/Actual planning, preflight, apply, ordering | [Lifecycle](lifecycle.md) |
 | Durable state, operation records, locking, recovery | [State and Recovery: read by task](state-and-recovery.md#read-by-task) |
 | Command syntax, confirmation, exit statuses | [CLI](cli.md) |
-| Explicit managed-document schema-3-to-4-to-5-to-6 conversion | [Migration](migration.md) |
+| Explicit managed-document schema-3-to-4-to-5-to-6-to-7 conversion | [Migration](migration.md) |
 | Initial portable bundle creation | [Initialization](init.md) |
 | Configuration inspection and editing | [Configuration Authoring](config-authoring.md) |
 | Read-only status and resource/profile queries | [Inspection](inspection.md) |

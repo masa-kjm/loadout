@@ -11,9 +11,9 @@ They apply to every implementation, including tests, authoring commands, inspect
 | --- | --- | --- |
 | Command parsing, confirmation, formatting, and exit status | Command adapter | Reimplement lifecycle, ownership, filesystem policy, or migration eligibility/publication decisions. |
 | Declaration parsing, typed parameter binding, instance composition, path binding, effective phase membership, direct-dependency normalization, diagnostic provenance, and semantic validation | Resolver and validator | Inspect target state, mutate the filesystem, write state, or decode a legacy migration DTO. |
-| Target and parent observation | Actual state inspector | Change the filesystem or treat an observation as durable ownership. |
+| Target and parent observation, and approved task process observation | Actual state inspector | Treat an observation as durable ownership or decide approval storage. |
 | Desired/Known/Actual classification, action selection, compact phase reachability, recorded-order conflict proof, conservative rebuild set, and topology authority selection | Planner | Perform I/O, mutate state, invoke commands, or print. |
-| Immediate precondition recheck, mutation, and post-condition verification | Executor | Create an unplanned action or reclassify an action after planning. |
+| Immediate precondition recheck, filesystem mutation or recorded task launch, and post-condition verification | Executor | Create an unplanned action or reclassify an action after planning. |
 | State lock, operation progress, Known state, and atomic commit | State repository | Delegate authoritative state writes to command or resource code. |
 | Older-generation parsing, route registration, complete-inventory validation, compatibility proof, representable conversion, confirmed-snapshot comparison, and migration-only publication decisions | Migration facade, separate internal state/profile responsibilities, and private adjacent-generation routes | Be imported or invoked by normal declaration, state, resolver, planner, executor, or inspection paths. |
 | Platform-specific path and filesystem primitives | Filesystem implementation | Decide ownership, desired state, or user-visible policy. |
@@ -51,6 +51,7 @@ Any missing proof, wrong link, regular file, directory, unsafe target-parent pat
 The executor must reject that observed condition before the next mutation step. The [external filesystem concurrency contract](../specs/file-link.md#external-filesystem-concurrency) limits this protection: a later substituted unmanaged entry can be removed or replaced, and post-observations may be indistinguishable from success.
 
 The [File Links](../specs/file-link.md) and [File Copies](../specs/file-copy.md) specifications define effect-specific ownership and mutation proof.
+Tasks use an author-backed command contract instead of file-effect ownership proof. Their Known records and `satisfied` observations do not prove exclusive ownership or external-effect absence. [Tasks](../specs/task.md) defines their approval, repeatability, removal, and uncertainty rules; Loadout does not isolate task commands or roll back their effects.
 
 Loadout has no forceful takeover of an unmanaged target.
 Explicit transfer-of-ownership behavior, if ever introduced, requires its own specification and confirmation contract.
@@ -65,7 +66,7 @@ A lexical path check is not containment proof.
 The detailed algorithms and supported platform behavior belong to the file-link specification.
 
 The executor must address only the resolved target and exact recorded temporary named by the action. This addressing constraint does not promise protection against external substitution or parent movement after the last recheck.
-It must not write to Loadout control files, state files, lock files, profiles, or store contents as a side effect of materializing a resource.
+Loadout's file-resource executor must not write to Loadout control files, state files, lock files, profiles, or store contents as a side effect of materializing a resource. Task commands are author-defined processes and may have effects outside this control; the task author bears responsibility for their behavior.
 
 ## Authoring Boundary
 
@@ -84,10 +85,10 @@ The command adapter obtains facade presentation, invokes facade execution once a
 It must not parse a legacy document, discover an inventory, decide profile/state eligibility, inspect an active operation, compare inventory snapshots, acquire a state lock, construct a conversion candidate, or publish a document.
 The migration facade is the only migration capability visible outside its private module; its request, presentation, and outcome values are data-only and cannot carry a legacy DTO, parsed document, inventory iterator, conversion candidate, lock or transaction guard, path handle, writer, or publication capability.
 Each supported adjacent-generation route is a private named unit beneath that boundary.
-Generation 3→4, 4→5, and 5→6 routes contain their legacy DTOs, parsing, validation, conversion, and route-specific tests, and the facade is their sole stable edge.
+Generation 3→4, 4→5, 5→6, and 6→7 routes contain their legacy DTOs, parsing, validation, conversion, and route-specific tests, and the facade is their sole stable edge.
 Adding a generation requires state and profile routes with explicit facade registration; retiring a route removes both its registration and unit after its documented support window.
 An unsupported route fails at facade selection, and neither route addition nor retirement creates a normal compatibility reader or exposes route-private APIs.
-All lifecycle commands, resource implementations, and the state repository remain forbidden from writing Loadout control files.
+All lifecycle commands, resource implementations, and the state repository remain forbidden from writing portable Loadout control files. The explicit task-observe approval writer alone may atomically create or update machine-local `loadout.yaml` after a permanent-permission choice; this is not a resource effect or state-repository write.
 
 ## Inspection Boundary
 
@@ -98,7 +99,7 @@ They must not create an alternative parser, path normalization rule, ownership m
 `status` may compare a selected Resolved Desired set, Known state, and Actual observations, but it does not produce a Plan or select an action.
 Desired and Known records associate only through their fully qualified resource ID and recorded typed definition facts; a shared target path, matching link, or matching source path never establishes ownership or adoption.
 
-Inspection commands MUST NOT acquire the apply lock; reconcile, close, or modify an active operation; create a state directory, operation record, temporary entry, or target parent; write configuration or state; or mutate a source, store, or target.
+Inspection commands MUST NOT acquire the apply lock; reconcile, close, or modify an active operation; create a state directory, operation record, state or target temporary entry, or target parent; write state or portable configuration; or mutate a source, store, or target. `status` and `diff` may use the explicit task-observe approval writer for machine-local runtime configuration and its safe parent only. An approved observe process may have author-controlled effects, distinct from Loadout's own writes.
 An active operation is reportable state for the commands whose contract reads it, including `status` and `diff`.
 Reporting it does not authorize recovery.
 
@@ -108,6 +109,7 @@ The state repository is the only authority that writes durable Known state.
 The executor must not make a successful mutation appear managed until its post-condition has been verified.
 
 Apply records the complete operation graph and durable progress before a resource mutation and commits Known state only after verification. If execution stops, a resource without a confirmed post-condition is uncertain rather than successful. It records dependency skips only for actions reachable from an unsatisfied or non-success terminal predecessor, and global-abort skips for all other unstarted actions. Recovery classifies the durable operation only from its recorded facts and required current observations. A later apply recovers first and creates a fresh plan; it does not resume, reinterpret, or derive old ordering from changed declarations.
+For task actions, ordinary apply collects required observe permission before old-operation recovery. A durable verified outcome needing no new observation may commit without new permission. Task launch attempt and verified outcome are separate durable facts; a lost exit result is not reconstructed from a later observation. Manual task resolution is a state-repository update from an explicit user judgment, not an executor success or general state repair.
 
 Loadout does not promise rollback of already verified resource actions.
 Failure cleanup must not remove user-visible artifacts other than Loadout's own temporary files.
@@ -129,7 +131,7 @@ Only the command adapter formats them for a terminal or maps them to an exit sta
 A blocking diagnostic prevents the next mutation. Whole-Plan preflight rejection prevents new operation creation and new target mutation, but does not undo prior recovery effects. A failed execution recheck after an earlier step or action preserves those effects for classification rather than claiming the whole apply made no mutation.
 An error after a mutation is reported together with the durable operation status needed for a later recovery attempt.
 
-If a dry-run mode is exposed, it must not create directories, acquire a mutating lock, write state, write operation records, create temporary files in managed paths, or otherwise mutate persistent or managed state.
+If a dry-run mode is exposed, it must not create state directories, acquire a mutating lock, write state, write operation records, create temporary files in managed paths, or mutate resource targets or stores. An explicit permanent task-observe approval may update only machine-local runtime configuration before approved observation.
 
 ## Extension Boundary
 

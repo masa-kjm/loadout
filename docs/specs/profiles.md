@@ -3,7 +3,7 @@
 ## Scope
 
 This specification defines current profile files, typed parameters, named-instance composition, resource declarations, orchestration declarations, and static validation.
-The `file` resource supports file `link`, `copy`, and directory `link`; see [File Links](file-link.md), [File Copies](file-copy.md), and [Directory Links](directory-link.md) for runtime behavior.
+The `file` resource supports file `link`, `copy`, and directory `link`; see [File Links](file-link.md), [File Copies](file-copy.md), and [Directory Links](directory-link.md) for runtime behavior. [Tasks](task.md) defines the `task` resource.
 
 ## Identifiers
 
@@ -28,7 +28,7 @@ The selected root instance is named by its profile ID.
 One profile file defines one profile.
 
 ```yaml
-schema_version: 6
+schema_version: 7
 id: workstation
 includes:
   - id: base
@@ -50,9 +50,9 @@ Unknown fields are errors at every object level.
 
 `resources` is an object keyed by resource ID.
 The resource value MUST contain `type` and `properties`.
-The only current type is `file`.
-Its accepted `kind` and `operation` pairs are defined in [Current Profile Schema](#current-profile-schema) and its effect-specific properties are defined by [File Links](file-link.md), [File Copies](file-copy.md), and [Directory Links](directory-link.md).
-Every normal profile reader rejects a schema version other than `6` before it resolves a source, observes a target, creates a plan, recovers an operation, or writes state.
+The current types are `file` and `task`.
+The accepted `file` `kind` and `operation` pairs are defined in [Current Profile Schema](#current-profile-schema), and its effect-specific properties are defined by [File Links](file-link.md), [File Copies](file-copy.md), and [Directory Links](directory-link.md). Task properties are defined by [Tasks](task.md#declaration-and-resolution).
+Every normal profile reader rejects a schema version other than `7` before it resolves a source, observes a target or task, creates a plan, recovers an operation, or writes state.
 
 ## Parameters and References
 
@@ -75,7 +75,7 @@ Only a complete permitted resource-property value or a complete include binding 
 
 No partial string, additional reference field, nested reference, list-element reference, or other reference location is valid.
 The initial property contract permits a reference in `properties.kind`, `properties.operation`, `properties.target`, and `properties.source.path` only where that property's literal contract permits the same whole YAML value.
-After substitution, existing resource validation owns property type, closed-enum, path normalization, containment, store, source-kind, and target validation.
+After substitution, type-specific resource validation owns property types, closed values, path normalization, containment, store and source-kind checks, and any file target validation.
 A list substituted into a property that does not accept a list is invalid.
 
 ## Includes
@@ -105,7 +105,7 @@ A different definition or binding for the same `as` is invalid.
 
 Include order does not give one resource permission to override another resource.
 It is used only to make profile resolution and diagnostics deterministic; it is not an execution-order control.
-Profile composition is a set of fully qualified resources; two different resources targeting the same normalized target are a conflict.
+Profile composition is a set of fully qualified resources; two different file resources targeting the same normalized target are a conflict. Task effect-key collisions follow [Tasks](task.md#planning) and do not replace file target-path checks.
 
 ## Resolution and Validation
 
@@ -116,10 +116,10 @@ Before a planner receives it, the resolver MUST:
 2. Reject duplicate profile IDs and invalid identifiers.
 3. Resolve includes and reject cycles or missing include IDs.
 4. Substitute every permitted whole-value reference in its defining instance scope.
-5. Resolve each store reference and resource-local source path.
-6. Normalize every resource to its fully qualified ID and resolved paths.
+5. Resolve each applicable store reference and resource-local source path, including task scripts and helpers.
+6. Normalize every resource to its fully qualified ID and its type-specific resolved paths; tasks have no target path.
 7. Resolve effective phases and direct dependencies against the selected include graph and reject invalid references, cycles, and inconsistent repeated-instance membership.
-8. Validate the resulting resource declaration and reject duplicate targets after platform-aware normalization.
+8. Validate each type-specific resource declaration and reject duplicate file targets after platform-aware normalization.
 9. Produce deterministic resource ordering by fully qualified resource ID.
 
 The resolver MUST NOT read a target, write a file, acquire the state lock, or update state.
@@ -137,7 +137,7 @@ At minimum, it rejects:
 - a missing store or invalid store root;
 - an invalid resource-local source path;
 - an unsupported file-resource property;
-- a target collision in the resolved desired set; and
+- a file-target collision in the resolved desired set; and
 - a default profile that does not exist.
 
 Validation may inspect the existence and entry kind of a local-store source.
@@ -152,11 +152,11 @@ The lifecycle specification determines whether that change creates, replaces, re
 ## Current Profile Schema
 
 This section defines the profile schema for every normal lifecycle, validation, dry-run, and inspection command that reads a profile.
-A current profile has `schema_version: 6`; every earlier version and every unknown future version are invalid.
+A current profile has `schema_version: 7`; every earlier version and every unknown future version are invalid.
 Loadout rejects that version mismatch before it resolves a store source, normalizes a target, observes a target, creates a plan, recovers an operation, or writes state.
 
 The profile object, include objects, resource envelope, and resource `properties` objects reject unknown fields at every level.
-`type` remains exactly `file`.
+`type` is exactly `file` or `task`. The file property pairs remain:
 The accepted `(properties.kind, properties.operation)` pairs are exactly:
 
 | `kind` | `operation` | Resolved effect |
@@ -167,9 +167,10 @@ The accepted `(properties.kind, properties.operation)` pairs are exactly:
 
 `directory` with `copy`, and every other pair, are invalid.
 The `directory_link` declaration and resolution rules are defined by [Directory Links](directory-link.md).
+The closed task declaration, execution forms, validation, and hash inputs are defined by [Tasks](task.md#declaration-and-resolution). Tasks have no target path; they retain the same resource identity, composition, effective phase, and dependency rules below. Task effect-key collision checks do not replace file target-path collision checks.
 
 Normal commands do not decode an older profile for conversion or provide an implicit migration path.
-The explicit schema-3-to-4-to-5-to-6 authoring operation is defined by [Migration](migration.md).
+The explicit schema-3-to-4-to-5-to-6-to-7 authoring operation is defined by [Migration](migration.md).
 An invalid version is a validation diagnostic, not an input from which a target or existing effect may be inspected or adopted.
 
 ## Schema-6 Orchestration

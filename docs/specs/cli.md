@@ -74,7 +74,7 @@ loadout migrate --config <path> [--to-schema <N>] [--yes]
 ```
 
 This single explicit authoring command migrates state and profiles together.
-`--to-schema` selects managed-document generation 4, 5, or 6 and defaults to the binary's latest generation, 6.
+`--to-schema` selects managed-document generation 4, 5, 6, or 7 and defaults to the binary's latest generation, 7.
 It does not select a release version or change runtime or environment configuration schemas.
 The former `migrate state` and `migrate profiles` forms are argument errors that identify the new syntax and change no document.
 Before confirmation it presents all discovered documents, their current and target generations, routes or no-change status, the write set, and whether normal commands can use the completed inventory.
@@ -92,15 +92,16 @@ Without a profile ID, it validates the environment configuration's required `def
 
 The command performs parsing, resolution, and static validation.
 It may inspect configuration files and store-source entry kinds, but it MUST NOT inspect a resource target, acquire the state lock, write state, or mutate the filesystem.
+It never launches task observe, requests approval, or writes runtime configuration.
 
 ### `loadout diff`
 
 ```text
-loadout diff
+loadout diff [--allow-observe]
 ```
 
 `diff` reports drift between Known state and Actual state for every resource recorded in the platform state repository.
-It does not read `loadout.yaml`, an environment configuration, a profile, or a local store; it has no `--config` or positional profile option.
+It reads `loadout.yaml` only to check task observation approvals. It does not select an environment configuration, read a profile or local store, or accept `--config` or a positional profile option. An old task observe uses the environment configuration ID retained in Known, even if runtime now selects another path.
 
 For each Known `file_link` resource, `diff` performs the no-follow target and parent observation required by [File Links](file-link.md).
 It reports whether the target is the expected link, missing, another link, another entry kind, or unreachable through a safe parent path.
@@ -109,16 +110,17 @@ It reports `expected_copy`, `missing`, `other_regular_file`, `other_entry`, `uns
 For each Known `directory_link` resource, `diff` performs the effect-specific no-follow target and parent observation required by [Directory Links](directory-link.md#typed-actual-and-known-effects).
 It reports `expected_directory_link`, `missing`, `other_link`, `other_entry`, `unsafe_path`, or `unavailable` without following the final link or its referent.
 It also reports any active operation and each action with `pending`, `running`, or `uncertain` status.
+For task Known, it reports typed satisfied, unsatisfied, unobserved, or inspection-error results after the [task approval flow](task.md#command-and-outcome-boundaries).
 
-`diff` does not produce an executable Plan, plan a repair, reconcile an operation, acquire the exclusive state lock, write state, create a directory, or mutate a target.
+`diff` does not produce an executable Plan, plan a repair, reconcile an operation, acquire the exclusive state lock, write state, create a state or target directory, or mutate a target. Only an explicit permanent task-observe approval choice may create the machine-local runtime parent directory and file.
 An absent state file represents an empty Known set and produces a successful empty report.
 An observable unsafe path or unexpected entry is a reportable result with status `0`.
-If an effect-specific observation cannot be established, `diff` reports that resource as `unavailable`, reports independently completed resources and active-operation facts, returns status `1`, and still performs no mutation.
+If an effect-specific observation cannot be established, `diff` reports that resource as `unavailable`, reports independently completed resources and active-operation facts, and returns status `1`. It makes no state, target, or store mutation; the explicit permanent-approval runtime update remains the sole Loadout write exception.
 
 ### `loadout status`
 
 ```text
-loadout status [--config <path>] [<profile-id>]
+loadout status [--config <path>] [<profile-id>] [--allow-observe]
 ```
 
 `status` reports the selected profile's Desired state, Known state, and safe Actual observations without producing an executable Plan.
@@ -153,23 +155,24 @@ Their complete contract is defined by [Inspection](inspection.md).
 ### `loadout plan`
 
 ```text
-loadout plan [--config <path>] [<profile-id>]
+loadout plan [--config <path>] [<profile-id>] [--allow-observe]
 ```
 
 The command resolves the selected root profile, loads Known state, inspects relevant targets, and produces a Plan.
 Without a positional profile ID, the environment configuration MUST provide `default_profile`.
 
-`plan` performs no mutation.
-It does not acquire the exclusive state lock, write state, create an operation record, create a directory, or alter a target.
+`plan` performs no state, target, or store mutation. It may update only the runtime file on an explicit permanent task-observe approval choice.
+It does not acquire the exclusive state lock, write state, create an operation record, create a state or target directory, or alter a target. Only an explicit permanent task-observe approval choice may create the machine-local runtime parent directory and file.
 
 ### `loadout apply`
 
 ```text
-loadout apply [--config <path>] [<profile-id>] [--yes] [--dry-run]
+loadout apply [--config <path>] [<profile-id>] [--yes] [--dry-run] [--allow-observe] [--show-task-output]
 ```
 
 Without a positional profile ID, the environment configuration MUST provide `default_profile`.
 Apply always generates a fresh plan; it never accepts a previously displayed plan as input.
+Before recovery of an old operation, normal apply gathers task-observe approvals required for that recovery and the new command. Missing approval stops recovery and new work. A durable verified-outcome commit needing no new observe needs no new approval. Approved recovery precedes fresh planning and preflight. `--allow-observe` grants only listed observations for this invocation; `--yes` confirms only Plan execution. `--show-task-output` explicitly prints bounded captured output and does not sanitize secrets.
 
 After successful preflight, a normal apply displays the executable Plan before mutation.
 When standard input and standard error are terminals, it asks for confirmation and proceeds only after an affirmative response.
@@ -179,6 +182,15 @@ When the session is non-interactive, `--yes` is REQUIRED; otherwise apply fails 
 
 `--dry-run` performs the dry-run lifecycle defined by [Lifecycle](lifecycle.md).
 It does not ask for confirmation, and `--yes` has no effect with it.
+It may update only the runtime file after an explicit permanent task-observe approval choice.
+
+### `loadout resolve`
+
+```text
+loadout resolve <operation-id> <action-id> [--as applied|removed|forget-known] [--allow-observe] [--yes]
+```
+
+Without `--as`, `resolve` previews only a running or uncertain task action in the active operation. It takes no state lock and makes no Loadout write. With `--as`, it locks, rechecks the exact record and observations, presents the state delta and author-trust limits, then requires confirmation or `--yes` before an atomic state update. It never launches apply/remove. Both forms may observe under saved or one-time permission; neither saves approval, and preview does not offer a permanent choice. `--yes` without `--as` is invalid and never grants observe permission. The three choices, audit, skipped dependents, and missing-material rules are in [Tasks](task.md#manual-resolution).
 
 Loadout checks recorded ownership and filesystem safety immediately before mutations, but does not exclude concurrent external changes. An entry substituted after the last check can be deleted or replaced, and successful postcondition verification may not reveal the race. See the [file-link concurrency contract](file-link.md#external-filesystem-concurrency) for the scope and limits of these guarantees.
 This explanation adds no confirmation step and does not change `--yes` semantics.
@@ -192,7 +204,7 @@ For `plan` and `apply`, output identifies:
 
 - whether the plan is executable or blocked;
 - every planned action and its fully qualified resource ID;
-- each action's target and reason; and
+- each action's target when applicable and its reason; and
 - every blocking diagnostic with the affected resource or path when available.
 
 The report also identifies each Desired resource's effective phase and whether its source is its own declaration or the winning include path, and each normalized direct dependency with its declaration source. A recorded-order conflict identifies both directions and sources, the conservative rebuild set, and the full stale-removal and reapply procedure. This applies when the Plan has no resource actions.
@@ -200,7 +212,7 @@ When ordering blocks a plan, the diagnostic identifies the affected resource and
 
 For `validate`, output identifies the selected root and its checked closure and every diagnostic.
 
-For `diff`, output identifies every inspected Known resource, its target, its observation result, and every unfinished or uncertain operation.
+For `diff`, output identifies every inspected Known resource, any file target, its observation result, and every unfinished or uncertain operation.
 
 For `status`, output labels Desired-to-Known, Known-to-Actual, and Desired-only Actual facts separately, and identifies every unfinished or uncertain operation.
 For profile and resource inspection, output identifies the declaration, Resolved Desired, or Known view selected by the command; it does not imply ownership or target conformance.
@@ -209,6 +221,8 @@ Observed drift is reportable state, not a `diff` runtime failure.
 For `config`, output identifies the inspected or changed configuration file and the selected field or path when applicable.
 
 For `migrate`, output identifies every discovered state and profile document, its current and target schema generations, selected routes or no-change status, the exact write set, normal-command availability after completion, and that migration changes no resource ID, effect, or ownership evidence. Before confirmation it identifies any phase relation whose migration to a root broadens ordering, with that root and the newly constrained resources.
+
+For task observation, the CLI lists every required observe before launching any unapproved one, including resource ID, environment configuration ID, observe hash, launch content, saved-approval status, and author-trust limits. One prompt for all unapproved observes offers deny, this invocation, or permanent approval. Denial yields `unobserved`; permanent approval is atomically stored before launch. `--allow-observe` applies to this invocation and writes nothing. Noninteractive use without saved or explicit one-time permission leaves unapproved observes unobserved. Independently observed file results remain reportable. The report distinguishes Loadout's own writes from potential effects of approved commands and displays exit result, timeout, and output truncation without saving raw output.
 
 ## Exit Status
 
@@ -219,13 +233,14 @@ For `migrate`, output identifies every discovered state and profile document, it
 | `2` | Input was invalid, a plan was blocked, preflight failed, recovery is uncertain, confirmation was declined, or required non-interactive confirmation was absent. No new planned target mutation is performed for this outcome; permitted prior-operation recovery cleanup and state commits may already have occurred. |
 
 An `apply` that has already completed one or more verified actions and then fails exits with `1`.
+Task-specific outcomes refine the table: blocked plan or dry run and nonexecuting apply without approval exit `2`; launched task failure or uncertainty exits `1`; `status` or `diff` with any unavailable task observation exits `1` after partial reporting; failed permanent-approval publication exits `1` without launching that observe; invalid static `validate` exits `2`. `resolve` succeeds with `0`, rejects invalid input or declined confirmation with `2`, and reports state-publication failure with `1`.
 It never reports success merely because some earlier actions were committed. A failed recheck after a mutation step is an execution failure, with recorded effects classified as specified by State and Recovery. Conversely, exit `0` after verified removal does not prove the identity of the deleted entry when external substitution was indistinguishable from the required postconditions.
 When recovery retains an active operation containing `uncertain`, `apply` reports the global recovery barrier and exits `2` before it creates a fresh plan or starts any new target mutation.
 `diff` and `status` may report that active operation read-only; they do not clear the barrier or enable resource-scoped continuation.
 
 ## Excluded Commands
 
-The current contract does not provide configuration reset, generic YAML editing, resource import, partial apply, task execution, directory copy or tree synchronization, remote store management, forceful takeover, rollback, parallel execution, state repair, operation recovery on inspection, or machine-readable inspection output.
+The current contract does not provide configuration reset, generic YAML editing, resource import, partial apply, directory copy or tree synchronization, remote store management, forceful takeover, rollback, parallel execution, general state repair, operation recovery on inspection, or machine-readable inspection output.
 
 ## Schema Boundary
 

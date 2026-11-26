@@ -2,9 +2,9 @@
 
 ## Scope
 
-This specification defines current durable state, operation records, exclusive locking, atomic commits, applied lifecycle topology, and recovery after interruption for file-link, file-copy, and DirectoryLink resource effects.
+This specification defines current durable state, operation records, exclusive locking, atomic commits, applied lifecycle topology, and recovery after interruption for file-link, file-copy, DirectoryLink, and task resource effects. [Tasks](task.md#closed-normalized-execution-and-known-records) owns the closed task Known format, [task actions](task.md#task-action-wire-format), [artifacts](task.md#artifact-bundle-wire-format-and-reference), and [manual audit](task.md#closed-manual-resolution-audit-record).
 
-Normal commands use only the current state schema. The explicit schema-3-to-4-to-5-to-6 authoring operation is defined by [Migration](migration.md).
+Normal commands use only the current state schema. The explicit schema-3-to-4-to-5-to-6-to-7 authoring operation is defined by [Migration](migration.md).
 
 ## Read by Task
 
@@ -13,9 +13,9 @@ Use these routes to locate the owning sections. For a resource mutation, also re
 | Task | Start here | Continue with |
 | --- | --- | --- |
 | State decoding or hash changes | [Current State Schema](#current-state-schema), [Current Canonical Hashes](#current-canonical-hashes) | [Applied Lifecycle Topology and Operations](#applied-lifecycle-topology-and-operations) for graph or topology fields. |
-| Action-record shape or durable progress | [Operation Record](#operation-record), then [File Effect Action Records](#file-effect-action-records) or [Directory-Link Operation Records](#directory-link-operation-records) | [Applied Lifecycle Topology and Operations](#applied-lifecycle-topology-and-operations) for scheduled actions and topology facts. |
+| Action-record shape or durable progress | [Operation Record](#operation-record), then [File Effect Action Records](#file-effect-action-records), [Directory-Link Operation Records](#directory-link-operation-records), or [Tasks](task.md#durable-effects-and-execution) | [Applied Lifecycle Topology and Operations](#applied-lifecycle-topology-and-operations) for scheduled actions and topology facts. |
 | State locking or publication | [Locking](#locking), [Commit Protocol](#commit-protocol) | [Mutation Result Classification](#mutation-result-classification) when a target mutation may have occurred. |
-| Interrupted action or recovery | [Failure and Recovery](#failure-and-recovery), [Mutation Result Classification](#mutation-result-classification) | [Operation Record](#operation-record), the applicable [file](#file-effect-action-records) or [directory-link](#directory-link-operation-records) record, and [Commit Protocol](#commit-protocol). |
+| Interrupted action or recovery | [Failure and Recovery](#failure-and-recovery), [Mutation Result Classification](#mutation-result-classification) | [Operation Record](#operation-record), the applicable [file](#file-effect-action-records), [directory-link](#directory-link-operation-records), or [task](task.md#durable-effects-and-execution) record, and [Commit Protocol](#commit-protocol). |
 
 ## State Files
 
@@ -27,6 +27,7 @@ state.lock
 ```
 
 `state.json` is UTF-8 JSON.
+Task artifacts are immutable content-addressed bundles beneath the state directory; the [task artifact contract](task.md#artifact-bundle-wire-format-and-reference) governs their durability, references, and collection. They are not an alternative state file or ownership proof.
 If it does not exist, Loadout starts with an empty current Known state.
 The state directory and lock file may be created by a non-dry-run apply.
 
@@ -36,7 +37,7 @@ It MUST NOT repair, migrate, or overwrite the state automatically.
 ## Current State Schema
 
 Normal lifecycle and inspection commands use this schema for every state document they read.
-`state.json` has `schema_version: 6`; every earlier version and every unknown future version are invalid.
+`state.json` has `schema_version: 7`; every earlier version and every unknown future version are invalid.
 The state repository rejects an invalid state version before target inspection, operation recovery, planning, state rewrite, or any target mutation.
 It does not decode the older document for conversion, recalculate its hashes, reinterpret an active operation, or write a replacement state file.
 Only the explicit migration operation in [Migration](migration.md) may parse a supported older state document.
@@ -49,7 +50,7 @@ The logical Known-state structure is:
 
 ```json
 {
-  "schema_version": 6,
+  "schema_version": 7,
   "resources": {
     "base/nvim-config": {
       "definition_hash": "sha256:...",
@@ -62,22 +63,24 @@ The logical Known-state structure is:
     }
   },
   "applied_lifecycle_topology": { "current": [], "historical": [] },
-  "active_operation": null
+  "active_operation": null,
+  "manual_resolutions": []
 }
 ```
 
-`schema_version`, `resources`, `applied_lifecycle_topology`, and `active_operation` are REQUIRED.
+`schema_version`, `resources`, `applied_lifecycle_topology`, `active_operation`, and `manual_resolutions` are REQUIRED.
 Unknown fields are errors at every object level.
 Each resource member contains exactly `definition_hash` and `effect`.
-`effect.kind` is exactly `file_link`, `file_copy`, or `directory_link`.
+`effect.kind` is exactly `file_link`, `file_copy`, `directory_link`, or `task`.
 A `file_link` records `source_path`, `target_path`, and `link_target`; a `file_copy` records `source_path`, `target_path`, and `content_fingerprint`; and a `directory_link` records `source_path`, `target_path`, and `link_target`.
 Each effect rejects fields that do not belong to its kind.
-Resource IDs and normalized target paths are unique, all paths are absolute platform-normalized paths without home shorthand or relative components, and every definition hash and fingerprint has the required canonical form.
+The closed task Known effect, immutable artifact reference, origin, managed data, and manual-resolution audit are defined by [Tasks](task.md#closed-normalized-execution-and-known-records). Task effects have no target path and do not receive file-effect ownership proof by implication.
+Resource IDs are unique, and file-effect normalized target paths are unique. Stored absolute paths are platform-normalized without home shorthand or relative components, except task artifact references, which are validated state-directory-relative paths. Every definition hash and fingerprint has the required canonical form.
 On Windows, every stored path and operation path uses the normal DOS or ordinary UNC representation in [Windows Path Representation](file-link.md#windows-path-representation).
 A path alias or mismatched recorded hash is not repaired or reinterpreted to establish ownership.
-Known state records only verified post-conditions; a later destructive action still requires current Actual ownership proof.
+File Known records verified post-conditions; a later destructive file action still requires current Actual ownership proof. A task Known may instead originate from explicit manual resolution, as recorded by its audit reference, and never proves exclusive ownership of an external effect.
 
-`active_operation` is either `null` or a schema-6 action-graph operation record. Its resource-specific preconditions and postconditions retain the applicable [Directory-Link Operation Records](#directory-link-operation-records) safety shapes.
+`active_operation` is either `null` or a schema-7 action-graph operation record. Its resource-specific preconditions and postconditions retain the applicable [Directory-Link Operation Records](#directory-link-operation-records) safety shapes and [task action](task.md#task-action-wire-format) rules.
 An unrecognized action kind, predicate, effect, field, status, or invariant is invalid state and is rejected before recovery or target inspection.
 
 ## Canonical Hashes
@@ -87,14 +90,14 @@ An unrecognized action kind, predicate, effect, field, status, or invariant is i
 `definition_hash` and `desired_hash` are SHA-256 hashes of UTF-8 JSON Canonicalization Scheme (JCS; RFC 8785) values and use `sha256:<lowercase-hex>` representation.
 They are not derived from source YAML or JSON serialization. Resolved paths receive no additional case, separator, or Unicode normalization while hashing.
 A copy's source bytes are not a definition-hash input; its verified Known effect records the applied content fingerprint.
-The exact per-effect definition value is the value owned by [File Links](file-link.md), [File Copies](file-copy.md), or [Directory Links](directory-link.md#declaration-and-resolution).
+The exact per-effect definition value is the value owned by [File Links](file-link.md), [File Copies](file-copy.md), [Directory Links](directory-link.md#declaration-and-resolution), or [Tasks](task.md#hashes-and-observation).
 The DirectoryLink definition is `loadout.resolved-directory-link.v1`; it includes `format`, `type`, `kind`, `operation`, `source_path`, and `target_path`, and excludes the resource ID, raw YAML, store ID, source-directory contents, metadata, and schema version.
 
 The current desired hash is exactly the hash of this JCS value; orchestration facts are excluded:
 
 ```json
 {
-  "format": "loadout.resolved-desired.v5",
+  "format": "loadout.resolved-desired.v7",
   "resources": [
     {
       "definition": {
@@ -114,7 +117,7 @@ The current desired hash is exactly the hash of this JCS value; orchestration fa
 `resources` sorts lexicographically by fully qualified `resource_id`.
 The resource ID is an input only to `desired_hash`; it is not an input to `definition_hash`.
 Schema versions, YAML mapping order, profile discovery/include order, raw declaration syntax, store IDs, source file content, source-directory contents, and metadata are not hash inputs.
-The `loadout.resolved-desired.v5` hash domain remains current in schema 6 because its canonical resource inputs are unchanged. Phase membership, dependency declarations, and their provenance are excluded. Older hash domains are not aliases and MUST NOT be accepted, recalculated, or compared to establish ownership by a normal command.
+The `loadout.resolved-desired.v7` domain includes sorted file and task definitions. Existing per-file definition hashes remain unchanged. Phase membership, dependency declarations, and their provenance are excluded. Older hash domains are not aliases and MUST NOT be accepted, recalculated, or compared to establish ownership by a normal command.
 
 ## Operation Record
 
@@ -133,8 +136,10 @@ Each action status is one of:
 | `failed` | A definite failure was classified; prior Known facts remain unless an action-specific contract says otherwise. |
 | `skipped` | The action was not attempted because a recorded dependency or global abort prevented it. |
 | `uncertain` | Recorded observations cannot prove an authorized result. |
+| `resolved` | A task action was closed by explicit manual resolution, not automatic success. |
 
 `pending`, `running`, and `uncertain` are not successful states.
+Only a task action may be `resolved`. It does not satisfy a successor's success premise. [Tasks](task.md#manual-resolution) defines the atomic audit, skip, Known, and topology update. The normal reader validates current Known and unresolved active-action materials, and the structure and cross-references of all audit records. A `resolved` action retained in an active operation and its matching audit snapshot are historical: only their recorded missing old observe and physically missing artifact may be tolerated under that audit, when no current Known or unresolved action requires them. Present corrupt bundles remain invalid. The dedicated resolution reader's narrow exception also covers the same resource's current Known when it has the identical missing old observe or artifact reference, as defined by [Tasks](task.md#manual-resolution).
 
 For `replace_link`, `remove_link`, and link `replace_ownership`, the precondition records the old expected link target.
 For `replace_link`, and for link `replace_ownership` whose resolved link targets differ, the record also contains its unique action-local temporary sibling path and expected link target.
@@ -295,7 +300,7 @@ Recovery observes only recorded predicates and may perform only this exact tempo
 
 `applied_lifecycle_topology` is a sorted object with `current` and `historical` arrays. It retains only topology facts successfully committed with verified actions. A topology direct-edge fact is `{ "from": "<resource-id>", "to": "<resource-id>", "origin": "depends_on" }`; it sorts by `from`, `to`, and `origin` regardless of which declaration form produced it. A topology barrier fact is `{ "id": "stage/<selected-root-instance-id>/<phase-name>", "after": ["stage/<selected-root-instance-id>/<predecessor-phase>"], "members": ["<resource-id>"], "origin": "stage" }`; its arrays are sorted and duplicate-free and barriers sort by `id`. Every direct endpoint and barrier member in applied topology must name a present Known resource. An active operation's immutable stale snapshot may retain an ID removed from current Known by an earlier successful action in that operation. A fact's source-array-qualified identity is unique: an identical direct edge or barrier ID MUST NOT appear in both arrays. Unknown fields, duplicates, noncanonical sorting, malformed references, empty recorded membership, dangling Known references, or invalid cross-array identity are invalid state before recovery or target observation. Declaration location, include path, and reference spelling are not durable fact fields.
 
-An active schema-6 operation contains exactly the graph and schedule selected before its first mutation: `actions`, `direct_edges`, `barriers`, and `schedule`, in addition to existing action preconditions and postconditions. Each action has a unique action ID, resource ID, typed action role, status, skip reason, topology authority, and planner-selected topology delta. `direct_edges` contains ordered action-ID pairs with `origin: "depends_on"`. Each barrier has stable ID `stage/<selected-root-instance-id>/<phase-name>`, sorted `after` barrier IDs, sorted input and output action-ID sets, and provenance containing only canonical resolved IDs. Empty scheduling barriers may exist in an operation graph but cannot become empty durable topology facts. `skip_reason` is null unless status is `skipped`; a skipped action is exactly `{ "kind": "dependency", "blocking_action_id": "<action-id>" }` or `{ "kind": "global_abort", "initiating_action_id": "<action-id>" }`. The state decoder rejects an unknown ID, missing action or barrier reference, duplicate ID or incidence, non-permutation schedule, invalid role/edge legality, status/reason mismatch, unsorted or duplicate collection, absent authority fact, or graph cycle before recovery or target observation.
+An active schema-7 operation contains exactly the graph and schedule selected before its first mutation: `actions`, `direct_edges`, `barriers`, and `schedule`, in addition to existing action preconditions and postconditions. Each action has a unique action ID, resource ID, typed action role, status, skip reason, topology authority, and planner-selected topology delta. `direct_edges` contains ordered action-ID pairs with `origin: "depends_on"`. Each barrier has stable ID `stage/<selected-root-instance-id>/<phase-name>`, sorted `after` barrier IDs, sorted input and output action-ID sets, and provenance containing only canonical resolved IDs. Empty scheduling barriers may exist in an operation graph but cannot become empty durable topology facts. `skip_reason` is null unless status is `skipped`; a skipped action is exactly `{ "kind": "dependency", "blocking_action_id": "<action-id>" }` or `{ "kind": "global_abort", "initiating_action_id": "<action-id>" }`. The state decoder rejects an unknown ID, missing action or barrier reference, duplicate ID or incidence, non-permutation schedule, invalid role/edge legality, status/reason mismatch, unsorted or duplicate collection, absent authority fact, or graph cycle before recovery or target observation.
 
 Before a non-dry-run mutation, the repository durably records the complete graph, schedule, action pre/postconditions, statuses, skip facts, and planner-selected topology authority/delta. After the exact post-condition is verified, it atomically publishes only the action's Known update, `succeeded` status, and authorized topology delta. It cannot derive, add, merge, reorder, or transfer topology. Ordering-only changes have no action and therefore create no operation, topology update, or state rewrite.
 
@@ -339,14 +344,16 @@ If the replacement fails, the previous `state.json` remains authoritative.
 Loadout removes only its own temporary state file when cleanup is safe.
 It MUST NOT remove target files, source files, profile files, or other user-visible artifacts as failure cleanup.
 
-The state repository writes `running` before a resource mutation.
-After a mutation, the executor verifies the resource post-condition; the repository atomically commits the Known-state update together with that action's `succeeded` status only after verification.
+The state repository writes `running` before a resource mutation. A task process action separately persists `launch_attempted` immediately before launch and a complete `verified_outcome` before a successful Known commit.
+After a mutation, the executor verifies the resource post-condition; the repository atomically commits the Known-state update together with that action's `succeeded` status only after the action-specific durable success evidence exists. A task manual-resolution Known update instead uses the explicit audit and `resolved` transition.
 It does not update Known state before verification.
 
 For a state-only `replace_ownership` action, the repository writes `running` before final no-follow verification and performs no target mutation.
 When verification proves recorded old ownership and the shared expected link, copy, or DirectoryLink effect, it atomically replaces the old Known identity with the new one and marks the action `succeeded`.
 
 ## Mutation Result Classification
+
+The filesystem observation and temporary-entry rules in this section apply to file effects. Task process actions use the [task execution and recovery table](task.md#durable-effects-and-execution); they cannot be classified as `failed` merely because a later observe matches the old precondition after launch.
 
 After an executor attempts a mutation, it MUST perform the action's no-follow post-mutation observation before deciding the operation result.
 The observation, rather than the operating system call's success or error result alone, decides whether Known state may change.
@@ -397,11 +404,11 @@ These sequential actions do not restore an old effect, back it up, or roll it ba
 
 ## Failure and Recovery
 
-Before a non-dry-run apply creates its fresh plan, it reconciles any `active_operation` while holding the exclusive lock.
-Recovery observes only the paths recorded in that operation record; it does not execute the old plan or mutate a declared resource target.
+Before a non-dry-run apply creates its fresh plan, it collects any task observation approvals required for an old operation while holding the exclusive lock, then reconciles the operation. Missing approval stops recovery. A durable task `verified_outcome` commit needing no further observation needs no new approval.
+File-effect recovery observes only the paths recorded in that operation record; it does not execute the old plan or mutate a declared resource target. Task recovery uses only recorded observe definitions and artifacts, never a current profile or store substitute, and never relaunches an uncertain task action.
 It may perform only the replacement-temporary cleanup explicitly authorized by Mutation Result Classification.
 
-For each unfinished action, recovery applies the same evidence rules:
+For each unfinished file-effect action, recovery applies the same evidence rules:
 
 | Action status and observation | Recovery result |
 | --- | --- |
@@ -423,7 +430,7 @@ This covers equal resolved file-link or DirectoryLink targets and copy effects w
 For a copy `replace_ownership` action with changed bytes, recovery instead uses the sequential copy-replacement classification, including `temporary_staged`, `publication_attempted`, and the old-to-new Known identity update on success.
 Any other observation follows the normal recorded-precondition and post-condition classification.
 
-After every action has a final status of `succeeded`, `failed`, or `skipped`, the repository removes `active_operation` in a final atomic commit.
+After every action has a final status of `succeeded`, `failed`, `skipped`, or task-only `resolved`, the repository removes `active_operation` in a final atomic commit.
 If any action is `uncertain`, the repository retains the operation record and apply returns a blocking diagnostic without creating a new plan.
 An active operation containing `uncertain` is a global barrier: it prevents every fresh plan and every new planned target mutation, including work for resources not named by the uncertain action.
 Read-only inspection may report the active operation but MUST NOT reconcile it or use it to permit a partial apply.

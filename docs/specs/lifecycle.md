@@ -18,7 +18,7 @@ Its inputs have distinct meanings:
 
 - **Resolved Desired** is the canonical resource set for the selected root profile.
 - **Known** is the durable record of verified effects.
-- **Actual** is a no-follow observation of the current target and relevant parent paths.
+- **Actual** is a no-follow observation of the current target and relevant parent paths for file effects, or the typed result of an approved task observe.
 
 The planner MUST NOT access the filesystem, read a store, write state, acquire a lock, execute a process, or format terminal output.
 
@@ -26,11 +26,12 @@ The planner MUST NOT access the filesystem, read a store, write state, acquire a
 
 Profile validation parses the environment configuration and discovered profiles, resolves exactly the selected root and its closure, and performs the static checks defined by Configuration and Profiles. Without an explicit root it selects the configured default. Document-only discovery is not proof that a profile can resolve as a root.
 It does not inspect resource targets and makes no mutation.
+For tasks it validates declarations and fixed source material without launching observe or requesting approval.
 
 ## Diff
 
 Diff compares Known state with Actual state for every resource recorded in Known state.
-It uses the same no-follow Actual-state observation contract as planning, but it does not resolve Desired state, invoke the planner, reconcile an active operation, or mutate state or filesystem entries.
+It uses the same effect-specific Actual observation contract as planning, but it does not resolve Desired state, invoke the planner, reconcile an active operation, or mutate state, target, or store entries. For task Known it reads runtime approval data and uses the Known environment configuration ID, even if runtime now selects a different configuration. Only an explicit permanent-approval choice may create or update the runtime file and its safe parent.
 
 Diff reports observation results and unfinished operation status only.
 It does not classify drift into repair actions; plan is the command that derives actions from Resolved Desired, Known, and Actual state.
@@ -49,9 +50,9 @@ Conflicts are not actions.
 
 ### Planned Actions
 
-The transition tables in this document, [File Copies](file-copy.md#planning), and [Directory Links](directory-link.md#planning-transitions) define the selectable actions for each effect. Cross-effect file handoffs use `replace_effect` as specified in [File-Copy and Cross-Effect Planning](#file-copy-and-cross-effect-planning).
+The transition tables in this document, [File Copies](file-copy.md#planning), [Directory Links](directory-link.md#planning-transitions), and [Tasks](task.md#planning) define the selectable actions for each effect. Cross-effect file handoffs use `replace_effect` as specified in [File-Copy and Cross-Effect Planning](#file-copy-and-cross-effect-planning).
 
-Each action identifies its fully qualified resource ID, resolved target or targets, expected precondition, required post-condition, and reason.
+Each action identifies its fully qualified resource ID, any resolved target or targets, expected precondition, required post-condition, and reason.
 The executor completes every step required by one action's post-condition before it begins another action.
 An action is indivisible for scheduling and execution.
 
@@ -97,6 +98,7 @@ Preflight MUST verify all planned actions without mutation:
 - every target and target parent satisfies the planned precondition;
 - no target collision exists;
 - the platform supports each planned mutation;
+- each task action has valid required approval, immutable artifact, fixed script/helper content, executable resolution, working directory, and complete recorded execution input;
 - the state repository is writable; and
 - the exclusive state lock is held.
 
@@ -107,27 +109,27 @@ If preflight fails, apply reports blocking diagnostics and does not create a new
 A non-dry-run apply MUST perform this sequence:
 
 1. Acquire the exclusive state lock.
-2. Load state and reconcile an incomplete prior operation as defined by State and Recovery.
-3. Resolve and validate the current selected root profile.
-4. Load Known state and inspect relevant Actual state.
-5. Generate a fresh Plan.
+2. Load and schema-validate state, the selected configuration, and the current profile inventory, then resolve and validate the selected root without observing targets or launching tasks.
+3. Enumerate every observe required by the old operation, pre-recovery Known, and current Desired. Present all unapproved triples once and obtain task-observe permission. If permission needed for old-operation recovery is missing, stop before recovery.
+4. Reconcile an incomplete prior operation from its recorded facts and approved old observes, as defined by State and Recovery. A durable verified-outcome commit needing no new observe requires no new approval.
+5. Load the resulting Known state, inspect relevant Actual state with the permission already collected, and generate a fresh Plan.
 6. Run preflight.
 7. Present the executable Plan and obtain confirmation as defined by the CLI specification.
 8. Persist the new operation record.
 9. Execute actions sequentially.
-10. Verify the post-condition of each completed action.
-11. Atomically commit the verified Known-state update and resource progress.
+10. Verify the post-condition and durable action-specific success evidence of each completed action.
+11. Atomically commit the authorized Known-state update and resource progress.
 12. Close the operation record when every action has a final status.
 
 Apply MUST NOT resume a prior plan by its stored action sequence.
 After recovery, it always plans from current Resolved Desired, Known, and Actual state.
-If recovery retains any `uncertain` action, it MUST stop before resolution, observation for a fresh plan, preflight, confirmation, a new operation record, or any new planned target mutation.
+If recovery retains any `uncertain` action, it MUST stop before observation for a fresh plan, preflight, confirmation, a new operation record, or any new planned target mutation. The prior declaration resolution in step 2 authorizes no execution.
 This is a global barrier, not resource-scoped continuation or partial apply.
 
 Confirmation is requested only after successful preflight.
 If confirmation is declined or unavailable, apply creates no new operation record and performs no new target mutation; this does not undo permitted earlier recovery effects.
 
-The executor must recheck filesystem safety immediately before each mutation.
+The executor must recheck file-effect filesystem safety or task execution inputs and recorded observation immediately before each mutation or task launch.
 A failed recheck prevents the next mutation step and records failure or uncertainty from the recorded predicates; it never causes the executor to choose a different action. Earlier verified actions remain committed, and earlier steps such as temporary creation or relocation creation may have effects requiring classification. The [external filesystem concurrency contract](file-link.md#external-filesystem-concurrency) applies to all checks and attempts; rejection of observable changes does not exclude a race after the last recheck.
 
 ## Execution Order
@@ -154,9 +156,9 @@ For old `A → B` and proposed `B → A`, the Plan reports both directions and t
 
 ## Dry Run
 
-`apply --dry-run` performs resolution, validation, observation, and planning only.
+`apply --dry-run` performs resolution, validation, observation, and planning only. Approved task observe processes may have author-controlled external effects.
 It reports the same Planned Actions and blocking diagnostics as a non-dry-run apply at the point of observation.
-It MUST NOT acquire an exclusive state lock, create an operation record, write state, create directories, create temporary files, or mutate a target.
+It MUST NOT acquire an exclusive state lock, create an operation record, write state, create state or target directories, create temporary files in managed paths, or mutate a target. An explicit permanent task-observe approval may create the machine-local runtime parent directory and `loadout.yaml` under [Configuration](configuration.md#runtime-configuration); no other Loadout write is permitted.
 
 ## File-Copy and Cross-Effect Planning
 

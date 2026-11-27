@@ -8,6 +8,7 @@ use crate::domain::file_copy::ResolvedFileCopy;
 use crate::domain::file_link::ResolvedFileLink;
 use crate::domain::ids::{FullyQualifiedResourceId, ProfileId};
 use crate::domain::paths::ResolvedPath;
+use crate::domain::task::ResolvedTask;
 
 /// The complete, canonical resource set selected by one root profile.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -115,6 +116,7 @@ pub(crate) enum ResolvedResource {
     FileLink(ResolvedFileLink),
     FileCopy(ResolvedFileCopy),
     DirectoryLink(ResolvedDirectoryLink),
+    Task(Box<ResolvedTask>),
 }
 
 impl ResolvedResource {
@@ -123,14 +125,16 @@ impl ResolvedResource {
             Self::FileLink(resource) => resource.resource_id(),
             Self::FileCopy(resource) => resource.resource_id(),
             Self::DirectoryLink(resource) => resource.resource_id(),
+            Self::Task(resource) => resource.resource_id(),
         }
     }
 
-    pub(crate) fn target_path(&self) -> &ResolvedPath {
+    pub(crate) fn target_path(&self) -> Option<&ResolvedPath> {
         match self {
-            Self::FileLink(resource) => resource.target_path(),
-            Self::FileCopy(resource) => resource.target_path(),
-            Self::DirectoryLink(resource) => resource.target_path(),
+            Self::FileLink(resource) => Some(resource.target_path()),
+            Self::FileCopy(resource) => Some(resource.target_path()),
+            Self::DirectoryLink(resource) => Some(resource.target_path()),
+            Self::Task(_) => None,
         }
     }
 }
@@ -153,6 +157,12 @@ impl From<ResolvedDirectoryLink> for ResolvedResource {
     }
 }
 
+impl From<ResolvedTask> for ResolvedResource {
+    fn from(resource: ResolvedTask) -> Self {
+        Self::Task(Box::new(resource))
+    }
+}
+
 impl ResolvedDesired {
     /// Builds a deterministically ordered Desired set with unique IDs and targets.
     pub(crate) fn new(
@@ -169,9 +179,9 @@ impl ResolvedDesired {
                 return Err(ResolvedDesiredError::DuplicateResourceId { resource_id });
             }
 
-            let target_path = resource.target_path().clone();
-            if let Some(first_resource_id) =
-                targets.insert(target_path.clone(), resource_id.clone())
+            if let Some(target_path) = resource.target_path().cloned()
+                && let Some(first_resource_id) =
+                    targets.insert(target_path.clone(), resource_id.clone())
             {
                 return Err(ResolvedDesiredError::DuplicateTarget {
                     target_path,
@@ -190,6 +200,7 @@ impl ResolvedDesired {
                 ResolvedResource::FileLink(resource) => Some(resource.clone()),
                 ResolvedResource::FileCopy(_) => None,
                 ResolvedResource::DirectoryLink(_) => None,
+                ResolvedResource::Task(_) => None,
             })
             .collect();
 

@@ -428,6 +428,9 @@ fn status_with_inspector(
                         desired.link_target(),
                     )
                     .map(ActualResource::from),
+                (None, Some(ResolvedResource::Task(_))) => {
+                    unreachable!("task observations are not enabled")
+                }
                 (None, None) => unreachable!("the union key has one source"),
             };
             match observation {

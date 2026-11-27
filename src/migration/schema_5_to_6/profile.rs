@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_yaml::{Mapping, Value};
 
 use crate::declaration::profile::{FileResourceDeclaration, ParameterType, ValueOrReference};
+use crate::declaration::task::TaskResourceDeclaration;
 use crate::domain::ids::{ProfileId, ResourceId};
 
 use super::super::schema_4_to_5::replace_root_schema_version;
@@ -21,7 +22,30 @@ struct LegacyProfile {
     includes: Vec<LegacyInclude>,
     #[serde(default)]
     stages: BTreeMap<String, LegacyStage>,
-    resources: BTreeMap<String, FileResourceDeclaration>,
+    resources: BTreeMap<String, LegacyResource>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum LegacyResource {
+    File(FileResourceDeclaration),
+    Task(Box<TaskResourceDeclaration>),
+}
+
+impl LegacyResource {
+    fn stage(&self) -> Option<&str> {
+        match self {
+            Self::File(resource) => resource.stage(),
+            Self::Task(resource) => resource.stage(),
+        }
+    }
+
+    fn depends_on(&self) -> &[String] {
+        match self {
+            Self::File(resource) => resource.depends_on(),
+            Self::Task(resource) => resource.depends_on(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -50,6 +74,16 @@ fn parse(source: &str) -> Result<LegacyProfile, String> {
     let profile: LegacyProfile = serde_yaml::from_str(source).map_err(|error| error.to_string())?;
     if profile.schema_version != 5 {
         return Err(format!("profile {} is not schema 5", profile.id));
+    }
+    if profile
+        .resources
+        .values()
+        .any(|resource| matches!(resource, LegacyResource::Task(_)))
+    {
+        return Err(format!(
+            "profile {} schema 5 cannot declare task resources",
+            profile.id
+        ));
     }
     ProfileId::parse(profile.id.clone()).map_err(|error| format!("profile ID: {error}"))?;
     for name in profile.parameters.keys() {
@@ -337,7 +371,7 @@ pub(crate) fn convert_inventory(
                 .map(|value| serde_yaml::from_value(value.clone()).map_err(|e| e.to_string()))
                 .transpose()?
                 .unwrap_or_default();
-            let resources: BTreeMap<String, FileResourceDeclaration> = mapping
+            let resources: BTreeMap<String, LegacyResource> = mapping
                 .get(yaml_key("resources"))
                 .map(|value| serde_yaml::from_value(value.clone()).map_err(|e| e.to_string()))
                 .transpose()?

@@ -525,6 +525,9 @@ fn render_resolved_resource(
             resource.source_path(),
             resource.target_path()
         ),
+        crate::domain::desired::ResolvedResource::Task(resource) => {
+            writeln!(out, "{}: task", resource.resource_id())
+        }
     }
 }
 

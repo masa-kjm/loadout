@@ -71,6 +71,14 @@ fn validate_store_references(
         .and_then(YamlValue::as_mapping)
         .ok_or_else(|| PlanError::Invalid("profile has no resource mapping".to_owned()))?;
     for resource in resources.values() {
+        if resource
+            .as_mapping()
+            .and_then(|mapping| mapping.get(YamlValue::String("type".to_owned())))
+            .and_then(YamlValue::as_str)
+            == Some("task")
+        {
+            continue;
+        }
         let store = resource
             .as_mapping()
             .and_then(|mapping| mapping.get(YamlValue::String("properties".to_owned())))
@@ -205,9 +213,13 @@ pub(super) fn validate_completed_inventory(
                     )));
                 }
             }
-            for reference in resource.depends_on() {
+        }
+        for (_, _, dependencies) in declaration.all_resource_orchestration() {
+            for reference in dependencies {
                 if !reference.contains('/')
-                    && !declaration.resources().any(|(id, _)| id == reference)
+                    && !declaration
+                        .all_resource_orchestration()
+                        .any(|(id, _, _)| id == reference)
                 {
                     return Err(PlanError::Invalid(format!(
                         "resource depends on undeclared local resource {reference}"
@@ -302,6 +314,10 @@ pub(super) fn profile_facts(
                     }
                     ValueOrReference::Reference(_) => {}
                 }
+            }
+            for (resource_id, _) in profile.task_resources() {
+                ResourceId::parse(resource_id.to_owned())
+                    .map_err(|error| PlanError::Invalid(error.to_string()))?;
             }
             for (stage, _) in profile.stages() {
                 ResourceId::parse(stage.to_owned())

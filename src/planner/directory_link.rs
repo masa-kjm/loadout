@@ -251,7 +251,7 @@ pub(crate) fn plan(
     }
     for old in &known_links {
         if let Some(value) = desired.variants().iter().find(|value| {
-            value.target_path() == old.target_path()
+            value.target_path() == Some(old.target_path())
                 && !matches!(value, ResolvedResource::DirectoryLink(_))
         }) {
             result
@@ -268,7 +268,7 @@ pub(crate) fn plan(
             || desired
                 .variants()
                 .iter()
-                .any(|value| value.target_path() == old.target_path())
+                .any(|value| value.target_path() == Some(old.target_path()))
         {
             continue;
         }

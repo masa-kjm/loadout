@@ -750,7 +750,7 @@ impl LockedStateRepository {
                     )
                     .then(|| {
                         self.allocate_temporary_sibling(
-                            handoff.final_effect().target_path(),
+                            handoff.final_effect().target_path().expect("file handoff has a target"),
                             &reserved,
                         )
                     })

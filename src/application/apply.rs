@@ -167,6 +167,7 @@ fn apply_request_with_hooks_and_after_planning(
                 error,
                 super::queries::QueryError::Resolution(
                     crate::resolver::ResolverError::InvalidProfileSchema { .. }
+                        | crate::resolver::ResolverError::TaskNotEnabled { .. }
                 )
             )
         {

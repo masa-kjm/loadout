@@ -59,6 +59,7 @@ impl FileCopyExecutor {
                 )),
                 ResolvedResource::FileLink(desired) => Some((desired.source_path(), None)),
                 ResolvedResource::DirectoryLink(_) => None,
+                ResolvedResource::Task(_) => None,
             },
             PlannedResourceAction::FileLink(_) | PlannedResourceAction::DirectoryLink(_) => {
                 return Err(CopyPreflightError::WrongAction);

@@ -529,7 +529,7 @@ impl PlannedEffectHandoff {
         old_effect: KnownResource,
         final_effect: ResolvedResource,
     ) -> Result<Self, PlannedActionError> {
-        if old_effect.target_path() != final_effect.target_path() {
+        if Some(old_effect.target_path()) != final_effect.target_path() {
             return Err(PlannedActionError::TargetPathMismatch);
         }
         if old_effect.resource_id() != final_effect.resource_id() {
@@ -556,7 +556,11 @@ impl PlannedEffectHandoff {
         &self.final_effect
     }
     pub(crate) fn touched_targets(&self) -> Vec<&ResolvedPath> {
-        vec![self.final_effect.target_path()]
+        vec![
+            self.final_effect
+                .target_path()
+                .expect("file handoff has a target"),
+        ]
     }
 
     /// Returns the exact old managed effect required before the handoff can start.
@@ -996,6 +1000,7 @@ fn condition_for_resolved_effect(effect: &ResolvedResource) -> TargetCondition {
         ResolvedResource::FileLink(resource) => expected_desired(resource),
         ResolvedResource::FileCopy(resource) => expected_desired_copy(resource),
         ResolvedResource::DirectoryLink(resource) => expected_desired_directory(resource),
+        ResolvedResource::Task(_) => unreachable!("task planning is not enabled"),
     }
 }
 
@@ -1006,6 +1011,7 @@ fn known_from_resolved_effect(effect: &ResolvedResource) -> KnownResource {
         ResolvedResource::DirectoryLink(resource) => {
             KnownDirectoryLink::from_resolved(resource).into()
         }
+        ResolvedResource::Task(_) => unreachable!("task execution is not enabled"),
     }
 }
 

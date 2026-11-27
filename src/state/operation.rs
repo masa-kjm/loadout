@@ -1071,6 +1071,11 @@ impl RecordedAction {
                     kind: ActionKind::ReplaceEffect,
                 });
             }
+            crate::domain::desired::ResolvedResource::Task(_) => {
+                return Err(OperationRecordError::UnsupportedActionKind {
+                    kind: ActionKind::ReplaceEffect,
+                });
+            }
         };
         let precondition = condition_for_known_effect(action.old_effect());
         let postcondition = condition_for_known_effect(&final_effect);

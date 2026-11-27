@@ -10,12 +10,15 @@ use crate::domain::desired::{ResolvedDesired, ResolvedResource};
 use crate::domain::directory_link::ResolvedDirectoryLink;
 use crate::domain::file_copy::ResolvedFileCopy;
 use crate::domain::file_link::ResolvedFileLink;
+use crate::domain::task::{ResolvedTask, TaskApply, TaskExecution, TaskRemoval};
 
 const SHA256_PREFIX: &str = "sha256:";
 const RESOLVED_FILE_LINK_FORMAT: &str = "loadout.resolved-file-link.v1";
 const RESOLVED_FILE_COPY_FORMAT: &str = "loadout.resolved-file-copy.v1";
 const RESOLVED_DIRECTORY_LINK_FORMAT: &str = "loadout.resolved-directory-link.v1";
-const RESOLVED_DESIRED_FORMAT: &str = "loadout.resolved-desired.v5";
+const RESOLVED_DESIRED_FORMAT: &str = "loadout.resolved-desired.v7";
+const RESOLVED_TASK_FORMAT: &str = "loadout.resolved-task.v1";
+const TASK_OBSERVE_FORMAT: &str = "loadout.task-observe.v1";
 
 /// A SHA-256 hash of one canonical resolved file-link definition.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -36,6 +39,27 @@ impl DefinitionHash {
 }
 
 impl fmt::Display for DefinitionHash {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// A SHA-256 hash of one normalized task observation.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ObserveHash(String);
+
+impl ObserveHash {
+    pub(crate) fn parse(value: impl Into<String>) -> Result<Self, HashParseError> {
+        let value = value.into();
+        validate_hash(&value)?;
+        Ok(Self(value))
+    }
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ObserveHash {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
@@ -87,6 +111,19 @@ pub(crate) fn directory_link_definition_hash(
 ) -> Result<DefinitionHash, CanonicalHashError> {
     let definition = CanonicalDirectoryLink::from_resolved(resource)?;
     Ok(DefinitionHash(sha256(&canonical_json(&definition))))
+}
+
+pub(crate) fn task_definition_hash(resource: &ResolvedTask) -> DefinitionHash {
+    DefinitionHash(sha256(&canonical_json(
+        &CanonicalTaskDefinition::from_task(resource),
+    )))
+}
+
+pub(crate) fn task_observe_hash(resource: &ResolvedTask) -> ObserveHash {
+    ObserveHash(sha256(&canonical_json(&CanonicalTaskObserve {
+        format: TASK_OBSERVE_FORMAT,
+        observe: resource.observe(),
+    })))
 }
 
 /// Produces the desired-set hash from canonically ordered resolved resources.
@@ -205,27 +242,59 @@ impl CanonicalFileCopy {
 }
 
 #[derive(Serialize)]
-struct CanonicalDesired {
+struct CanonicalDesired<'a> {
     format: &'static str,
-    resources: Vec<CanonicalDesiredResource>,
+    resources: Vec<CanonicalDesiredResource<'a>>,
 }
 
 #[derive(Serialize)]
-struct CanonicalDesiredResource {
-    definition: CanonicalResolvedDefinition,
+struct CanonicalDesiredResource<'a> {
+    definition: CanonicalResolvedDefinition<'a>,
     resource_id: String,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum CanonicalResolvedDefinition {
+enum CanonicalResolvedDefinition<'a> {
     FileLink(CanonicalFileLink),
     FileCopy(CanonicalFileCopy),
     DirectoryLink(CanonicalDirectoryLink),
+    Task(CanonicalTaskDefinition<'a>),
 }
 
-impl CanonicalDesiredResource {
-    fn from_resolved(resource: &ResolvedResource) -> Result<Self, CanonicalHashError> {
+#[derive(Serialize)]
+struct CanonicalTaskDefinition<'a> {
+    format: &'static str,
+    #[serde(rename = "type")]
+    resource_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effect_key: Option<&'a str>,
+    observe: &'a TaskExecution,
+    apply: &'a TaskApply,
+    removal: &'a TaskRemoval,
+}
+
+impl<'a> CanonicalTaskDefinition<'a> {
+    fn from_task(task: &'a ResolvedTask) -> Self {
+        Self {
+            format: RESOLVED_TASK_FORMAT,
+            resource_type: "task",
+            effect_key: task.effect_key(),
+            observe: task.observe(),
+            apply: task.apply(),
+            removal: task.removal(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalTaskObserve<'a> {
+    format: &'static str,
+    observe: &'a TaskExecution,
+}
+
+impl<'a> CanonicalDesiredResource<'a> {
+    fn from_resolved(resource: &'a ResolvedResource) -> Result<Self, CanonicalHashError> {
         let definition = match resource {
             ResolvedResource::FileLink(resource) => {
                 CanonicalResolvedDefinition::FileLink(CanonicalFileLink::from_resolved(resource)?)
@@ -237,6 +306,9 @@ impl CanonicalDesiredResource {
                 CanonicalResolvedDefinition::DirectoryLink(CanonicalDirectoryLink::from_resolved(
                     resource,
                 )?)
+            }
+            ResolvedResource::Task(resource) => {
+                CanonicalResolvedDefinition::Task(CanonicalTaskDefinition::from_task(resource))
             }
         };
         Ok(Self {
@@ -316,6 +388,7 @@ mod tests {
     use crate::domain::paths::ResolvedPath;
     #[cfg(windows)]
     use crate::domain::paths::ResolvedPath;
+    use crate::domain::task::{TaskProcess, TaskRun, TaskStdin};
 
     #[cfg(unix)]
     fn file_link(resource_id: &str) -> ResolvedFileLink {
@@ -325,6 +398,98 @@ mod tests {
             ResolvedPath::new("/home/example/.gitconfig").unwrap(),
         )
         .unwrap()
+    }
+
+    fn process_execution(executable: &str, timeout_seconds: Option<u32>) -> TaskExecution {
+        TaskExecution {
+            run: TaskRun::Process(TaskProcess {
+                executable: executable.into(),
+                arguments: vec![],
+            }),
+            working_directory: "/work".into(),
+            inherit_env: vec![],
+            stdin: TaskStdin::Closed,
+            timeout_seconds,
+        }
+    }
+
+    #[test]
+    fn task_hash_inputs_are_exact_and_observe_approval_is_separate_from_effect_changes() {
+        let observe = process_execution("/bin/check", Some(15));
+        let apply = TaskApply {
+            execution: process_execution("/bin/install", None),
+            capture: None,
+        };
+        let base = ResolvedTask::new(
+            FullyQualifiedResourceId::parse("base/job").unwrap(),
+            Some("example:key".into()),
+            observe.clone(),
+            apply.clone(),
+            TaskRemoval::Persistent,
+        );
+        assert_eq!(
+            canonical_json(&CanonicalTaskDefinition::from_task(&base)),
+            br#"{"apply":{"execution":{"inherit_env":[],"run":{"process":{"arguments":[],"executable":"/bin/install"}},"stdin":"closed","working_directory":"/work"}},"effect_key":"example:key","format":"loadout.resolved-task.v1","observe":{"inherit_env":[],"run":{"process":{"arguments":[],"executable":"/bin/check"}},"stdin":"closed","timeout_seconds":15,"working_directory":"/work"},"removal":{"kind":"persistent"},"type":"task"}"#
+        );
+        assert_eq!(
+            canonical_json(&CanonicalTaskObserve { format: TASK_OBSERVE_FORMAT, observe: &observe }),
+            br#"{"format":"loadout.task-observe.v1","observe":{"inherit_env":[],"run":{"process":{"arguments":[],"executable":"/bin/check"}},"stdin":"closed","timeout_seconds":15,"working_directory":"/work"}}"#
+        );
+        assert_eq!(
+            task_definition_hash(&base).as_str(),
+            "sha256:bfed2fd33b1a84a6ad672140d0574891329408896df84ccedab5f8b9ffd6debe"
+        );
+        assert_eq!(
+            task_observe_hash(&base).as_str(),
+            "sha256:ac91959d695087d5f24dc5c05c49b8b3aca61ee643887a45da367de6699af9fc"
+        );
+        let desired =
+            ResolvedDesired::new(ProfileId::parse("base").unwrap(), [base.clone()]).unwrap();
+        assert_eq!(
+            desired_hash(&desired).unwrap().as_str(),
+            "sha256:85f06c13e98eb4c4dae7a7c6fc400d3f1d8fa16cdfbe6919186be6b6f36ff667"
+        );
+        let changed_apply = ResolvedTask::new(
+            base.resource_id().clone(),
+            base.effect_key().map(str::to_owned),
+            observe.clone(),
+            TaskApply {
+                execution: process_execution("/bin/update", None),
+                capture: None,
+            },
+            TaskRemoval::Persistent,
+        );
+        let changed_remove = ResolvedTask::new(
+            base.resource_id().clone(),
+            base.effect_key().map(str::to_owned),
+            observe.clone(),
+            apply.clone(),
+            TaskRemoval::Remove {
+                execution: Box::new(process_execution("/bin/remove", None)),
+            },
+        );
+        let changed_key = ResolvedTask::new(
+            base.resource_id().clone(),
+            Some("other:key".into()),
+            observe.clone(),
+            apply.clone(),
+            TaskRemoval::Persistent,
+        );
+        for changed in [&changed_apply, &changed_remove, &changed_key] {
+            assert_ne!(task_definition_hash(&base), task_definition_hash(changed));
+            assert_eq!(task_observe_hash(&base), task_observe_hash(changed));
+        }
+        let mut changed_observe = observe;
+        changed_observe.inherit_env.push("PATH".into());
+        let changed = ResolvedTask::new(
+            base.resource_id().clone(),
+            base.effect_key().map(str::to_owned),
+            changed_observe,
+            apply,
+            TaskRemoval::Persistent,
+        );
+        assert_ne!(task_definition_hash(&base), task_definition_hash(&changed));
+        assert_ne!(task_observe_hash(&base), task_observe_hash(&changed));
     }
 
     #[cfg(unix)]
@@ -373,7 +538,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             desired_hash(&desired).unwrap().as_str(),
-            "sha256:f6d27d6bd966506ca3ec084f594325fc10e28c4ce96ee1b0a016b7960ca779eb"
+            "sha256:557dfb22130a30da4583bff3e15b2987262ff28ac47eac2703b9abebfaff645b"
         );
     }
 
@@ -438,7 +603,7 @@ mod tests {
 
         assert_eq!(
             desired_hash(&desired).unwrap().as_str(),
-            "sha256:7002f3e20641065d944bb96653706783473e46e3cc6cbc8e7fe371437f7327c4"
+            "sha256:6a5896b53800def08880cb265f2f890c17462ab1431b1df9bae00c37261fb759"
         );
     }
 

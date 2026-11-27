@@ -34,7 +34,7 @@ pub(super) fn contribute(
     let desired_targets = desired
         .variants()
         .iter()
-        .map(|resource| resource.target_path().clone())
+        .filter_map(|resource| resource.target_path().cloned())
         .collect::<BTreeSet<_>>();
     let mut handed_off_known_ids = BTreeSet::new();
 

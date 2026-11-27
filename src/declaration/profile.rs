@@ -1,4 +1,4 @@
-//! Strict raw DTO for one discovered schema-7 file profile declaration.
+//! Strict raw DTO for one discovered schema-7 profile declaration.
 
 use std::collections::BTreeMap;
 
@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer};
 use serde_yaml::Value;
 
 use crate::declaration::schema::{ProfileSchemaVersionV7, deserialize_optional_string};
+use crate::declaration::task::TaskResourceDeclaration;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +24,8 @@ pub(crate) struct ProfileDeclaration {
     #[serde(default)]
     resource_dependencies: Vec<ResourceDependencyDeclaration>,
     resources: BTreeMap<String, FileResourceDeclaration>,
+    #[serde(skip)]
+    task_resources: BTreeMap<String, TaskResourceDeclaration>,
 }
 
 fn deserialize_optional_stages<'de, D>(
@@ -42,7 +45,44 @@ where
 
 impl ProfileDeclaration {
     pub(crate) fn parse(yaml: &str) -> Result<Self, serde_yaml::Error> {
-        serde_yaml::from_str(yaml)
+        let mut value: Value = serde_yaml::from_str(yaml)?;
+        let mut task_resources = BTreeMap::new();
+        if let Some(resources) = value
+            .as_mapping_mut()
+            .and_then(|root| root.get_mut(Value::String("resources".to_owned())))
+            .and_then(Value::as_mapping_mut)
+        {
+            let ids = resources
+                .iter()
+                .filter_map(|(id, resource)| {
+                    (resource
+                        .as_mapping()
+                        .and_then(|mapping| mapping.get(Value::String("type".to_owned())))
+                        .and_then(Value::as_str)
+                        == Some("task"))
+                    .then_some(id.clone())
+                })
+                .collect::<Vec<_>>();
+            for id in ids {
+                let resource = resources
+                    .remove(&id)
+                    .expect("collected task resource exists");
+                let declaration: TaskResourceDeclaration = serde_yaml::from_value(resource)?;
+                task_resources.insert(
+                    id.as_str()
+                        .ok_or_else(|| {
+                            <serde_yaml::Error as serde::de::Error>::custom(
+                                "resource ID must be a string",
+                            )
+                        })?
+                        .to_owned(),
+                    declaration,
+                );
+            }
+        }
+        let mut profile: Self = serde_yaml::from_value(value)?;
+        profile.task_resources = task_resources;
+        Ok(profile)
     }
     pub(crate) fn id(&self) -> &str {
         &self.id
@@ -59,6 +99,30 @@ impl ProfileDeclaration {
         self.resources
             .iter()
             .map(|(id, resource)| (id.as_str(), resource))
+    }
+    pub(crate) fn task_resources(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&str, &TaskResourceDeclaration)> {
+        self.task_resources
+            .iter()
+            .map(|(id, resource)| (id.as_str(), resource))
+    }
+    pub(crate) fn has_tasks(&self) -> bool {
+        !self.task_resources.is_empty()
+    }
+    pub(crate) fn all_resource_orchestration(
+        &self,
+    ) -> impl Iterator<Item = (&str, Option<&str>, &[String])> {
+        let mut resources = self
+            .resources()
+            .map(|(id, resource)| (id, resource.stage(), resource.depends_on()))
+            .chain(
+                self.task_resources()
+                    .map(|(id, resource)| (id, resource.stage(), resource.depends_on())),
+            )
+            .collect::<Vec<_>>();
+        resources.sort_by_key(|(id, _, _)| *id);
+        resources.into_iter()
     }
     pub(crate) fn stages(&self) -> impl Iterator<Item = (&str, &StageDeclaration)> {
         self.stages
@@ -451,5 +515,23 @@ mod tests {
         ] {
             assert!(ProfileDeclaration::parse(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn mixed_file_and_task_resources_preserve_identity_and_orchestration() {
+        let profile = ProfileDeclaration::parse("schema_version: 7\nid: base\nresources:\n  file:\n    type: file\n    stage: early\n    properties: { kind: file, source: { store: files, path: source }, target: /target, operation: link }\n  job:\n    type: task\n    stage: late\n    depends_on: [file]\n    properties:\n      observe: { run: { process: { executable: /bin/check, arguments: [] } }, working_directory: /work }\n      apply: { run: { process: { executable: /bin/run, arguments: [] } }, working_directory: /work }\n      persistent: true\n").unwrap();
+        assert_eq!(profile.resources().len(), 1);
+        assert_eq!(profile.task_resources().len(), 1);
+        assert_eq!(
+            profile
+                .all_resource_orchestration()
+                .map(|(id, _, _)| id)
+                .collect::<Vec<_>>(),
+            vec!["file", "job"]
+        );
+        assert_eq!(
+            profile.task_resources().next().unwrap().1.depends_on(),
+            &["file"]
+        );
     }
 }

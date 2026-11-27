@@ -554,7 +554,7 @@ fn schema_seven_task_declaration_stays_outside_normal_commands() {
     fixture.state(7);
     fs::write(
         fixture.root.join("portable/profiles/base.yaml"),
-        "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties: {}\n",
+        "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/check, arguments: [] } }\n        working_directory: /tmp\n      apply:\n        run: { process: { executable: /bin/apply, arguments: [] } }\n        working_directory: /tmp\n      persistent: true\n",
     )
     .unwrap();
     let before = fixture.snapshot();
@@ -568,6 +568,62 @@ fn schema_seven_task_declaration_stays_outside_normal_commands() {
         assert_ne!(output.status.code(), Some(0), "{}", text(&output));
         assert_eq!(fixture.snapshot(), before);
     }
+}
+
+#[test]
+fn schema_seven_task_profile_passes_current_generation_migration_validation() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    fs::write(
+        fixture.root.join("portable/profiles/base.yaml"),
+        "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/check, arguments: [] } }\n        working_directory: /tmp\n      apply:\n        run: { process: { executable: /bin/apply, arguments: [] } }\n        working_directory: /tmp\n      persistent: true\n",
+    ).unwrap();
+    let output = fixture.run(&[
+        "migrate",
+        "--config",
+        "../portable/config.yaml",
+        "--to-schema",
+        "7",
+        "--yes",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.root.join("state/loadout/state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["schema_version"], 7);
+    assert_eq!(
+        fs::read(fixture.root.join("home/managed-target")).unwrap(),
+        b"unchanged"
+    );
+}
+
+#[test]
+fn schema_five_and_seven_task_inventory_migrates_without_task_execution() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    fixture.profile("base", 5);
+    fs::write(
+        fixture.root.join("portable/profiles/task.yaml"),
+        "schema_version: 7\nid: task\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/check, arguments: [] } }\n        working_directory: /tmp\n      apply:\n        run: { process: { executable: /bin/apply, arguments: [] } }\n        working_directory: /tmp\n      persistent: true\n",
+    ).unwrap();
+    let output = fixture.run(&[
+        "migrate",
+        "--config",
+        "../portable/config.yaml",
+        "--to-schema",
+        "7",
+        "--yes",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(
+        fs::read_to_string(fixture.root.join("portable/profiles/base.yaml"))
+            .unwrap()
+            .contains("schema_version: 7")
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("home/managed-target")).unwrap(),
+        b"unchanged"
+    );
 }
 
 #[test]

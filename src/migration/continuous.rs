@@ -334,7 +334,23 @@ impl MigrationPlan {
             profiles.push(document);
         }
         validate_composition(&profile_ids, &includes)?;
-        let broadening = if target >= 6 {
+        let broadening = if target >= 6
+            && !profiles.iter().any(|document| {
+                profiles::profile_version(std::str::from_utf8(&document.candidate).unwrap_or(""))
+                    .is_ok_and(|version| version == 5)
+            }) {
+            for document in &mut profiles {
+                if target == 7 && document.source_generation == 6 {
+                    let source = std::str::from_utf8(&document.candidate).map_err(|_| {
+                        PlanError::Invalid("converted profile is not UTF-8".to_owned())
+                    })?;
+                    document.candidate = schema_6_to_7::convert_profile(source)
+                        .map_err(PlanError::Invalid)?
+                        .into_bytes();
+                }
+            }
+            Vec::new()
+        } else if target >= 6 {
             let inventory = profiles
                 .iter()
                 .map(|document| {

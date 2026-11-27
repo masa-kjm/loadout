@@ -32,6 +32,9 @@ use crate::inspection::source::{
     verify_directory_source, verify_directory_source_for_execution, verify_regular_source,
 };
 
+mod task;
+use task::{ResolvedTaskInput, TaskSourceProof};
+
 /// Canonical Desired state and the source proofs needed to execute it safely.
 ///
 /// The planner receives only `desired`. The accompanying source proofs remain outside the planner boundary, but retain the physical store-root and relative-path facts needed for the executor's immediate recheck.
@@ -42,6 +45,7 @@ pub(crate) struct ResolvedApplyInput {
     verified_sources: BTreeMap<FullyQualifiedResourceId, VerifiedSource>,
     verified_directory_sources:
         BTreeMap<FullyQualifiedResourceId, crate::inspection::source::VerifiedDirectorySource>,
+    verified_task_sources: BTreeMap<FullyQualifiedResourceId, Vec<TaskSourceProof>>,
 }
 
 impl ResolvedApplyInput {
@@ -64,6 +68,11 @@ impl ResolvedApplyInput {
     {
         &self.verified_directory_sources
     }
+    pub(crate) fn verified_task_sources(
+        &self,
+    ) -> &BTreeMap<FullyQualifiedResourceId, Vec<TaskSourceProof>> {
+        &self.verified_task_sources
+    }
 
     fn into_desired(self) -> ResolvedDesired {
         self.desired
@@ -79,6 +88,7 @@ impl ResolvedApplyInput {
             checked_instances: Vec::new(),
             verified_sources,
             verified_directory_sources: BTreeMap::new(),
+            verified_task_sources: BTreeMap::new(),
         }
     }
 }
@@ -474,6 +484,33 @@ pub(crate) fn validate_migration_inventory(
                         ));
                     }
                 }
+                if target_generation == 7 {
+                    let stores = &protected_store_paths
+                        .as_ref()
+                        .expect("target 7 has store validation")
+                        .0;
+                    for (local_id, resource) in
+                        profiles[&instance.definition].declaration.task_resources()
+                    {
+                        let local_id =
+                            ResourceId::parse(local_id.to_owned()).map_err(|source| {
+                                ResolverError::InvalidIdentifier {
+                                    role: "resource ID",
+                                    value: local_id.to_owned(),
+                                    source,
+                                }
+                            })?;
+                        let resource_id =
+                            FullyQualifiedResourceId::in_instance(&instance.name, &local_id);
+                        task::resolve_task(
+                            resource_id,
+                            resource.properties(),
+                            instance,
+                            context,
+                            stores,
+                        )?;
+                    }
+                }
             }
             Ok(instances)
         })();
@@ -540,8 +577,8 @@ fn can_be_migration_root(profile: &ProfileDeclaration) -> bool {
         .iter()
         .all(|include| include.stage().is_none_or(|stage| phases.contains(stage)))
         && profile
-            .resources()
-            .all(|(_, resource)| resource.stage().is_none_or(|stage| phases.contains(stage)))
+            .all_resource_orchestration()
+            .all(|(_, stage, _)| stage.is_none_or(|stage| phases.contains(stage)))
 }
 
 /// Resolves every declared local-store root for a read-only configuration view.
@@ -563,12 +600,13 @@ pub(crate) fn resolve(
     environment: &EnvironmentConfig,
     selected_root_profile: Option<&str>,
 ) -> Result<ResolvedDesired, ResolverError> {
-    let (root_profile, resources, orchestration, _) =
-        resolve_resource_inputs(context, environment, selected_root_profile)?;
-    let resources = resources
+    let (root_profile, resources, tasks, orchestration, _) =
+        resolve_resource_inputs(context, environment, selected_root_profile, false)?;
+    let mut resources = resources
         .into_iter()
         .map(resolve_resource_for_desired)
         .collect::<Result<Vec<_>, _>>()?;
+    resources.extend(tasks.into_iter().map(|task| task.resource.into()));
     ResolvedDesired::new(root_profile, resources)
         .map(|desired| desired.with_orchestration(orchestration))
         .map_err(ResolverError::InvalidDesired)
@@ -582,11 +620,12 @@ pub(crate) fn resolve_for_apply(
     environment: &EnvironmentConfig,
     selected_root_profile: Option<&str>,
 ) -> Result<ResolvedApplyInput, ResolverError> {
-    let (root_profile, resources, orchestration, checked_instances) =
-        resolve_resource_inputs(context, environment, selected_root_profile)?;
+    let (root_profile, resources, tasks, orchestration, checked_instances) =
+        resolve_resource_inputs(context, environment, selected_root_profile, false)?;
     let mut resolved_resources = Vec::new();
     let mut verified_sources = BTreeMap::new();
     let mut verified_directory_sources = BTreeMap::new();
+    let mut verified_task_sources = BTreeMap::new();
     for resource in resources {
         if resource.kind == FileKind::Directory {
             let source =
@@ -636,6 +675,10 @@ pub(crate) fn resolve_for_apply(
             }
         });
     }
+    for task in tasks {
+        verified_task_sources.insert(task.resource.resource_id().clone(), task.proofs);
+        resolved_resources.push(task.resource.into());
+    }
     let desired = ResolvedDesired::new(root_profile, resolved_resources)
         .map(|desired| desired.with_orchestration(orchestration))
         .map_err(ResolverError::InvalidDesired)?;
@@ -644,6 +687,37 @@ pub(crate) fn resolve_for_apply(
         checked_instances,
         verified_sources,
         verified_directory_sources,
+        verified_task_sources,
+    })
+}
+
+/// Resolves task declarations for internal task-contract tests while the CLI entrance remains closed.
+#[allow(dead_code)]
+pub(crate) fn resolve_with_tasks(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root_profile: Option<&str>,
+) -> Result<ResolvedApplyInput, ResolverError> {
+    let (root_profile, resources, tasks, orchestration, checked_instances) =
+        resolve_resource_inputs(context, environment, selected_root_profile, true)?;
+    let mut resolved_resources = resources
+        .into_iter()
+        .map(resolve_resource_for_desired)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut verified_task_sources = BTreeMap::new();
+    for task in tasks {
+        verified_task_sources.insert(task.resource.resource_id().clone(), task.proofs);
+        resolved_resources.push(task.resource.into());
+    }
+    let desired = ResolvedDesired::new(root_profile, resolved_resources)
+        .map(|desired| desired.with_orchestration(orchestration))
+        .map_err(ResolverError::InvalidDesired)?;
+    Ok(ResolvedApplyInput {
+        desired,
+        checked_instances,
+        verified_sources: BTreeMap::new(),
+        verified_directory_sources: BTreeMap::new(),
+        verified_task_sources,
     })
 }
 
@@ -706,20 +780,21 @@ fn content_fingerprint(path: &ResolvedPath) -> Result<ContentFingerprint, Resolv
         .map_err(ResolverError::InvalidContentFingerprint)
 }
 
+type ResolvedResourceInputs = (
+    ProfileId,
+    Vec<ResolvedResourceInput>,
+    Vec<ResolvedTaskInput>,
+    ResolvedOrchestration,
+    Vec<String>,
+);
+
 fn resolve_resource_inputs(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
     selected_root_profile: Option<&str>,
-) -> Result<
-    (
-        ProfileId,
-        Vec<ResolvedResourceInput>,
-        ResolvedOrchestration,
-        Vec<String>,
-    ),
-    ResolverError,
-> {
-    let profiles = discover_profiles(context, environment)?;
+    allow_tasks: bool,
+) -> Result<ResolvedResourceInputs, ResolverError> {
+    let profiles = discover_profiles_impl(context, environment, allow_tasks)?;
     let root_profile = select_root_profile(environment, selected_root_profile, &profiles)?;
     let composed_profiles = compose_instances(&root_profile, &profiles)?;
     let checked_instances = composed_profiles
@@ -735,6 +810,7 @@ fn resolve_resource_inputs(
     let protected_paths = ProtectedPaths::new(context, profile_paths)?;
 
     let mut resources = Vec::new();
+    let mut task_resources = Vec::new();
     for instance in composed_profiles {
         let profile = profiles
             .get(&instance.definition)
@@ -822,8 +898,31 @@ fn resolve_resource_inputs(
                 source_path: source_components,
             });
         }
+        for (raw_resource_id, resource) in profile.declaration.task_resources() {
+            let local = ResourceId::parse(raw_resource_id.to_owned()).map_err(|source| {
+                ResolverError::InvalidIdentifier {
+                    role: "resource ID",
+                    value: raw_resource_id.to_owned(),
+                    source,
+                }
+            })?;
+            let resource_id = FullyQualifiedResourceId::in_instance(&instance.name, &local);
+            task_resources.push(task::resolve_task(
+                resource_id,
+                resource.properties(),
+                &instance,
+                context,
+                &stores,
+            )?);
+        }
     }
-    Ok((root_profile, resources, orchestration, checked_instances))
+    Ok((
+        root_profile,
+        resources,
+        task_resources,
+        orchestration,
+        checked_instances,
+    ))
 }
 
 #[derive(Debug)]
@@ -835,6 +934,14 @@ struct DiscoveredProfile {
 fn discover_profiles(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
+) -> Result<BTreeMap<ProfileId, DiscoveredProfile>, ResolverError> {
+    discover_profiles_impl(context, environment, false)
+}
+
+fn discover_profiles_impl(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    allow_tasks: bool,
 ) -> Result<BTreeMap<ProfileId, DiscoveredProfile>, ResolverError> {
     #[cfg(test)]
     crate::test_support::assert_desired_dependencies_allowed();
@@ -908,6 +1015,9 @@ fn discover_profiles(
                     source,
                 }
             })?;
+            if !allow_tasks && declaration.has_tasks() {
+                return Err(ResolverError::TaskNotEnabled { path: profile_path });
+            }
             let id = ProfileId::parse(declaration.id().to_owned()).map_err(|source| {
                 ResolverError::InvalidIdentifier {
                     role: "profile ID",
@@ -1250,8 +1360,8 @@ fn resolve_orchestration(
         .flat_map(|instance| {
             profiles[&instance.definition]
                 .declaration
-                .resources()
-                .map(move |(local, _)| format!("{}/{local}", instance.name))
+                .all_resource_orchestration()
+                .map(move |(local, _, _)| format!("{}/{local}", instance.name))
         })
         .collect::<BTreeSet<_>>();
     let mut edges: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
@@ -1259,9 +1369,9 @@ fn resolve_orchestration(
     for instance in instances {
         let declaration = &profiles[&instance.definition].declaration;
         let owner = instance.name.to_string();
-        for (local, resource) in declaration.resources() {
+        for (local, _, depends_on) in declaration.all_resource_orchestration() {
             let after = format!("{owner}/{local}");
-            for reference in resource.depends_on() {
+            for reference in depends_on {
                 valid_orchestration_name(reference, "depends_on")?;
                 let before = format!("{owner}/{reference}");
                 insert_dependency(
@@ -1425,15 +1535,15 @@ fn walk_memberships(
             reason: "included profiles must not declare stages",
         });
     }
-    for (local, resource) in declaration.resources() {
+    for (local, stage, _) in declaration.all_resource_orchestration() {
         valid_orchestration_name(local, "resource ID")?;
-        if let Some(name) = resource.stage() {
+        if let Some(name) = stage {
             valid_orchestration_name(name, "resource stage")?;
         }
         let effective = inherited
             .as_ref()
             .map(|(name, _)| name.clone())
-            .or_else(|| resource.stage().map(ToOwned::to_owned));
+            .or_else(|| stage.map(ToOwned::to_owned));
         if let Some(name) = &effective
             && !phases.contains(name)
         {
@@ -1447,7 +1557,7 @@ fn walk_memberships(
             .as_ref()
             .map(|(_, source)| format!("{source}; resource={local}"))
             .or_else(|| {
-                resource.stage().map(|_| {
+                stage.map(|_| {
                     format!(
                         "profile={}; include_path={current}; resource={local}; field=stage",
                         instance.definition
@@ -1975,6 +2085,13 @@ pub(crate) enum ResolverError {
         path: PathBuf,
         source: serde_yaml::Error,
     },
+    TaskNotEnabled {
+        path: PathBuf,
+    },
+    InvalidTask {
+        resource_id: FullyQualifiedResourceId,
+        reason: String,
+    },
     InvalidIdentifier {
         role: &'static str,
         value: String,
@@ -2152,6 +2269,15 @@ impl fmt::Display for ResolverError {
                     path.display()
                 )
             }
+            Self::TaskNotEnabled { path } => write!(
+                formatter,
+                "task resources are not enabled in normal commands: {}",
+                path.display()
+            ),
+            Self::InvalidTask {
+                resource_id,
+                reason,
+            } => write!(formatter, "invalid task {resource_id}: {reason}"),
             Self::InvalidIdentifier {
                 role,
                 value,
@@ -2340,6 +2466,8 @@ impl std::error::Error for ResolverError {
             | Self::InvalidConfigurationPath { .. }
             | Self::ProfileDiscoveryNotDirectory { .. }
             | Self::ProfileDiscoveryLinkOrReparsePoint { .. }
+            | Self::TaskNotEnabled { .. }
+            | Self::InvalidTask { .. }
             | Self::DuplicateProfileId { .. }
             | Self::MissingRootProfile
             | Self::RootProfileNotDiscovered { .. }

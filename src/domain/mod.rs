@@ -35,3 +35,6 @@ pub(crate) mod paths;
 
 #[allow(dead_code)]
 pub(crate) mod plan;
+
+#[allow(dead_code)]
+pub(crate) mod task;

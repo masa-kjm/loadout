@@ -5,5 +5,6 @@
 pub(crate) mod environment_config;
 pub(crate) mod profile;
 pub(crate) mod runtime_config;
+pub(crate) mod task;
 
 mod schema;

@@ -154,8 +154,8 @@ struct MigrationArgs {
     #[arg(
         long,
         value_name = "N",
-        value_parser = clap::value_parser!(u32).range(4..=6),
-        help = "Select managed-document schema generation 4, 5, or 6."
+        value_parser = clap::value_parser!(u32).range(4..=7),
+        help = "Select managed-document schema generation 4, 5, 6, or 7."
     )]
     to_schema: Option<u32>,
     #[arg(long, help = "Proceed without an interactive confirmation prompt.")]
@@ -606,7 +606,7 @@ mod tests {
             vec!["migrate", "state", "--config", "config.yaml"],
             vec!["migrate", "profiles", "--config", "config.yaml"],
             vec!["migrate", "--config", "config.yaml", "--to-schema", "3"],
-            vec!["migrate", "--config", "config.yaml", "--to-schema", "7"],
+            vec!["migrate", "--config", "config.yaml", "--to-schema", "8"],
         ] {
             assert!(parse_strings(&args).is_err(), "{args:?} must reject");
         }

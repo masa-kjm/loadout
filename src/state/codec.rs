@@ -42,6 +42,7 @@ pub(super) struct StateDocument {
     resources: BTreeMap<String, PersistedKnownResource>,
     applied_lifecycle_topology: PersistedTopology,
     active_operation: Option<PersistedOperationRecord>,
+    manual_resolutions: Vec<serde_json::Value>,
 }
 
 impl StateDocument {
@@ -65,6 +66,7 @@ impl StateDocument {
             resources,
             applied_lifecycle_topology: PersistedTopology::from_topology(state.known().topology()),
             active_operation,
+            manual_resolutions: Vec::new(),
         })
     }
 
@@ -73,6 +75,11 @@ impl StateDocument {
             return Err(StateDecodeError::UnsupportedSchemaVersion {
                 actual: self.schema_version,
             });
+        }
+        if !self.manual_resolutions.is_empty() {
+            return Err(StateDecodeError::InvalidTopology(
+                "task manual resolutions are not supported yet",
+            ));
         }
         let resources = self
             .resources
@@ -2144,7 +2151,7 @@ mod tests {
     #[test]
     fn applied_topology_rejects_members_and_endpoints_absent_from_known() {
         let base = current_document(json!({
-            "schema_version": 6,
+            "schema_version": 7,
             "resources": {},
             "active_operation": null,
         }));
@@ -2281,7 +2288,7 @@ mod tests {
         )
         .unwrap();
         let document = current_document(json!({
-            "schema_version": 6,
+            "schema_version": 7,
             "resources": { "base/nvim": { "definition_hash": directory_link_definition_hash(&old).unwrap().as_str(), "effect": { "kind": "directory_link", "source_path": old.source_path().as_ref(), "target_path": old.target_path().as_ref(), "link_target": old.source_path().as_ref() } } },
             "active_operation": { "id": "op-directory", "desired_hash": format!("sha256:{}", "a".repeat(64)), "actions": { "a1": {
                 "kind": "replace_directory_link", "resource_id": "base/nvim",
@@ -2471,6 +2478,7 @@ mod tests {
     // Paths are platform-local values only; these tests never access the filesystem.
     fn current_document(mut document: Value) -> Value {
         document["schema_version"] = json!(CURRENT_MANAGED_GENERATION);
+        document["manual_resolutions"] = json!([]);
         document["applied_lifecycle_topology"] = json!({
             "current": [], "historical": [],
         });
@@ -2547,6 +2555,19 @@ mod tests {
         document
     }
 
+    #[test]
+    fn task_action_and_manual_resolution_are_closed_until_task_execution_is_ready() {
+        assert!(serde_json::from_str::<PersistedActionKind>("\"run_task\"").is_err());
+        let document = current_document(json!({
+            "resources": {},
+            "active_operation": null,
+        }));
+        let mut with_resolution = document;
+        with_resolution["manual_resolutions"] = json!([{"id": "resolution-1"}]);
+        let decoded: StateDocument = serde_json::from_value(with_resolution).unwrap();
+        assert!(decoded.into_state().is_err());
+    }
+
     fn document_fixture(kind: &str, status: &str) -> Value {
         let root = std::env::temp_dir().join("loadout-codec-fixture");
         let source = root.join("store").join("config");
@@ -2578,7 +2599,7 @@ mod tests {
             });
         }
         current_document(json!({
-            "schema_version": 6,
+            "schema_version": 7,
             "resources": resources,
             "active_operation": {
                 "id": "op-fixture",
@@ -2640,7 +2661,7 @@ mod tests {
         .unwrap();
         let definition_hash = definition_hash_for_copy_known(&old_copy).unwrap();
         let document = current_document(json!({
-            "schema_version": 6,
+            "schema_version": 7,
             "resources": {"base/config": {
                 "definition_hash": definition_hash.as_str(),
                 "effect": {
@@ -2730,7 +2751,7 @@ mod tests {
         let target = root.join("home").join(".config");
         let fingerprint = format!("sha256:{}", "b".repeat(64));
         let document = current_document(json!({
-            "schema_version": 6,
+            "schema_version": 7,
             "resources": {},
             "active_operation": {
                 "id": "op-copy",
@@ -2787,7 +2808,7 @@ mod tests {
     fn active_copy_without_its_recorded_temporary_is_rejected() {
         let root = std::env::temp_dir().join("loadout-codec-copy-operation-missing-temp");
         let document = current_document(json!({
-            "schema_version": 6,
+            "schema_version": 7,
             "resources": {},
             "active_operation": {
                 "id": "op-copy",
@@ -2847,7 +2868,7 @@ mod tests {
         .unwrap();
         let definition = definition_hash_for_copy_known(&copy).unwrap();
         let fixture = current_document(json!({
-            "schema_version": 6,
+            "schema_version": 7,
             "resources": {"base/config": {
                 "definition_hash": definition.as_str(),
                 "effect": {"kind": "file_copy", "source_path": source.as_ref(), "target_path": target.as_ref(), "content_fingerprint": fingerprint.as_str()}

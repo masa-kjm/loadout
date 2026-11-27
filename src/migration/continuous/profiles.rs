@@ -1,6 +1,6 @@
 //! Profile-specific validation and in-memory route composition.
 
-use super::super::{schema_3_to_4, schema_4_to_5, schema_5_to_6};
+use super::super::{schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7};
 use super::{PlanError, PlannedDocument, Route, routes, select_routes};
 use crate::declaration::environment_config::EnvironmentConfig;
 use crate::declaration::profile::{
@@ -39,7 +39,7 @@ pub(super) fn plan_document(
     let route = select_routes(registry, from, target)?;
     let mut candidate = text.to_owned();
     for edge in &route {
-        if edge.to == 6 {
+        if edge.to == 6 || edge.to == 7 {
             continue;
         }
         candidate = (edge.profile)(&candidate).map_err(PlanError::Invalid)?;
@@ -108,10 +108,15 @@ pub(super) fn validate_completed_inventory(
         let candidate = std::str::from_utf8(&document.candidate)
             .map_err(|_| PlanError::Invalid("converted profile is not UTF-8".to_owned()))?;
         let id = profile_facts(profile_version(candidate)?, candidate)?.0;
-        let current = validation_documents
+        let intermediate = validation_documents
             .as_ref()
             .map(|documents| documents[&id].clone())
             .unwrap_or_else(|| candidate.to_owned());
+        let current = if target < 7 {
+            schema_6_to_7::convert_profile(&intermediate).map_err(PlanError::Invalid)?
+        } else {
+            intermediate
+        };
         let declaration = ProfileDeclaration::parse(&current)
             .map_err(|error| PlanError::Invalid(error.to_string()))?;
         let id = ProfileId::parse(declaration.id().to_owned())
@@ -253,8 +258,13 @@ pub(super) fn profile_facts(
         4 => schema_4_to_5::profile_facts_continuous(source)
             .map_err(|error| PlanError::Invalid(error.to_string())),
         5 => schema_5_to_6::profile::profile_facts(source).map_err(PlanError::Invalid),
-        6 => {
-            let profile = ProfileDeclaration::parse(source)
+        6 | 7 => {
+            let normalized = if version == 6 {
+                schema_6_to_7::convert_profile(source).map_err(PlanError::Invalid)?
+            } else {
+                source.to_owned()
+            };
+            let profile = ProfileDeclaration::parse(&normalized)
                 .map_err(|error| PlanError::Invalid(error.to_string()))?;
             let id = ProfileId::parse(profile.id().to_owned())
                 .map_err(|error| PlanError::Invalid(error.to_string()))?;
@@ -317,7 +327,7 @@ pub(super) fn profile_facts(
         }
         _ => Err(PlanError::UnsupportedGeneration {
             from: version,
-            target: 5,
+            target: 7,
         }),
     }
 }

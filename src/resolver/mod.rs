@@ -352,7 +352,7 @@ pub(crate) fn validate_migration_inventory(
         if !profile.declaration.parameters().is_empty() {
             continue;
         }
-        if target_generation == 6 && !can_be_migration_root(&profile.declaration) {
+        if target_generation >= 6 && !can_be_migration_root(&profile.declaration) {
             if default_profile == Some(root.as_str()) {
                 return Err(ResolverError::InvalidMigrationCandidate {
                     root: root.clone(),
@@ -365,7 +365,7 @@ pub(crate) fn validate_migration_inventory(
         let result = (|| -> Result<Vec<ResolvedInstance>, ResolverError> {
             let instances = compose_instances(root, &profiles)?;
             resolve_orchestration(&instances, &profiles)?;
-            let protected_store_paths = if target_generation == 6 {
+            let protected_store_paths = if target_generation >= 6 {
                 let stores = resolve_stores(context, environment)?;
                 let protected_paths = ProtectedPaths::new(
                     context,
@@ -486,11 +486,11 @@ pub(crate) fn validate_migration_inventory(
                 relation: "resource stage",
                 reason: "does not name a root phase",
                 ..
-            }) if target_generation == 6 && default_profile != Some(root.as_str()) => {
+            }) if target_generation >= 6 && default_profile != Some(root.as_str()) => {
                 // This profile needs a phase supplied by an enclosing root.
                 continue;
             }
-            Err(error) if target_generation == 6 => {
+            Err(error) if target_generation >= 6 => {
                 return Err(ResolverError::InvalidMigrationCandidate {
                     root: root.clone(),
                     reason: error.to_string(),
@@ -499,7 +499,7 @@ pub(crate) fn validate_migration_inventory(
             Err(error) => return Err(error),
         }
     }
-    if target_generation == 6 {
+    if target_generation >= 6 {
         if let Some(default) = default_profile {
             let id = ProfileId::parse(default.to_owned()).map_err(|source| {
                 ResolverError::InvalidIdentifier {
@@ -2477,14 +2477,14 @@ mod tests {
         profiles.insert(
             root.clone(),
             (
-                ProfileDeclaration::parse("schema_version: 6\nid: root\nstages: { early: { after: [] } }\nincludes: [{ id: child, stage: early }]\nresources: {}\n").unwrap(),
+                ProfileDeclaration::parse("schema_version: 7\nid: root\nstages: { early: { after: [] } }\nincludes: [{ id: child, stage: early }]\nresources: {}\n").unwrap(),
                 workspace.path("root.yaml"),
             ),
         );
         profiles.insert(
             child.clone(),
             (
-                ProfileDeclaration::parse("schema_version: 6\nid: child\nresources:\n  item:\n    type: file\n    stage: early\n    properties: { kind: file, source: { store: dotfiles, path: item }, target: ~/.item, operation: link }\n").unwrap(),
+                ProfileDeclaration::parse("schema_version: 7\nid: child\nresources:\n  item:\n    type: file\n    stage: early\n    properties: { kind: file, source: { store: dotfiles, path: item }, target: ~/.item, operation: link }\n").unwrap(),
                 workspace.path("child.yaml"),
             ),
         );
@@ -2515,14 +2515,14 @@ mod tests {
             (
                 root.clone(),
                 (
-                    ProfileDeclaration::parse("schema_version: 6\nid: root\nincludes: [{ id: child }]\nresources: {}\n").unwrap(),
+                    ProfileDeclaration::parse("schema_version: 7\nid: root\nincludes: [{ id: child }]\nresources: {}\n").unwrap(),
                     workspace.path("root.yaml"),
                 ),
             ),
             (
                 child,
                 (
-                    ProfileDeclaration::parse("schema_version: 6\nid: child\nstages: { early: { after: [] } }\nresources: {}\n").unwrap(),
+                    ProfileDeclaration::parse("schema_version: 7\nid: child\nstages: { early: { after: [] } }\nresources: {}\n").unwrap(),
                     workspace.path("child.yaml"),
                 ),
             ),
@@ -2546,21 +2546,21 @@ mod tests {
             (
                 root.clone(),
                 (
-                    ProfileDeclaration::parse("schema_version: 6\nid: root\nstages: { early: { after: [] } }\nincludes: [{ id: branch, stage: early }]\nresources: {}\n").unwrap(),
+                    ProfileDeclaration::parse("schema_version: 7\nid: root\nstages: { early: { after: [] } }\nincludes: [{ id: branch, stage: early }]\nresources: {}\n").unwrap(),
                     workspace.path("root.yaml"),
                 ),
             ),
             (
                 branch.clone(),
                 (
-                    ProfileDeclaration::parse("schema_version: 6\nid: branch\nincludes: [{ id: leaf }]\nresources: {}\n").unwrap(),
+                    ProfileDeclaration::parse("schema_version: 7\nid: branch\nincludes: [{ id: leaf }]\nresources: {}\n").unwrap(),
                     workspace.path("branch.yaml"),
                 ),
             ),
             (
                 leaf,
                 (
-                    ProfileDeclaration::parse("schema_version: 6\nid: leaf\nresources:\n  item:\n    type: file\n    stage: early\n    properties: { kind: file, source: { store: dotfiles, path: item }, target: ~/.item, operation: link }\n").unwrap(),
+                    ProfileDeclaration::parse("schema_version: 7\nid: leaf\nresources:\n  item:\n    type: file\n    stage: early\n    properties: { kind: file, source: { store: dotfiles, path: item }, target: ~/.item, operation: link }\n").unwrap(),
                     workspace.path("leaf.yaml"),
                 ),
             ),
@@ -2585,7 +2585,7 @@ mod tests {
                 .collect::<String>();
             format!("includes:\n{entries}")
         };
-        format!("schema_version: 6\nid: {id}\n{includes}resources:\n{resources}")
+        format!("schema_version: 7\nid: {id}\n{includes}resources:\n{resources}")
     }
 
     fn file_resource(resource_id: &str, source: &str, target: &str) -> String {
@@ -2637,15 +2637,15 @@ mod tests {
     #[test]
     fn schema_six_root_phases_override_nested_subtrees_and_local_fallback() {
         let root = format!(
-            "schema_version: 6\nid: root\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [early] }}\nincludes:\n  - {{ id: child, as: child, stage: early }}\nresources:\n{}",
+            "schema_version: 7\nid: root\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [early] }}\nincludes:\n  - {{ id: child, as: child, stage: early }}\nresources:\n{}",
             schema_six_resource("own", Some("late"), &[])
         );
         let child = format!(
-            "schema_version: 6\nid: child\nincludes:\n  - {{ id: leaf, as: leaf, stage: late }}\nresources:\n{}",
+            "schema_version: 7\nid: child\nincludes:\n  - {{ id: leaf, as: leaf, stage: late }}\nresources:\n{}",
             schema_six_resource("item", Some("late"), &[])
         );
         let leaf = format!(
-            "schema_version: 6\nid: leaf\nresources:\n{}",
+            "schema_version: 7\nid: leaf\nresources:\n{}",
             schema_six_resource("item", Some("late"), &[])
         );
         let result =
@@ -2681,9 +2681,9 @@ mod tests {
     #[test]
     fn schema_six_rejects_child_phases_and_missing_root_phases() {
         let root =
-            "schema_version: 6\nid: root\nincludes: [{ id: child }]\nresources: {}\n".to_owned();
+            "schema_version: 7\nid: root\nincludes: [{ id: child }]\nresources: {}\n".to_owned();
         let child = format!(
-            "schema_version: 6\nid: child\nstages:\n  early: {{ after: [] }}\nresources:\n{}",
+            "schema_version: 7\nid: child\nstages:\n  early: {{ after: [] }}\nresources:\n{}",
             schema_six_resource("item", Some("early"), &[])
         );
         assert!(
@@ -2692,14 +2692,14 @@ mod tests {
         );
         assert!(schema_six_orchestration("child", &[("child", child)]).is_ok());
         let empty_stage_child =
-            "schema_version: 6\nid: child\nstages: {}\nresources: {}\n".to_owned();
+            "schema_version: 7\nid: child\nstages: {}\nresources: {}\n".to_owned();
         assert!(
             schema_six_orchestration(
                 "root",
                 &[
                     (
                         "root",
-                        "schema_version: 6\nid: root\nincludes: [{ id: child }]\nresources: {}\n"
+                        "schema_version: 7\nid: root\nincludes: [{ id: child }]\nresources: {}\n"
                             .to_owned()
                     ),
                     ("child", empty_stage_child)
@@ -2708,7 +2708,7 @@ mod tests {
             .is_err()
         );
         let child = format!(
-            "schema_version: 6\nid: child\nresources:\n{}",
+            "schema_version: 7\nid: child\nresources:\n{}",
             schema_six_resource("item", Some("early"), &[])
         );
         assert!(
@@ -2720,10 +2720,10 @@ mod tests {
     #[test]
     fn schema_six_repeated_paths_check_membership_and_stable_provenance() {
         let leaf = format!(
-            "schema_version: 6\nid: leaf\nresources:\n{}",
+            "schema_version: 7\nid: leaf\nresources:\n{}",
             schema_six_resource("item", Some("early"), &[])
         );
-        let root = "schema_version: 6\nid: root\nstages:\n  early: { after: [] }\n  late: { after: [] }\nincludes:\n  - { id: leaf, as: shared, stage: early }\n  - { id: leaf, as: shared }\nresources: {}\n".to_owned();
+        let root = "schema_version: 7\nid: root\nstages:\n  early: { after: [] }\n  late: { after: [] }\nincludes:\n  - { id: leaf, as: shared, stage: early }\n  - { id: leaf, as: shared }\nresources: {}\n".to_owned();
         let result =
             schema_six_orchestration("root", &[("root", root), ("leaf", leaf.clone())]).unwrap();
         let item = &result.resources()[0];
@@ -2732,7 +2732,7 @@ mod tests {
             item.stage_source(),
             Some("profile=root; include_path=root/shared; field=includes.stage; resource=item")
         );
-        let conflict = "schema_version: 6\nid: root\nstages:\n  early: { after: [] }\n  late: { after: [] }\nincludes:\n  - { id: leaf, as: shared, stage: early }\n  - { id: leaf, as: shared, stage: late }\nresources: {}\n".to_owned();
+        let conflict = "schema_version: 7\nid: root\nstages:\n  early: { after: [] }\n  late: { after: [] }\nincludes:\n  - { id: leaf, as: shared, stage: early }\n  - { id: leaf, as: shared, stage: late }\nresources: {}\n".to_owned();
         assert!(matches!(
             schema_six_orchestration("root", &[("root", conflict), ("leaf", leaf)]),
             Err(ResolverError::InvalidOrchestrationRelation {
@@ -2745,10 +2745,10 @@ mod tests {
     #[test]
     fn schema_six_equal_nested_assignment_prefers_lexical_alias_path() {
         let leaf = format!(
-            "schema_version: 6\nid: leaf\nresources:\n{}",
+            "schema_version: 7\nid: leaf\nresources:\n{}",
             schema_six_resource("item", Some("early"), &[])
         );
-        let branch = "schema_version: 6\nid: branch\nincludes: [{ id: leaf, as: nested, stage: early }]\nresources: {}\n".to_owned();
+        let branch = "schema_version: 7\nid: branch\nincludes: [{ id: leaf, as: nested, stage: early }]\nresources: {}\n".to_owned();
         let root = |reverse: bool| {
             let includes = if reverse {
                 "  - { id: branch, as: branch }\n  - { id: branch, as: branch, stage: early }"
@@ -2756,7 +2756,7 @@ mod tests {
                 "  - { id: branch, as: branch, stage: early }\n  - { id: branch, as: branch }"
             };
             format!(
-                "schema_version: 6\nid: root\nstages:\n  early: {{ after: [] }}\nincludes:\n{includes}\nresources: {{}}\n"
+                "schema_version: 7\nid: root\nstages:\n  early: {{ after: [] }}\nincludes:\n{includes}\nresources: {{}}\n"
             )
         };
         for reverse in [false, true] {
@@ -2784,17 +2784,17 @@ mod tests {
     #[test]
     fn schema_six_rejects_invalid_overridden_stage_and_parent_alias_ambiguity() {
         let child = format!(
-            "schema_version: 6\nid: child\nresources:\n{}",
+            "schema_version: 7\nid: child\nresources:\n{}",
             schema_six_resource("item", Some("bad/name"), &[])
         );
-        let root = "schema_version: 6\nid: root\nstages:\n  early: { after: [] }\nincludes: [{ id: child, stage: early }]\nresources: {}\n".to_owned();
+        let root = "schema_version: 7\nid: root\nstages:\n  early: { after: [] }\nincludes: [{ id: child, stage: early }]\nresources: {}\n".to_owned();
         assert!(schema_six_orchestration("root", &[("root", root), ("child", child)]).is_err());
         let child = format!(
-            "schema_version: 6\nid: child\nresources:\n{}",
+            "schema_version: 7\nid: child\nresources:\n{}",
             schema_six_resource("item", None, &[])
         );
         let root = format!(
-            "schema_version: 6\nid: root\nincludes:\n  - {{ id: child, as: same }}\n  - {{ id: child, as: same }}\nresource_dependencies:\n  - {{ before: same/item, after: own }}\nresources:\n{}",
+            "schema_version: 7\nid: root\nincludes:\n  - {{ id: child, as: same }}\n  - {{ id: child, as: same }}\nresource_dependencies:\n  - {{ before: same/item, after: own }}\nresources:\n{}",
             schema_six_resource("own", None, &[])
         );
         assert!(matches!(
@@ -2809,11 +2809,11 @@ mod tests {
     #[test]
     fn schema_six_parent_dependencies_are_canonical_and_duplicates_reject() {
         let child = format!(
-            "schema_version: 6\nid: child\nresources:\n{}",
+            "schema_version: 7\nid: child\nresources:\n{}",
             schema_six_resource("item", None, &[])
         );
         let root = format!(
-            "schema_version: 6\nid: root\nincludes: [{{ id: child, as: one }}]\nresource_dependencies:\n  - {{ before: one/item, after: own }}\nresources:\n{}",
+            "schema_version: 7\nid: root\nincludes: [{{ id: child, as: one }}]\nresource_dependencies:\n  - {{ before: one/item, after: own }}\nresources:\n{}",
             schema_six_resource("own", None, &[])
         );
         let result =
@@ -2841,7 +2841,7 @@ mod tests {
                 .is_err()
         );
         let qualified = format!(
-            "schema_version: 6\nid: root\nincludes: [{{ id: child, as: one }}]\nresources:\n{}",
+            "schema_version: 7\nid: root\nincludes: [{{ id: child, as: one }}]\nresources:\n{}",
             schema_six_resource("own", None, &["one/item"])
         );
         assert!(
@@ -2857,11 +2857,11 @@ mod tests {
             "stages:\n  a: { after: [b, b] }\n  b: { after: [] }\n",
             "stages:\n  a: { after: [missing] }\n",
         ] {
-            let root = format!("schema_version: 6\nid: root\n{stages}resources: {{}}\n");
+            let root = format!("schema_version: 7\nid: root\n{stages}resources: {{}}\n");
             assert!(schema_six_orchestration("root", &[("root", root)]).is_err());
         }
         let child = format!(
-            "schema_version: 6\nid: child\nresources:\n{}",
+            "schema_version: 7\nid: child\nresources:\n{}",
             schema_six_resource("item", None, &[])
         );
         for before in [
@@ -2872,7 +2872,7 @@ mod tests {
             "one/item/extra",
         ] {
             let root = format!(
-                "schema_version: 6\nid: root\nincludes: [{{ id: child, as: one }}]\nresource_dependencies: [{{ before: {before}, after: own }}]\nresources:\n{}",
+                "schema_version: 7\nid: root\nincludes: [{{ id: child, as: one }}]\nresource_dependencies: [{{ before: {before}, after: own }}]\nresources:\n{}",
                 schema_six_resource("own", None, &[])
             );
             assert!(
@@ -2886,7 +2886,7 @@ mod tests {
     #[test]
     fn schema_six_permutations_keep_canonical_order_and_sources() {
         let child = format!(
-            "schema_version: 6\nid: child\nresources:\n{}",
+            "schema_version: 7\nid: child\nresources:\n{}",
             schema_six_resource("item", None, &[])
         );
         let make_root = |reverse: bool| {
@@ -2901,7 +2901,7 @@ mod tests {
                 "  early: { after: [] }\n  late: { after: [early] }"
             };
             format!(
-                "schema_version: 6\nid: root\nstages:\n{stages}\nincludes:\n{includes}\nresource_dependencies:\n  - {{ before: first/item, after: second/item }}\nresources:\n{}",
+                "schema_version: 7\nid: root\nstages:\n{stages}\nincludes:\n{includes}\nresource_dependencies:\n  - {{ before: first/item, after: second/item }}\nresources:\n{}",
                 schema_six_resource("own", Some("late"), &[])
             )
         };
@@ -2919,14 +2919,14 @@ mod tests {
     #[test]
     fn schema_six_parent_paths_follow_nested_edges_and_reject_sibling_capture() {
         let leaf = format!(
-            "schema_version: 6\nid: leaf\nresources:\n{}",
+            "schema_version: 7\nid: leaf\nresources:\n{}",
             schema_six_resource("item", None, &[])
         );
         let branch = format!(
-            "schema_version: 6\nid: branch\nincludes: [{{ id: leaf, as: nested }}]\nresources:\n{}",
+            "schema_version: 7\nid: branch\nincludes: [{{ id: leaf, as: nested }}]\nresources:\n{}",
             schema_six_resource("own", None, &[])
         );
-        let root = "schema_version: 6\nid: root\nincludes: [{ id: branch, as: branch }]\nresource_dependencies: [{ before: branch/nested/item, after: branch/own }]\nresources: {}\n".to_owned();
+        let root = "schema_version: 7\nid: root\nincludes: [{ id: branch, as: branch }]\nresource_dependencies: [{ before: branch/nested/item, after: branch/own }]\nresources: {}\n".to_owned();
         let resolved = schema_six_orchestration(
             "root",
             &[
@@ -2949,10 +2949,10 @@ mod tests {
             ["root/branch/nested/item"]
         );
         let sibling = format!(
-            "schema_version: 6\nid: branch\nincludes: [{{ id: leaf, as: nested }}]\nresource_dependencies: [{{ before: root/other/item, after: own }}]\nresources:\n{}",
+            "schema_version: 7\nid: branch\nincludes: [{{ id: leaf, as: nested }}]\nresource_dependencies: [{{ before: root/other/item, after: own }}]\nresources:\n{}",
             schema_six_resource("own", None, &[])
         );
-        let root = "schema_version: 6\nid: root\nincludes: [{ id: branch, as: branch }, { id: leaf, as: other }]\nresources: {}\n".to_owned();
+        let root = "schema_version: 7\nid: root\nincludes: [{ id: branch, as: branch }, { id: leaf, as: other }]\nresources: {}\n".to_owned();
         assert!(
             schema_six_orchestration(
                 "root",
@@ -2961,12 +2961,12 @@ mod tests {
             .is_err()
         );
         let same_instance = format!(
-            "schema_version: 6\nid: root\nresource_dependencies: [{{ before: first, after: second }}]\nresources:\n{}{}",
+            "schema_version: 7\nid: root\nresource_dependencies: [{{ before: first, after: second }}]\nresources:\n{}{}",
             schema_six_resource("first", None, &[]),
             schema_six_resource("second", None, &[])
         );
         assert!(schema_six_orchestration("root", &[("root", same_instance)]).is_err());
-        let root_alias = "schema_version: 6\nid: root\nincludes: [{ id: leaf, as: root }]\nresource_dependencies: [{ before: root/item, after: own }]\nresources:\n  own:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: file }\n      target: ~/.own\n      operation: link\n".to_owned();
+        let root_alias = "schema_version: 7\nid: root\nincludes: [{ id: leaf, as: root }]\nresource_dependencies: [{ before: root/item, after: own }]\nresources:\n  own:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: file }\n      target: ~/.own\n      operation: link\n".to_owned();
         assert!(schema_six_orchestration("root", &[("root", root_alias), ("leaf", leaf)]).is_err());
     }
 
@@ -2977,11 +2977,11 @@ mod tests {
         workspace.write("store/root", "root");
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 6\nid: base\nresources:\n  config:\n    type: file\n    stage: prepare\n    properties:\n      kind: file\n      source: { store: dotfiles, path: base }\n      target: ~/.base\n      operation: link\n",
+            "schema_version: 7\nid: base\nresources:\n  config:\n    type: file\n    stage: prepare\n    properties:\n      kind: file\n      source: { store: dotfiles, path: base }\n      target: ~/.base\n      operation: link\n",
         );
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 6\nid: root\nincludes:\n  - { id: base, as: first }\nstages:\n  prepare: { after: [] }\n  deploy: { after: [prepare] }\nresource_dependencies: [{ before: first/config, after: managed }]\nresources:\n  managed:\n    type: file\n    stage: deploy\n    properties:\n      kind: file\n      source: { store: dotfiles, path: root }\n      target: ~/.root\n      operation: link\n",
+            "schema_version: 7\nid: root\nincludes:\n  - { id: base, as: first }\nstages:\n  prepare: { after: [] }\n  deploy: { after: [prepare] }\nresource_dependencies: [{ before: first/config, after: managed }]\nresources:\n  managed:\n    type: file\n    stage: deploy\n    properties:\n      kind: file\n      source: { store: dotfiles, path: root }\n      target: ~/.root\n      operation: link\n",
         );
 
         let resolved = resolve(
@@ -3027,15 +3027,15 @@ mod tests {
         workspace.write("store/root", "root");
         workspace.write(
             "profiles/theme.yaml",
-            "schema_version: 6\nid: theme\nresources:\n  config:\n    type: file\n    stage: prepare\n    properties:\n      kind: file\n      source: { store: dotfiles, path: theme }\n      target: ~/.theme\n      operation: link\n",
+            "schema_version: 7\nid: theme\nresources:\n  config:\n    type: file\n    stage: prepare\n    properties:\n      kind: file\n      source: { store: dotfiles, path: theme }\n      target: ~/.theme\n      operation: link\n",
         );
         workspace.write(
             "profiles/editor.yaml",
-            "schema_version: 6\nid: editor\nincludes:\n  - { id: theme, as: theme }\nresources: {}\n",
+            "schema_version: 7\nid: editor\nincludes:\n  - { id: theme, as: theme }\nresources: {}\n",
         );
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 6\nid: root\nincludes:\n  - { id: editor, as: editor }\nstages:\n  prepare: { after: [] }\n  deploy: { after: [prepare] }\nresource_dependencies: [{ before: editor/theme/config, after: managed }]\nresources:\n  managed:\n    type: file\n    stage: deploy\n    properties:\n      kind: file\n      source: { store: dotfiles, path: root }\n      target: ~/.root\n      operation: link\n",
+            "schema_version: 7\nid: root\nincludes:\n  - { id: editor, as: editor }\nstages:\n  prepare: { after: [] }\n  deploy: { after: [prepare] }\nresource_dependencies: [{ before: editor/theme/config, after: managed }]\nresources:\n  managed:\n    type: file\n    stage: deploy\n    properties:\n      kind: file\n      source: { store: dotfiles, path: root }\n      target: ~/.root\n      operation: link\n",
         );
 
         let resolved = resolve(
@@ -3078,7 +3078,7 @@ mod tests {
         let workspace = TestWorkspace::new();
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 6\nid: root\nstages:\n  local: { after: [] }\nresources:\n  managed:\n    type: file\n    stage: root/local\n    properties:\n      kind: file\n      source: { store: dotfiles, path: missing }\n      target: ~/.root\n      operation: link\n",
+            "schema_version: 7\nid: root\nstages:\n  local: { after: [] }\nresources:\n  managed:\n    type: file\n    stage: root/local\n    properties:\n      kind: file\n      source: { store: dotfiles, path: missing }\n      target: ~/.root\n      operation: link\n",
         );
 
         let error = resolve(
@@ -3103,7 +3103,7 @@ mod tests {
         let workspace = TestWorkspace::new();
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 6\nid: root\nstages:\n  first: { after: [missing] }\nresources: {}\n",
+            "schema_version: 7\nid: root\nstages:\n  first: { after: [missing] }\nresources: {}\n",
         );
 
         let error = resolve(
@@ -3201,15 +3201,15 @@ mod tests {
         workspace.write("store/git/config", "content");
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 6\nid: base\nparameters: { target: string }\nresources:\n  git:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: git/config }\n      target: { parameter: target }\n      operation: link\n",
+            "schema_version: 7\nid: base\nparameters: { target: string }\nresources:\n  git:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: git/config }\n      target: { parameter: target }\n      operation: link\n",
         );
         workspace.write(
             "profiles/parent.yaml",
-            "schema_version: 6\nid: parent\nparameters: { target: string }\nincludes:\n  - id: base\n    as: named-base\n    with: { target: { parameter: target } }\nresources: {}\n",
+            "schema_version: 7\nid: parent\nparameters: { target: string }\nincludes:\n  - id: base\n    as: named-base\n    with: { target: { parameter: target } }\nresources: {}\n",
         );
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 6\nid: workstation\nincludes:\n  - id: parent\n    as: named-parent\n    with: { target: ~/.gitconfig }\nresources: {}\n",
+            "schema_version: 7\nid: workstation\nincludes:\n  - id: parent\n    as: named-parent\n    with: { target: ~/.gitconfig }\nresources: {}\n",
         );
         let resolved = resolve(
             &workspace.context(),
@@ -3233,11 +3233,11 @@ mod tests {
         workspace.write("store/git/work", "content");
         workspace.write(
             "profiles/reusable.yaml",
-            "schema_version: 6\nid: reusable\nparameters: { source-path: string, target: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: { parameter: source-path } }\n      target: { parameter: target }\n      operation: link\n",
+            "schema_version: 7\nid: reusable\nparameters: { source-path: string, target: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: { parameter: source-path } }\n      target: { parameter: target }\n      operation: link\n",
         );
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 6\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\nresources: {}\n",
+            "schema_version: 7\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\nresources: {}\n",
         );
         let environment = environment(Some("workstation"), &["../profiles"], "../store");
         let resolved = resolve(&workspace.context(), &environment, None).unwrap();
@@ -3252,7 +3252,7 @@ mod tests {
 
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 6\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\n  - id: reusable\n    as: second\n    with: { source-path: git/work, target: ~/.gitconfig-second }\nresources: {}\n",
+            "schema_version: 7\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\n  - id: reusable\n    as: second\n    with: { source-path: git/work, target: ~/.gitconfig-second }\nresources: {}\n",
         );
         let resolved = resolve(&workspace.context(), &environment, None).unwrap();
         assert_eq!(resolved.resources().len(), 2);
@@ -3263,7 +3263,7 @@ mod tests {
 
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 6\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig-second }\nresources: {}\n",
+            "schema_version: 7\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig-second }\nresources: {}\n",
         );
         assert!(matches!(
             resolve(&workspace.context(), &environment, None),
@@ -3272,7 +3272,7 @@ mod tests {
 
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 6\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: ../outside, target: ~/.gitconfig }\nresources: {}\n",
+            "schema_version: 7\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: ../outside, target: ~/.gitconfig }\nresources: {}\n",
         );
         assert!(matches!(
             resolve(&workspace.context(), &environment, None),
@@ -3285,7 +3285,7 @@ mod tests {
         let workspace = TestWorkspace::new();
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 6\nid: base\nparameters: { kind: string, operation: string, target: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: kind }\n      source: { store: dotfiles, path: config }\n      target: { parameter: target }\n      operation: { parameter: operation }\n",
+            "schema_version: 7\nid: base\nparameters: { kind: string, operation: string, target: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: kind }\n      source: { store: dotfiles, path: config }\n      target: { parameter: target }\n      operation: { parameter: operation }\n",
         );
 
         let profiles = declared_profiles(
@@ -3322,7 +3322,7 @@ mod tests {
         workspace.write("store/git/config", "content");
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 6\nid: base\nparameters: { target: string }\nresources: {}\n",
+            "schema_version: 7\nid: base\nparameters: { target: string }\nresources: {}\n",
         );
         let base_environment = environment(Some("base"), &["../profiles"], "../store");
         assert!(matches!(
@@ -3332,7 +3332,7 @@ mod tests {
 
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 6\nid: workstation\nincludes:\n  - id: base\n    as: shared\n    with: { target: ~/.one }\n  - id: base\n    as: shared\n    with: { target: ~/.two }\nresources: {}\n",
+            "schema_version: 7\nid: workstation\nincludes:\n  - id: base\n    as: shared\n    with: { target: ~/.one }\n  - id: base\n    as: shared\n    with: { target: ~/.two }\nresources: {}\n",
         );
         let environment = environment(Some("workstation"), &["../profiles"], "../store");
         assert!(matches!(
@@ -3346,11 +3346,11 @@ mod tests {
         let workspace = TestWorkspace::new();
         workspace.write(
             "profiles/reusable.yaml",
-            "schema_version: 6\nid: reusable\nparameters: { target: string }\nresources: {}\n",
+            "schema_version: 7\nid: reusable\nparameters: { target: string }\nresources: {}\n",
         );
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 6\nid: root\nresources: {}\n",
+            "schema_version: 7\nid: root\nresources: {}\n",
         );
         let roots = discovered_roots(
             &workspace.context(),
@@ -3396,7 +3396,7 @@ mod tests {
         let environment = environment_without_stores("root", &["../profiles"]);
         workspace.write(
             "profiles/child.yaml",
-            "schema_version: 6\nid: child\nparameters: { text: string, count: integer, enabled: boolean, values: list }\nresources: {}\n",
+            "schema_version: 7\nid: child\nparameters: { text: string, count: integer, enabled: boolean, values: list }\nresources: {}\n",
         );
 
         for (name, include, expected) in [
@@ -3424,7 +3424,7 @@ mod tests {
             workspace.write(
                 "profiles/root.yaml",
                 &format!(
-                    "schema_version: 6\nid: root\nincludes:\n  - {include}\nresources: {{}}\n"
+                    "schema_version: 7\nid: root\nincludes:\n  - {include}\nresources: {{}}\n"
                 ),
             );
             let _no_targets = crate::test_support::forbid_target_inspection();
@@ -3492,11 +3492,11 @@ mod tests {
         let environment = environment_without_stores("root", &["../profiles"]);
         workspace.write(
             "profiles/child.yaml",
-            "schema_version: 6\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: missing }\n      source: { store: dotfiles, path: config }\n      target: { parameter: value }\n      operation: link\n",
+            "schema_version: 7\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: missing }\n      source: { store: dotfiles, path: config }\n      target: { parameter: value }\n      operation: link\n",
         );
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 6\nid: root\nincludes:\n  - id: child\n    as: child\n    with: { value: ~/.config }\nresources: {}\n",
+            "schema_version: 7\nid: root\nincludes:\n  - id: child\n    as: child\n    with: { value: ~/.config }\nresources: {}\n",
         );
         let _no_targets = crate::test_support::forbid_target_inspection();
         let _no_mutation = crate::test_support::forbid_mutation();
@@ -3509,7 +3509,7 @@ mod tests {
 
         workspace.write(
             "profiles/child.yaml",
-            "schema_version: 6\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: value }\n      source: { store: dotfiles, path: config }\n      target: ~/.config\n      operation: link\n",
+            "schema_version: 7\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: value }\n      source: { store: dotfiles, path: config }\n      target: ~/.config\n      operation: link\n",
         );
         let error = resolve(&context, &environment, None).unwrap_err();
         assert!(matches!(
@@ -3520,7 +3520,7 @@ mod tests {
 
         workspace.write(
             "profiles/child.yaml",
-            "schema_version: 6\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: [file]\n      source: { store: dotfiles, path: config }\n      target: ~/.config\n      operation: link\n",
+            "schema_version: 7\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: [file]\n      source: { store: dotfiles, path: config }\n      target: ~/.config\n      operation: link\n",
         );
         let error = resolve(&context, &environment, None).unwrap_err();
         assert!(matches!(
@@ -3536,11 +3536,11 @@ mod tests {
         workspace.write("store/config", "content");
         workspace.write(
             "profiles/child.yaml",
-            "schema_version: 6\nid: child\nparameters: { target: string, values: list }\nresources:\n  config:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: config }\n      target: { parameter: target }\n      operation: link\n",
+            "schema_version: 7\nid: child\nparameters: { target: string, values: list }\nresources:\n  config:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: config }\n      target: { parameter: target }\n      operation: link\n",
         );
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 6\nid: root\nincludes:\n  - id: child\n    as: first\n    with: { target: ~/.first, values: [one, 2, true] }\n  - id: child\n    as: first\n    with: { values: [one, 2, true], target: ~/.first }\n  - id: child\n    as: second\n    with: { target: ~/.second, values: [one, 2, true] }\nresources: {}\n",
+            "schema_version: 7\nid: root\nincludes:\n  - id: child\n    as: first\n    with: { target: ~/.first, values: [one, 2, true] }\n  - id: child\n    as: first\n    with: { values: [one, 2, true], target: ~/.first }\n  - id: child\n    as: second\n    with: { target: ~/.second, values: [one, 2, true] }\nresources: {}\n",
         );
 
         let resolved = resolve(

@@ -95,6 +95,8 @@ impl Fixture {
                 "{{\"schema_version\":{generation},\"resources\":{{}},\"active_operation\":null}}"
             ),
             5 => "{\"schema_version\":5,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
+            6 => "{\"schema_version\":6,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
+            7 => "{\"schema_version\":7,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null,\"manual_resolutions\":[]}".to_owned(),
             _ => panic!("unsupported fixture generation"),
         };
         fs::write(self.root.join("state/loadout/state.json"), value).unwrap();
@@ -147,14 +149,17 @@ fn presentation_lists_full_write_set_and_noninteractive_decline_changes_nothing(
     assert!(report.contains("migration: state and profiles"), "{report}");
     assert!(report.contains("documents: 4"), "{report}");
     assert!(
-        report.contains("route: 3 -> 4 -> 5 -> 6; write: yes"),
+        report.contains("route: 3 -> 4 -> 5 -> 6 -> 7; write: yes"),
         "{report}"
     );
     assert!(
-        report.contains("route: 4 -> 5 -> 6; write: yes"),
+        report.contains("route: 4 -> 5 -> 6 -> 7; write: yes"),
         "{report}"
     );
-    assert!(report.contains("route: 5 -> 6; write: yes"), "{report}");
+    assert!(
+        report.contains("route: 5 -> 6 -> 7; write: yes"),
+        "{report}"
+    );
     assert!(report.contains("write set: 4 document(s)"), "{report}");
     assert!(
         report.contains("normal commands after migration: available"),
@@ -179,13 +184,14 @@ fn one_confirmed_command_migrates_state_and_profiles_to_default_generation() {
     let report = text(&output);
     assert_eq!(output.status.code(), Some(0), "{report}");
     assert!(
-        report.contains("migration completed: schema 6; published 3 document(s)"),
+        report.contains("migration completed: schema 7; published 3 document(s)"),
         "{report}"
     );
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture.root.join("state/loadout/state.json")).unwrap())
             .unwrap();
-    assert_eq!(state["schema_version"], 6);
+    assert_eq!(state["schema_version"], 7);
+    assert_eq!(state["manual_resolutions"], serde_json::json!([]));
     for name in ["base", "middle"] {
         assert!(
             fs::read_to_string(
@@ -195,7 +201,7 @@ fn one_confirmed_command_migrates_state_and_profiles_to_default_generation() {
                     .join(format!("{name}.yaml"))
             )
             .unwrap()
-            .contains("schema_version: 6")
+            .contains("schema_version: 7")
         );
     }
     assert_eq!(
@@ -226,7 +232,7 @@ fn target_four_warns_then_target_five_completes() {
     assert_eq!(output.status.code(), Some(0), "{report}");
     assert!(
         report
-            .matches("schema-6-only readers cannot read older documents")
+            .matches("schema-7-only readers cannot read older documents")
             .count()
             >= 2,
         "{report}"
@@ -273,7 +279,7 @@ fn absent_state_stays_absent_and_mixed_profiles_resume() {
                     .join(format!("{name}.yaml"))
             )
             .unwrap()
-            .contains("schema_version: 6")
+            .contains("schema_version: 7")
         );
     }
 }
@@ -310,7 +316,7 @@ fn old_subcommands_and_unsupported_targets_are_input_errors_without_writes() {
             "--config",
             "../portable/config.yaml",
             "--to-schema",
-            "7",
+            "8",
             "--yes",
         ],
     ] {
@@ -540,4 +546,252 @@ fn dual_use_stage_profile_rejects_before_any_document_publication() {
         assert!(report.contains(expected), "{report}");
     }
     assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn schema_seven_task_declaration_stays_outside_normal_commands() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    fs::write(
+        fixture.root.join("portable/profiles/base.yaml"),
+        "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties: {}\n",
+    )
+    .unwrap();
+    let before = fixture.snapshot();
+    for arguments in [
+        vec!["validate", "--config", "../portable/config.yaml"],
+        vec!["plan", "--config", "../portable/config.yaml"],
+        vec!["status", "--config", "../portable/config.yaml"],
+        vec!["apply", "--config", "../portable/config.yaml", "--yes"],
+    ] {
+        let output = fixture.run(&arguments);
+        assert_ne!(output.status.code(), Some(0), "{}", text(&output));
+        assert_eq!(fixture.snapshot(), before);
+    }
+}
+
+#[test]
+fn schema_seven_task_state_rejects_before_recovery_or_new_operation() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    fixture.profile("base", 7);
+    let state_path = fixture.root.join("state/loadout/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["resources"]["base/job"] = serde_json::json!({
+        "definition_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "effect": {"kind": "task"}
+    });
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let before = fixture.snapshot();
+    for arguments in [
+        vec!["plan", "--config", "../portable/config.yaml"],
+        vec!["status", "--config", "../portable/config.yaml"],
+        vec!["apply", "--config", "../portable/config.yaml", "--yes"],
+        vec!["diff"],
+    ] {
+        let output = fixture.run(&arguments);
+        assert_ne!(output.status.code(), Some(0), "{}", text(&output));
+        assert_eq!(fixture.snapshot(), before);
+    }
+    let validate = fixture.run(&["validate", "--config", "../portable/config.yaml"]);
+    assert_eq!(validate.status.code(), Some(0), "{}", text(&validate));
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn six_to_seven_keeps_file_known_and_nonempty_topology_without_target_mutation() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    fs::create_dir(fixture.root.join("store")).unwrap();
+    fs::write(fixture.root.join("store/source"), "source").unwrap();
+    fs::write(
+        fixture.root.join("portable/config.yaml"),
+        format!(
+            "schema_version: 2\ndefault_profile: base\nprofile_discovery:\n  paths: [profiles]\nstores:\n  files:\n    type: local\n    properties: {{ path: {} }}\n",
+            fixture.root.join("store").display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("portable/profiles/base.yaml"),
+        "schema_version: 7\nid: base\nstages: { build: { after: [] } }\nresources:\n  item:\n    stage: build\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: files, path: source }\n      target: ~/linked-target\n",
+    )
+    .unwrap();
+    let setup = fixture.run(&["apply", "--config", "../portable/config.yaml", "--yes"]);
+    assert_eq!(setup.status.code(), Some(0), "{}", text(&setup));
+    let state_path = fixture.root.join("state/loadout/state.json");
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(
+        !old["applied_lifecycle_topology"]["current"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    old["schema_version"] = serde_json::json!(6);
+    old.as_object_mut().unwrap().remove("manual_resolutions");
+    let expected_resources = old["resources"].clone();
+    let expected_topology = old["applied_lifecycle_topology"].clone();
+    fs::write(&state_path, serde_json::to_vec(&old).unwrap()).unwrap();
+    let profile_path = fixture.root.join("portable/profiles/base.yaml");
+    fs::write(
+        &profile_path,
+        fs::read_to_string(&profile_path).unwrap().replacen(
+            "schema_version: 7",
+            "schema_version: 6",
+            1,
+        ),
+    )
+    .unwrap();
+    let target_before = fs::read_link(fixture.root.join("home/linked-target")).unwrap();
+    let store_before = fs::read(fixture.root.join("store/source")).unwrap();
+
+    let output = fixture.run(&["migrate", "--config", "../portable/config.yaml", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let migrated: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(migrated["schema_version"], 7);
+    assert_eq!(migrated["manual_resolutions"], serde_json::json!([]));
+    assert_eq!(migrated["resources"], expected_resources);
+    assert_eq!(migrated["applied_lifecycle_topology"], expected_topology);
+    assert_eq!(
+        fs::read_link(fixture.root.join("home/linked-target")).unwrap(),
+        target_before
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("store/source")).unwrap(),
+        store_before
+    );
+}
+
+#[test]
+fn six_to_seven_rejects_active_operation_before_any_publication() {
+    let fixture = Fixture::new();
+    fixture.state(6);
+    fixture.profile("base", 6);
+    let state_path = fixture.root.join("state/loadout/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["active_operation"] = serde_json::json!({"id": "unfinished"});
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let before = fixture.snapshot();
+
+    let output = fixture.run(&["migrate", "--config", "../portable/config.yaml", "--yes"]);
+    assert_ne!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(text(&output).contains("active operation"));
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn schema_seven_task_action_and_manual_audit_stay_outside_normal_commands() {
+    for task_field in ["action", "manual_resolution"] {
+        let fixture = Fixture::new();
+        fixture.state(7);
+        fixture.profile("base", 7);
+        let state_path = fixture.root.join("state/loadout/state.json");
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        if task_field == "action" {
+            state["active_operation"] = serde_json::json!({
+                "id": "unfinished",
+                "desired_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "actions": {"a1": {"kind": "run_task", "resource_id": "base/job"}},
+                "schedule": ["a1"],
+                "skip_reasons": {},
+                "graph": {}
+            });
+        } else {
+            state["manual_resolutions"] = serde_json::json!([{"id": "resolution-1"}]);
+        }
+        fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let before = fixture.snapshot();
+        for arguments in [
+            vec!["plan", "--config", "../portable/config.yaml"],
+            vec!["apply", "--config", "../portable/config.yaml", "--yes"],
+            vec!["diff"],
+        ] {
+            let output = fixture.run(&arguments);
+            assert_ne!(
+                output.status.code(),
+                Some(0),
+                "{task_field}: {}",
+                text(&output)
+            );
+            assert_eq!(fixture.snapshot(), before);
+        }
+        let validate = fixture.run(&["validate", "--config", "../portable/config.yaml"]);
+        assert_eq!(
+            validate.status.code(),
+            Some(0),
+            "{task_field}: {}",
+            text(&validate)
+        );
+        assert_eq!(fixture.snapshot(), before);
+    }
+}
+
+#[test]
+fn schema_one_runtime_is_read_without_implicit_promotion() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    fixture.profile("base", 7);
+    let runtime = fixture.root.join("runtime-config/loadout/loadout.yaml");
+    fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    fs::write(
+        &runtime,
+        format!(
+            "schema_version: 1\nconfig_path: {}\n",
+            fixture.root.join("portable/config.yaml").display()
+        ),
+    )
+    .unwrap();
+    let before = fixture.snapshot();
+    for arguments in [vec!["validate"], vec!["plan"]] {
+        let output = fixture.run(&arguments);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        assert_eq!(fixture.snapshot(), before);
+    }
+}
+
+#[test]
+fn interrupted_six_to_seven_resumes_from_published_state() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    fixture.profile("base", 6);
+    let state_before = fs::read(fixture.root.join("state/loadout/state.json")).unwrap();
+    let target_before = fs::read(fixture.root.join("home/managed-target")).unwrap();
+
+    let output = fixture.run(&["migrate", "--config", "../portable/config.yaml", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(text(&output).contains("published 1 document(s)"));
+    assert_eq!(
+        fs::read(fixture.root.join("state/loadout/state.json")).unwrap(),
+        state_before
+    );
+    assert!(
+        fs::read_to_string(fixture.root.join("portable/profiles/base.yaml"))
+            .unwrap()
+            .contains("schema_version: 7")
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("home/managed-target")).unwrap(),
+        target_before
+    );
+}
+
+#[test]
+fn invalid_runtime_approval_rejects_normal_commands_without_mutation() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    fixture.profile("base", 7);
+    let runtime = fixture.root.join("runtime-config/loadout/loadout.yaml");
+    fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    fs::write(&runtime, "schema_version: 2\ntask_observe_approvals:\n  - environment_config: relative/config.yaml\n    resource_id: base/job\n    observe_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000\n").unwrap();
+    let before = fixture.snapshot();
+    for arguments in [vec!["validate"], vec!["plan"], vec!["apply", "--yes"]] {
+        let output = fixture.run(&arguments);
+        assert_ne!(output.status.code(), Some(0), "{}", text(&output));
+        assert_eq!(fixture.snapshot(), before);
+    }
 }

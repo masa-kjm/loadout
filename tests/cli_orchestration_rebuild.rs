@@ -78,7 +78,7 @@ impl Fixture {
         self.write(
             "portable/profiles/base.yaml",
             &format!(
-                "schema_version: 6\nid: base\nstages:\n  first: {{ after: [{first_after}] }}\n  second: {{ after: [{second_after}] }}\nresources:\n{resources}"
+                "schema_version: 7\nid: base\nstages:\n  first: {{ after: [{first_after}] }}\n  second: {{ after: [{second_after}] }}\nresources:\n{resources}"
             ),
         );
     }

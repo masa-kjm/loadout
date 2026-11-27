@@ -8,7 +8,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{declaration::runtime_config::RuntimeConfig, domain::paths::ResolvedPath};
+use crate::{
+    declaration::runtime_config::{RuntimeConfig, TaskObserveApproval},
+    domain::paths::ResolvedPath,
+};
 
 static NEXT_TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -19,6 +22,7 @@ pub(crate) struct UsePreparation {
     prior: Option<String>,
     prior_document: Option<String>,
     candidate: String,
+    approvals: Vec<TaskObserveApproval>,
 }
 
 impl UsePreparation {
@@ -101,25 +105,30 @@ pub(crate) fn prepare(
         )
     })?;
     inspect_existing_parent_prefix(parent)?;
-    let (prior, prior_document) = match inspect_destination(&destination)? {
+    let (prior, prior_document, approvals) = match inspect_destination(&destination)? {
         Some(()) => {
             let document = fs::read_to_string(&destination).map_err(|source| {
                 io_error("read existing runtime configuration", &destination, source)
             })?;
             let runtime = RuntimeConfig::parse(&document)
                 .map_err(|source| invalid(&destination, source.to_string()))?;
-            (runtime.config_path().map(str::to_owned), Some(document))
+            (
+                runtime.config_path().map(str::to_owned),
+                Some(document),
+                runtime.approvals().to_vec(),
+            )
         }
-        None => (None, None),
+        None => (None, None, Vec::new()),
     };
     let candidate = selected.to_string();
-    RuntimeConfig::selected_config(&candidate)
+    RuntimeConfig::selected_config_with_approvals(&candidate, &approvals)
         .map_err(|source| invalid(&destination, source.to_string()))?;
     Ok(UsePreparation {
         destination,
         prior,
         prior_document,
         candidate,
+        approvals,
     })
 }
 
@@ -150,8 +159,11 @@ where
             .parent()
             .expect("prepared destination has a parent"),
     )?;
-    let candidate = RuntimeConfig::selected_config(preparation.selected_path())
-        .map_err(|source| invalid(preparation.destination(), source.to_string()))?;
+    let candidate = RuntimeConfig::selected_config_with_approvals(
+        preparation.selected_path(),
+        &preparation.approvals,
+    )
+    .map_err(|source| invalid(preparation.destination(), source.to_string()))?;
     recheck_destination(preparation)?;
     let temporary = create_temporary(
         preparation

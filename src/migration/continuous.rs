@@ -14,7 +14,7 @@ use crate::filesystem::is_link_or_reparse_point;
 use crate::resolver::ResolverContext;
 use crate::schema_generation::CURRENT_MANAGED_GENERATION;
 
-use super::{schema_3_to_4, schema_4_to_5, schema_5_to_6};
+use super::{schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7};
 
 mod profiles;
 mod state;
@@ -30,7 +30,7 @@ struct Route {
     state: StateRoute,
 }
 
-fn routes() -> [Route; 3] {
+fn routes() -> [Route; 4] {
     [
         Route {
             from: 3,
@@ -51,6 +51,12 @@ fn routes() -> [Route; 3] {
             to: 6,
             profile: schema_5_to_6::profile::convert_profile,
             state: |source| schema_5_to_6::state::convert_state(source).map_err(|e| e.to_string()),
+        },
+        Route {
+            from: 6,
+            to: 7,
+            profile: schema_6_to_7::convert_profile,
+            state: schema_6_to_7::convert_state,
         },
     ]
 }
@@ -328,7 +334,7 @@ impl MigrationPlan {
             profiles.push(document);
         }
         validate_composition(&profile_ids, &includes)?;
-        let broadening = if target == 6 {
+        let broadening = if target >= 6 {
             let inventory = profiles
                 .iter()
                 .map(|document| {
@@ -336,7 +342,13 @@ impl MigrationPlan {
                         PlanError::Invalid("converted profile is not UTF-8".to_owned())
                     })?;
                     let id = profiles::profile_facts(profiles::profile_version(source)?, source)?.0;
-                    Ok((id, (profiles::profile_version(source)?, source.to_owned())))
+                    let generation = profiles::profile_version(source)?;
+                    let converted = if generation == 7 {
+                        schema_6_to_7::project_profile_to_six(source).map_err(PlanError::Invalid)?
+                    } else {
+                        source.to_owned()
+                    };
+                    Ok((id, (generation.min(6), converted)))
                 })
                 .collect::<Result<BTreeMap<_, _>, PlanError>>()?;
             let conversion = schema_5_to_6::profile::convert_inventory(&inventory)
@@ -345,8 +357,24 @@ impl MigrationPlan {
                 let source = std::str::from_utf8(&document.candidate)
                     .map_err(|_| PlanError::Invalid("converted profile is not UTF-8".to_owned()))?;
                 let id = profiles::profile_facts(profiles::profile_version(source)?, source)?.0;
-                document.candidate = conversion.documents[&id].as_bytes().to_vec();
-                profiles::profile_facts(6, &conversion.documents[&id])?;
+                if document.source_generation == 7 {
+                    continue;
+                }
+                let six = &conversion.documents[&id];
+                profiles::profile_facts(6, six)?;
+                document.candidate = if target == 7 {
+                    schema_6_to_7::convert_profile(six)
+                        .map_err(PlanError::Invalid)?
+                        .into_bytes()
+                } else {
+                    six.as_bytes().to_vec()
+                };
+                profiles::profile_facts(
+                    target,
+                    std::str::from_utf8(&document.candidate).map_err(|_| {
+                        PlanError::Invalid("converted profile is not UTF-8".to_owned())
+                    })?,
+                )?;
             }
             conversion.broadening
         } else {

@@ -476,7 +476,7 @@ mod tests {
             parse_strings(&["migrate", "--config", "config.yaml", "--yes"]).unwrap(),
             Command::Migrate(MigrationCommand {
                 config: OsString::from("config.yaml"),
-                target_schema: 6,
+                target_schema: 7,
                 yes: true,
             })
         );

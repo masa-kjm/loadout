@@ -47,7 +47,7 @@ impl Fixture {
         .unwrap();
         fs::write(
             root.join("portable/profiles/base.yaml"),
-            "schema_version: 6\nid: base\nresources: {}\n",
+            "schema_version: 7\nid: base\nresources: {}\n",
         )
         .unwrap();
         Self { root }
@@ -116,7 +116,10 @@ fn use_creates_runtime_selection_from_a_cwd_relative_validated_config() {
     let selected = normal_existing_path(fixture.root.join("portable/config.yaml"));
     assert_eq!(
         fs::read_to_string(fixture.root.join("runtime-config/loadout/loadout.yaml")).unwrap(),
-        format!("schema_version: 1\nconfig_path: {}\n", selected.display())
+        format!(
+            "schema_version: 2\nconfig_path: {}\ntask_observe_approvals: []\n",
+            selected.display()
+        )
     );
     assert!(!fixture.root.join("state/loadout").exists());
     assert_eq!(
@@ -144,6 +147,22 @@ fn use_replaces_a_valid_runtime_configuration_without_editing_portable_config() 
         fs::read(fixture.root.join("portable/config.yaml")).unwrap(),
         portable_before
     );
+}
+
+#[test]
+fn use_preserves_valid_schema_two_observation_approvals() {
+    let fixture = Fixture::new();
+    let runtime = fixture.root.join("runtime-config/loadout/loadout.yaml");
+    fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    let approval = "environment_config: /previous/config.yaml\n    resource_id: base/item\n    observe_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    fs::write(&runtime, format!("schema_version: 2\nconfig_path: /previous/config.yaml\ntask_observe_approvals:\n  - {approval}\n")).unwrap();
+
+    let output = fixture.run(&["config", "use", "../portable/config.yaml", "--yes"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let published = fs::read_to_string(&runtime).unwrap();
+    assert!(published.contains("schema_version: 2"));
+    assert!(published.contains("resource_id: base/item"));
+    assert!(published.contains("environment_config: /previous/config.yaml"));
 }
 
 #[test]
@@ -176,7 +195,7 @@ fn invalid_existing_runtime_configuration_is_rejected_without_mutation() {
     fs::create_dir_all(fixture.root.join("runtime-config/loadout")).unwrap();
     fs::write(
         fixture.root.join("runtime-config/loadout/loadout.yaml"),
-        "schema_version: 2\n",
+        "schema_version: 3\n",
     )
     .unwrap();
     let before = fixture.snapshot();

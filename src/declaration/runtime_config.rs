@@ -1,44 +1,123 @@
 //! Strict raw DTO for the machine-local runtime configuration.
 
+use std::collections::BTreeSet;
+
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 
-use crate::declaration::schema::{SchemaVersionV1, deserialize_optional_string};
+use crate::declaration::schema::deserialize_optional_string;
+use crate::domain::hashes::DefinitionHash;
+use crate::domain::ids::FullyQualifiedResourceId;
+use crate::domain::paths::ResolvedPath;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRuntimeConfig {
+    schema_version: u32,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    config_path: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_approvals")]
+    task_observe_approvals: Option<Vec<TaskObserveApproval>>,
+}
+
+fn deserialize_optional_approvals<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<TaskObserveApproval>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Err(D::Error::custom("task_observe_approvals must be an array"));
+    }
+    Vec::deserialize(value).map(Some).map_err(D::Error::custom)
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TaskObserveApproval {
+    environment_config: String,
+    resource_id: String,
+    observe_hash: String,
+}
 
 /// Machine-local `loadout.yaml` before path binding.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawRuntimeConfig")]
 pub(crate) struct RuntimeConfig {
-    #[allow(dead_code)]
-    schema_version: SchemaVersionV1,
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
     config_path: Option<String>,
+    task_observe_approvals: Vec<TaskObserveApproval>,
+}
+
+impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
+    type Error = String;
+
+    fn try_from(raw: RawRuntimeConfig) -> Result<Self, Self::Error> {
+        if raw.schema_version != 1 && raw.schema_version != 2 {
+            return Err(format!(
+                "unsupported runtime schema_version {}; expected 1 or 2",
+                raw.schema_version
+            ));
+        }
+        if raw.schema_version == 1 && raw.task_observe_approvals.is_some() {
+            return Err("schema-1 runtime configuration cannot contain task approvals".to_owned());
+        }
+        let approvals = raw.task_observe_approvals.unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        for approval in &approvals {
+            let path = ResolvedPath::new(&approval.environment_config)
+                .map_err(|error| format!("invalid approval environment_config: {error}"))?;
+            if path.as_path().to_str() != Some(approval.environment_config.as_str()) {
+                return Err("approval environment_config is not normalized".to_owned());
+            }
+            FullyQualifiedResourceId::parse(&approval.resource_id)
+                .map_err(|error| format!("invalid approval resource_id: {error}"))?;
+            DefinitionHash::parse(&approval.observe_hash)
+                .map_err(|error| format!("invalid approval observe_hash: {error}"))?;
+            if !seen.insert(approval) {
+                return Err("duplicate task observation approval".to_owned());
+            }
+        }
+        Ok(Self {
+            config_path: raw.config_path,
+            task_observe_approvals: approvals,
+        })
+    }
 }
 
 impl RuntimeConfig {
-    /// Parses only the version-1 runtime configuration schema.
-    ///
-    /// Relative and home-relative paths intentionally remain raw declaration syntax until the resolver binds them against the runtime config file.
     pub(crate) fn parse(yaml: &str) -> Result<Self, serde_yaml::Error> {
         serde_yaml::from_str(yaml)
     }
 
-    /// The optional raw portable environment configuration path.
     pub(crate) fn config_path(&self) -> Option<&str> {
         self.config_path.as_deref()
     }
 
-    /// Renders a complete version-1 runtime configuration selecting an absolute portable path.
-    pub(crate) fn selected_config(path: &str) -> Result<String, serde_yaml::Error> {
+    pub(crate) fn approvals(&self) -> &[TaskObserveApproval] {
+        &self.task_observe_approvals
+    }
+
+    /// Renders a complete schema-2 selection while retaining saved approvals.
+    pub(crate) fn selected_config_with_approvals(
+        path: &str,
+        approvals: &[TaskObserveApproval],
+    ) -> Result<String, serde_yaml::Error> {
         #[derive(Serialize)]
         struct SelectedConfig<'a> {
             schema_version: u8,
             config_path: &'a str,
+            task_observe_approvals: &'a [TaskObserveApproval],
         }
-
         serde_yaml::to_string(&SelectedConfig {
-            schema_version: 1,
+            schema_version: 2,
             config_path: path,
+            task_observe_approvals: approvals,
         })
+    }
+
+    pub(crate) fn selected_config(path: &str) -> Result<String, serde_yaml::Error> {
+        Self::selected_config_with_approvals(path, &[])
     }
 }
 
@@ -46,46 +125,37 @@ impl RuntimeConfig {
 mod tests {
     use super::*;
 
-    #[test]
-    fn runtime_config_accepts_version_one_and_preserves_raw_path_syntax() {
-        let config = RuntimeConfig::parse(
-            "schema_version: 1\nconfig_path: ~/dotfiles/loadout/config.yaml\n",
-        )
-        .unwrap();
+    const HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
-        assert_eq!(config.config_path(), Some("~/dotfiles/loadout/config.yaml"));
-        assert_eq!(
-            RuntimeConfig::parse("schema_version: 1\n")
-                .unwrap()
-                .config_path(),
-            None
-        );
+    #[test]
+    fn reads_schema_one_without_approvals_and_writes_schema_two_explicitly() {
+        let old = RuntimeConfig::parse("schema_version: 1\nconfig_path: config.yaml\n").unwrap();
+        assert_eq!(old.config_path(), Some("config.yaml"));
+        assert!(old.approvals().is_empty());
+        let rendered = RuntimeConfig::selected_config("/selected/config.yaml").unwrap();
+        let new = RuntimeConfig::parse(&rendered).unwrap();
+        assert_eq!(new.config_path(), Some("/selected/config.yaml"));
+        assert!(rendered.contains("schema_version: 2"));
     }
 
     #[test]
-    fn runtime_config_rejects_missing_or_unsupported_version_and_unknown_fields() {
-        for (fixture, yaml) in [
-            ("missing schema version", "config_path: config.yaml\n"),
-            ("unsupported schema version", "schema_version: 2\n"),
-            (
-                "unknown top-level field",
-                "schema_version: 1\nprofiles: {}\n",
-            ),
-            (
-                "explicit null path",
-                "schema_version: 1\nconfig_path: null\n",
-            ),
+    fn approval_decoder_rejects_invalid_and_duplicate_triples() {
+        let entry = format!(
+            "environment_config: /config.yaml\n    resource_id: base/item\n    observe_hash: {HASH}"
+        );
+        let valid = format!("schema_version: 2\ntask_observe_approvals:\n  - {entry}\n");
+        assert_eq!(RuntimeConfig::parse(&valid).unwrap().approvals().len(), 1);
+        for invalid in [
+            "schema_version: 1\ntask_observe_approvals: []\n".to_owned(),
+            "schema_version: 2\ntask_observe_approvals: null\n".to_owned(),
+            format!("schema_version: 2\ntask_observe_approvals:\n  - {entry}\n  - {entry}\n"),
+            valid.replace("/config.yaml", "relative/config.yaml"),
+            valid.replace("base/item", "item"),
+            valid.replace(HASH, "sha256:BAD"),
+            valid.replace("observe_hash:", "extra: value\n    observe_hash:"),
+            "schema_version: 3\n".to_owned(),
         ] {
-            assert!(RuntimeConfig::parse(yaml).is_err(), "{fixture} must reject");
+            assert!(RuntimeConfig::parse(&invalid).is_err(), "{invalid}");
         }
-    }
-
-    #[test]
-    fn selected_config_is_a_complete_parseable_version_one_document() {
-        let yaml = RuntimeConfig::selected_config("/absolute/config.yaml").unwrap();
-        assert_eq!(
-            RuntimeConfig::parse(&yaml).unwrap().config_path(),
-            Some("/absolute/config.yaml")
-        );
     }
 }

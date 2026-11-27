@@ -92,6 +92,7 @@ Without a profile ID, it validates the environment configuration's required `def
 
 The command performs parsing, resolution, and static validation.
 It may inspect configuration files and store-source entry kinds, but it MUST NOT inspect a resource target, acquire the state lock, write state, or mutate the filesystem.
+It does not read state or an active operation; a task record present only in state is outside this command's read set.
 It never launches task observe, requests approval, or writes runtime configuration.
 
 ### `loadout diff`

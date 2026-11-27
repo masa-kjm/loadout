@@ -6,7 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::state::validate_current_state_bytes;
+use super::super::schema_6_to_7::validate_schema_six_state;
 
 const LEGACY_SCHEMA_VERSION: u32 = 5;
 const TARGET_SCHEMA_VERSION: u32 = 6;
@@ -44,7 +44,7 @@ pub(crate) fn convert_state(source: &[u8]) -> Result<Vec<u8>, StateMigrationErro
     }
     legacy.schema_version = TARGET_SCHEMA_VERSION;
     let candidate = serde_json::to_vec(&legacy).map_err(StateMigrationError::Json)?;
-    validate_current_state_bytes(&candidate)
+    validate_schema_six_state(&candidate)
         .map_err(|error| StateMigrationError::InvalidState(error.to_string()))?;
     Ok(candidate)
 }
@@ -66,7 +66,7 @@ fn validate_candidate(legacy: &LegacyState) -> Result<(), StateMigrationError> {
     let mut candidate: Value = serde_json::to_value(legacy).map_err(StateMigrationError::Json)?;
     candidate["schema_version"] = Value::from(TARGET_SCHEMA_VERSION);
     let candidate = serde_json::to_vec(&candidate).map_err(StateMigrationError::Json)?;
-    validate_current_state_bytes(&candidate)
+    validate_schema_six_state(&candidate)
         .map_err(|error| StateMigrationError::InvalidState(error.to_string()))
 }
 

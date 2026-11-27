@@ -20,7 +20,7 @@ You can check the selected configuration with `loadout config path`. If you pref
 Place a regular file named `example.txt` beside `.loadout/`, then put this declaration in `.loadout/profiles/base.yaml`:
 
 ```yaml
-schema_version: 6
+schema_version: 7
 id: base
 resources:
   example:
@@ -81,7 +81,7 @@ Define a resource in `loadout-config/profiles/workstation.yaml` with `source: { 
 A reusable profile can declare typed parameters. For example, `.loadout/profiles/shared-file.yaml` can use strings for its source and target paths:
 
 ```yaml
-schema_version: 6
+schema_version: 7
 id: shared-file
 parameters:
   source-path: string
@@ -99,7 +99,7 @@ resources:
 A root profile can include it twice with different bindings:
 
 ```yaml
-schema_version: 6
+schema_version: 7
 id: base
 stages:
   source: { after: [] }
@@ -132,7 +132,7 @@ To use a child that names phases on its own, create a dedicated root profile tha
 As a separate example, use `depends_on` for one resource that must follow another. Use stages when a group must follow another group. This profile applies `git-ignore` after `git-config`, then applies `editor-config` after the `files` stage:
 
 ```yaml
-schema_version: 6
+schema_version: 7
 id: base
 stages:
   files: { after: [] }

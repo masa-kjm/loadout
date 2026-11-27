@@ -1,4 +1,4 @@
-//! Strict raw DTO for one discovered schema-6 profile declaration.
+//! Strict raw DTO for one discovered schema-7 file profile declaration.
 
 use std::collections::BTreeMap;
 
@@ -6,13 +6,13 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_yaml::Value;
 
-use crate::declaration::schema::{ProfileSchemaVersionV6, deserialize_optional_string};
+use crate::declaration::schema::{ProfileSchemaVersionV7, deserialize_optional_string};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProfileDeclaration {
     #[allow(dead_code)]
-    schema_version: ProfileSchemaVersionV6,
+    schema_version: ProfileSchemaVersionV7,
     id: String,
     #[serde(default)]
     parameters: BTreeMap<String, ParameterType>,
@@ -340,7 +340,7 @@ mod tests {
     use super::*;
     #[test]
     fn strict_schema_four_parameters_and_references_parse() {
-        let profile = ProfileDeclaration::parse("schema_version: 6\nid: base\nparameters: { name: string, count: integer, enabled: boolean, values: list }\nincludes: [{ id: child, as: child, with: { name: { parameter: name } } }]\nresources: {}\n").unwrap();
+        let profile = ProfileDeclaration::parse("schema_version: 7\nid: base\nparameters: { name: string, count: integer, enabled: boolean, values: list }\nincludes: [{ id: child, as: child, with: { name: { parameter: name } } }]\nresources: {}\n").unwrap();
         assert_eq!(profile.parameters().len(), 4);
         assert!(matches!(
             profile.includes()[0].bindings()["name"],
@@ -350,8 +350,8 @@ mod tests {
     #[test]
     fn rejects_invalid_reference_and_recursive_list() {
         for yaml in [
-            "schema_version: 6\nid: base\nresources: { x: { type: file, properties: { kind: { parameter: x, extra: y }, source: { store: s, path: p }, target: /x, operation: link } } }\n",
-            "schema_version: 6\nid: base\nresources: {}\nincludes: [{ id: x, with: { p: [a, [b]] } }]\n",
+            "schema_version: 7\nid: base\nresources: { x: { type: file, properties: { kind: { parameter: x, extra: y }, source: { store: s, path: p }, target: /x, operation: link } } }\n",
+            "schema_version: 7\nid: base\nresources: {}\nincludes: [{ id: x, with: { p: [a, [b]] } }]\n",
         ] {
             assert!(ProfileDeclaration::parse(yaml).is_err());
         }
@@ -420,11 +420,11 @@ mod tests {
         for (name, yaml) in [
             (
                 "unknown parameter type",
-                "schema_version: 6\nid: base\nparameters: { value: path }\nresources: {}\n",
+                "schema_version: 7\nid: base\nparameters: { value: path }\nresources: {}\n",
             ),
             (
                 "null property",
-                "schema_version: 6\nid: base\nresources: { x: { type: file, properties: { kind: null, source: { store: s, path: p }, target: /x, operation: link } } }\n",
+                "schema_version: 7\nid: base\nresources: { x: { type: file, properties: { kind: null, source: { store: s, path: p }, target: /x, operation: link } } }\n",
             ),
         ] {
             assert!(
@@ -437,17 +437,17 @@ mod tests {
     #[test]
     fn schema_six_orchestration_fields_are_closed_and_required() {
         let valid = ProfileDeclaration::parse(
-            "schema_version: 6\nid: root\nstages: {}\nincludes: [{ id: child, stage: early }]\nresource_dependencies: [{ before: x, after: child/y }]\nresources: {}\n",
+            "schema_version: 7\nid: root\nstages: {}\nincludes: [{ id: child, stage: early }]\nresource_dependencies: [{ before: x, after: child/y }]\nresources: {}\n",
         ).unwrap();
         assert!(valid.declares_stages());
         assert_eq!(valid.includes()[0].stage(), Some("early"));
         assert_eq!(valid.resource_dependencies()[0].after(), "child/y");
         for invalid in [
             "schema_version: 5\nid: root\nresources: {}\n",
-            "schema_version: 6\nid: root\nstages: null\nresources: {}\n",
-            "schema_version: 6\nid: root\nincludes: [{ id: child, stage: null }]\nresources: {}\n",
-            "schema_version: 6\nid: root\nresource_dependencies: [{ before: a }]\nresources: {}\n",
-            "schema_version: 6\nid: root\nresource_dependencies: [{ before: a, after: b, extra: c }]\nresources: {}\n",
+            "schema_version: 7\nid: root\nstages: null\nresources: {}\n",
+            "schema_version: 7\nid: root\nincludes: [{ id: child, stage: null }]\nresources: {}\n",
+            "schema_version: 7\nid: root\nresource_dependencies: [{ before: a }]\nresources: {}\n",
+            "schema_version: 7\nid: root\nresource_dependencies: [{ before: a, after: b, extra: c }]\nresources: {}\n",
         ] {
             assert!(ProfileDeclaration::parse(invalid).is_err(), "{invalid}");
         }

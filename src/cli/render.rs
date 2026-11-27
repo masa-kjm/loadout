@@ -90,7 +90,7 @@ fn migration_availability(out: &mut impl Write, available: bool) -> io::Result<(
     } else {
         writeln!(
             out,
-            "normal commands after migration: unavailable; schema-6-only readers cannot read older documents"
+            "normal commands after migration: unavailable; schema-7-only readers cannot read older documents"
         )
     }
 }

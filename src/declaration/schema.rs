@@ -5,18 +5,13 @@ use serde::de::Error as _;
 
 use crate::schema_generation::CURRENT_MANAGED_GENERATION;
 
-const DECLARATION_SCHEMA_VERSION_V1: u32 = 1;
 const V0_3_ENVIRONMENT_SCHEMA_VERSION: u32 = 2;
 
-/// The version retained by runtime and profile declarations in v0.3.0.
+/// The supported profile schema version.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SchemaVersionV1;
+pub(crate) struct ProfileSchemaVersionV7;
 
-/// The supported profile schema version for v0.9.0.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ProfileSchemaVersionV6;
-
-impl<'de> Deserialize<'de> for ProfileSchemaVersionV6 {
+impl<'de> Deserialize<'de> for ProfileSchemaVersionV7 {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -27,22 +22,6 @@ impl<'de> Deserialize<'de> for ProfileSchemaVersionV6 {
         } else {
             Err(D::Error::custom(format!(
                 "unsupported schema_version {version}; expected {CURRENT_MANAGED_GENERATION}"
-            )))
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for SchemaVersionV1 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let version = u32::deserialize(deserializer)?;
-        if version == DECLARATION_SCHEMA_VERSION_V1 {
-            Ok(Self)
-        } else {
-            Err(D::Error::custom(format!(
-                "unsupported schema_version {version}; expected {DECLARATION_SCHEMA_VERSION_V1}"
             )))
         }
     }

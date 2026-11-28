@@ -701,6 +701,7 @@ impl LockedStateRepository {
             let id = ActionId::parse(format!("a{}", index + 1))
                 .map_err(StateRepositoryError::Operation)?;
             let facts = match action {
+                PlannedResourceAction::Task(_) => Err(OperationRecordError::UnsupportedActionKind { kind: action.kind() }),
                 PlannedResourceAction::FileLink(link) => match link.kind() {
                     ActionKind::ReplaceLink => RecordedAction::replace_link(
                         link,

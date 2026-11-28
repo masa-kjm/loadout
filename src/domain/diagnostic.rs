@@ -4,6 +4,7 @@ use crate::domain::actual::{CopyTargetObservation, TargetObservation};
 use crate::domain::ids::FullyQualifiedResourceId;
 use crate::domain::paths::ResolvedPath;
 use crate::domain::plan::ActionKind;
+use crate::domain::task::TaskInspectionError;
 
 /// A structured condition that makes a plan non-executable.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,6 +54,26 @@ pub(crate) enum Diagnostic {
         proposed_sources: Vec<String>,
         rebuild_set: Vec<FullyQualifiedResourceId>,
     },
+    TaskEffectKeyCollision {
+        effect_key: String,
+        resource_ids: Vec<FullyQualifiedResourceId>,
+    },
+    TaskBlocked {
+        resource_id: FullyQualifiedResourceId,
+        reason: TaskBlockReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TaskBlockReason {
+    InvalidKnownTask,
+    MixedEffect,
+    MissingObservation,
+    Unobserved,
+    InspectionError(TaskInspectionError),
+    ExistingEffectWithoutKnown,
+    DefinitionChanged,
+    StaleRemoveUnproven,
 }
 
 /// The ordering condition that prevented a safe operation graph.

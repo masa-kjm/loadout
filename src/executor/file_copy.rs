@@ -61,7 +61,9 @@ impl FileCopyExecutor {
                 ResolvedResource::DirectoryLink(_) => None,
                 ResolvedResource::Task(_) => None,
             },
-            PlannedResourceAction::FileLink(_) | PlannedResourceAction::DirectoryLink(_) => {
+            PlannedResourceAction::FileLink(_)
+            | PlannedResourceAction::DirectoryLink(_)
+            | PlannedResourceAction::Task(_) => {
                 return Err(CopyPreflightError::WrongAction);
             }
         };
@@ -152,9 +154,9 @@ impl FileCopyExecutor {
             }
             PlannedResourceAction::FileCopy(_) => self.ensure_copy_mutation_capability(action),
             PlannedResourceAction::ReplaceEffect(_) => self.ensure_copy_mutation_capability(action),
-            PlannedResourceAction::FileLink(_) | PlannedResourceAction::DirectoryLink(_) => {
-                Err(CopyPreflightError::WrongAction)
-            }
+            PlannedResourceAction::FileLink(_)
+            | PlannedResourceAction::DirectoryLink(_)
+            | PlannedResourceAction::Task(_) => Err(CopyPreflightError::WrongAction),
         }
     }
 

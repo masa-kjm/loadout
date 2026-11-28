@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use crate::domain::hashes::DefinitionHash;
 use crate::domain::ids::FullyQualifiedResourceId;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -168,4 +169,60 @@ pub(crate) enum TaskInspectionError {
     CommandError,
     Unavailable,
     Timeout,
+}
+
+/// A prevalidated historical task fact supplied to pure planning until state schema 7 owns its codec.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct KnownTask {
+    pub(crate) resource_id: FullyQualifiedResourceId,
+    pub(crate) definition_hash: DefinitionHash,
+    pub(crate) effect_key: Option<String>,
+    pub(crate) observe: TaskExecution,
+    pub(crate) removal: TaskRemoval,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum TaskObservationSource {
+    Desired,
+    Old,
+}
+
+/// Observations are keyed by both identity and old/desired source so changed definitions cannot substitute for old evidence.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TaskActualState {
+    values: BTreeMap<(FullyQualifiedResourceId, TaskObservationSource), TaskActual>,
+}
+
+impl TaskActualState {
+    pub(crate) fn insert(
+        &mut self,
+        id: FullyQualifiedResourceId,
+        source: TaskObservationSource,
+        actual: TaskActual,
+    ) -> Result<(), TaskActualError> {
+        if self.values.contains_key(&(id.clone(), source)) {
+            return Err(TaskActualError::DuplicateObservation {
+                resource_id: id,
+                source,
+            });
+        }
+        self.values.insert((id, source), actual);
+        Ok(())
+    }
+
+    pub(crate) fn get(
+        &self,
+        id: &FullyQualifiedResourceId,
+        source: TaskObservationSource,
+    ) -> Option<TaskActual> {
+        self.values.get(&(id.clone(), source)).copied()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TaskActualError {
+    DuplicateObservation {
+        resource_id: FullyQualifiedResourceId,
+        source: TaskObservationSource,
+    },
 }

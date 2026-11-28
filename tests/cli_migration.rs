@@ -561,8 +561,27 @@ fn schema_seven_task_declaration_stays_outside_normal_commands() {
     for arguments in [
         vec!["validate", "--config", "../portable/config.yaml"],
         vec!["plan", "--config", "../portable/config.yaml"],
+        vec![
+            "plan",
+            "--allow-observe",
+            "--config",
+            "../portable/config.yaml",
+        ],
         vec!["status", "--config", "../portable/config.yaml"],
+        vec![
+            "status",
+            "--allow-observe",
+            "--config",
+            "../portable/config.yaml",
+        ],
         vec!["apply", "--config", "../portable/config.yaml", "--yes"],
+        vec![
+            "apply",
+            "--allow-observe",
+            "--config",
+            "../portable/config.yaml",
+            "--yes",
+        ],
     ] {
         let output = fixture.run(&arguments);
         assert_ne!(output.status.code(), Some(0), "{}", text(&output));

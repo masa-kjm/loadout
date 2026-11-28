@@ -21,7 +21,7 @@ pub(crate) struct UsePreparation {
     destination: PathBuf,
     prior: Option<String>,
     prior_document: Option<String>,
-    candidate: String,
+    candidate: Option<String>,
     approvals: Vec<TaskObserveApproval>,
 }
 
@@ -35,7 +35,9 @@ impl UsePreparation {
     }
 
     pub(crate) fn selected_path(&self) -> &str {
-        &self.candidate
+        self.candidate
+            .as_deref()
+            .expect("config use always has a selected path")
     }
 }
 
@@ -127,6 +129,52 @@ pub(crate) fn prepare(
         destination,
         prior,
         prior_document,
+        candidate: Some(candidate),
+        approvals,
+    })
+}
+
+/// Prepares a permanent observation grant without changing the selected environment.
+pub(crate) fn prepare_approvals(
+    destination: PathBuf,
+    grants: &[TaskObserveApproval],
+) -> Result<UsePreparation, ConfigUseError> {
+    let parent = destination.parent().ok_or_else(|| {
+        invalid(
+            &destination,
+            "runtime configuration has no parent directory",
+        )
+    })?;
+    inspect_existing_parent_prefix(parent)?;
+    let (prior, prior_document, existing) = match inspect_destination(&destination)? {
+        Some(()) => {
+            let document = fs::read_to_string(&destination).map_err(|source| {
+                io_error("read existing runtime configuration", &destination, source)
+            })?;
+            let runtime = RuntimeConfig::parse(&document)
+                .map_err(|source| invalid(&destination, source.to_string()))?;
+            (
+                runtime.config_path().map(str::to_owned),
+                Some(document),
+                runtime.approvals().to_vec(),
+            )
+        }
+        None => (None, None, Vec::new()),
+    };
+    let mut approvals = existing;
+    for grant in grants {
+        if !approvals.contains(grant) {
+            approvals.push(grant.clone());
+        }
+    }
+    approvals.sort();
+    let candidate = prior.clone();
+    RuntimeConfig::with_approvals(candidate.as_deref(), &approvals)
+        .map_err(|source| invalid(&destination, source.to_string()))?;
+    Ok(UsePreparation {
+        destination,
+        prior,
+        prior_document,
         candidate,
         approvals,
     })
@@ -159,11 +207,9 @@ where
             .parent()
             .expect("prepared destination has a parent"),
     )?;
-    let candidate = RuntimeConfig::selected_config_with_approvals(
-        preparation.selected_path(),
-        &preparation.approvals,
-    )
-    .map_err(|source| invalid(preparation.destination(), source.to_string()))?;
+    let candidate =
+        RuntimeConfig::with_approvals(preparation.candidate.as_deref(), &preparation.approvals)
+            .map_err(|source| invalid(preparation.destination(), source.to_string()))?;
     recheck_destination(preparation)?;
     let temporary = create_temporary(
         preparation
@@ -171,7 +217,7 @@ where
             .parent()
             .expect("prepared destination has a parent"),
         &candidate,
-        preparation.selected_path(),
+        preparation.candidate.as_deref(),
     )?;
     ensure_safe_parent(
         preparation
@@ -179,7 +225,7 @@ where
             .parent()
             .expect("prepared destination has a parent"),
     )?;
-    verify_temporary(&temporary, preparation.selected_path())?;
+    verify_temporary(&temporary, preparation.candidate.as_deref())?;
     recheck_destination(preparation)?;
     if preparation.prior_document.is_some() {
         publish_existing(&temporary, preparation.destination())?;
@@ -187,18 +233,18 @@ where
         publish_absent(&temporary, preparation.destination())?;
     }
     after_publication()?;
-    validate_published(preparation.destination(), preparation.selected_path())?;
+    validate_published_exact(preparation)?;
     sync_parent(
         preparation
             .destination
             .parent()
             .expect("prepared destination has a parent"),
     )?;
-    validate_published(preparation.destination(), preparation.selected_path())?;
+    validate_published_exact(preparation)?;
     Ok(())
 }
 
-fn verify_temporary(path: &Path, selected: &str) -> Result<(), ConfigUseError> {
+fn verify_temporary(path: &Path, selected: Option<&str>) -> Result<(), ConfigUseError> {
     validate_published(path, selected).map_err(|error| match error {
         ConfigUseError::InvalidPublished { path, message } => ConfigUseError::Io {
             action: "recheck runtime configuration temporary",
@@ -355,7 +401,7 @@ fn inspect_destination(path: &Path) -> Result<Option<()>, ConfigUseError> {
 fn create_temporary(
     parent: &Path,
     contents: &str,
-    selected: &str,
+    selected: Option<&str>,
 ) -> Result<PathBuf, ConfigUseError> {
     for _ in 0..128 {
         let path = parent.join(format!(
@@ -466,7 +512,7 @@ fn publication_error(path: &Path, source: io::Error) -> ConfigUseError {
     }
 }
 
-fn validate_published(path: &Path, selected: &str) -> Result<(), ConfigUseError> {
+fn validate_published(path: &Path, selected: Option<&str>) -> Result<(), ConfigUseError> {
     let parent = path
         .parent()
         .ok_or_else(|| ConfigUseError::InvalidPublished {
@@ -485,10 +531,33 @@ fn validate_published(path: &Path, selected: &str) -> Result<(), ConfigUseError>
             path: path.to_owned(),
             message: source.to_string(),
         })?;
-    if runtime.config_path() != Some(selected) {
+    if runtime.config_path() != selected {
         return Err(ConfigUseError::InvalidPublished {
             path: path.to_owned(),
             message: "config_path differs from the selected portable configuration".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_published_exact(preparation: &UsePreparation) -> Result<(), ConfigUseError> {
+    validate_published(preparation.destination(), preparation.candidate.as_deref())?;
+    let document = fs::read_to_string(preparation.destination()).map_err(|source| {
+        io_error(
+            "re-open runtime configuration",
+            preparation.destination(),
+            source,
+        )
+    })?;
+    let runtime =
+        RuntimeConfig::parse(&document).map_err(|source| ConfigUseError::InvalidPublished {
+            path: preparation.destination().to_owned(),
+            message: source.to_string(),
+        })?;
+    if runtime.approvals() != preparation.approvals {
+        return Err(ConfigUseError::InvalidPublished {
+            path: preparation.destination().to_owned(),
+            message: "task approvals differ from the prepared publication".into(),
         });
     }
     Ok(())
@@ -642,11 +711,11 @@ mod tests {
         fs::create_dir(&parent).unwrap();
         let candidate = RuntimeConfig::selected_config(&fixture.selected.to_string()).unwrap();
         let temporary =
-            create_temporary(&parent, &candidate, &fixture.selected.to_string()).unwrap();
+            create_temporary(&parent, &candidate, Some(&fixture.selected.to_string())).unwrap();
         fs::write(&temporary, "schema_version: 1\n").unwrap();
 
         assert!(matches!(
-            verify_temporary(&temporary, &fixture.selected.to_string()),
+            verify_temporary(&temporary, Some(&fixture.selected.to_string())),
             Err(ConfigUseError::Io { .. })
         ));
         assert_eq!(
@@ -727,6 +796,6 @@ mod tests {
         let second = prepare(first.destination().to_owned(), &fixture.selected).unwrap();
 
         publish(&second).unwrap();
-        validate_published(second.destination(), second.selected_path()).unwrap();
+        validate_published(second.destination(), Some(second.selected_path())).unwrap();
     }
 }

@@ -1,0 +1,394 @@
+//! Combined task-observation permission prompt, kept behind the task command gate.
+
+use std::{
+    fs,
+    io::{self, BufRead, Write},
+    path::Path,
+};
+
+use crate::{
+    authoring::config_use,
+    declaration::runtime_config::{RuntimeConfig, TaskObserveApproval},
+    domain::task::TaskExecution,
+    inspection::task::TaskObservation,
+    inspection::task_approval::{ApprovalChoice, ApprovalSet},
+};
+
+pub(crate) struct RequiredObserve<'a> {
+    pub(crate) approval: TaskObserveApproval,
+    pub(crate) execution: &'a TaskExecution,
+}
+
+/// Shows only retained prefixes after an explicit output request.
+pub(crate) fn render_output(
+    out: &mut impl Write,
+    observation: &TaskObservation,
+    show_task_output: bool,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "task observe: {:?}, exit: {:?}, stdout truncated: {}, stderr truncated: {}",
+        observation.actual,
+        observation.exit_code,
+        observation.stdout.truncated,
+        observation.stderr.truncated
+    )?;
+    if show_task_output {
+        writeln!(
+            out,
+            "stdout: {}",
+            String::from_utf8_lossy(&observation.stdout.bytes)
+        )?;
+        writeln!(
+            out,
+            "stderr: {}",
+            String::from_utf8_lossy(&observation.stderr.bytes)
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize(
+    runtime_path: &Path,
+    required: &[RequiredObserve<'_>],
+    allow_observe: bool,
+    interactive: bool,
+    input: &mut impl BufRead,
+    prompt: &mut impl Write,
+) -> io::Result<ApprovalSet> {
+    let saved = match fs::symlink_metadata(runtime_path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            let document = fs::read_to_string(runtime_path)?;
+            RuntimeConfig::parse(&document)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+                .approvals()
+                .to_vec()
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid runtime file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let mut permissions = ApprovalSet::new(&saved);
+    let missing = permissions.missing(required.iter().map(|item| &item.approval));
+    if missing.is_empty() {
+        return Ok(permissions);
+    }
+    if !interactive && !allow_observe {
+        return Ok(permissions);
+    }
+    writeln!(prompt, "Task observations requesting permission:")?;
+    let all = required
+        .iter()
+        .map(|item| item.approval.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    for approval in &all {
+        let item = required
+            .iter()
+            .find(|item| item.approval == *approval)
+            .expect("missing approval came from required observations");
+        let launch = serde_json::to_string(item.execution).map_err(io::Error::other)?;
+        writeln!(
+            prompt,
+            "  {} | {} | {} | saved: {} | {}",
+            approval.resource_id(),
+            approval.environment_config(),
+            approval.observe_hash(),
+            if permissions.is_saved(approval) {
+                "yes"
+            } else {
+                "no"
+            },
+            launch
+        )?;
+    }
+    writeln!(
+        prompt,
+        "The author must make observe side-effect-free and accurate; Loadout cannot isolate external effects or detect secrets."
+    )?;
+    if allow_observe {
+        prompt.flush()?;
+        permissions.grant(&missing, ApprovalChoice::Once);
+        return Ok(permissions);
+    }
+    write!(prompt, "Allow observations? [d]eny / [o]nce / [a]lways: ")?;
+    prompt.flush()?;
+    let mut response = String::new();
+    input.read_line(&mut response)?;
+    let choice = match response.trim().to_ascii_lowercase().as_str() {
+        "o" | "once" => ApprovalChoice::Once,
+        "a" | "always" => ApprovalChoice::Always,
+        _ => ApprovalChoice::Deny,
+    };
+    if choice == ApprovalChoice::Always {
+        let prepared = config_use::prepare_approvals(runtime_path.to_owned(), &missing)
+            .map_err(io::Error::other)?;
+        config_use::publish(&prepared).map_err(io::Error::other)?;
+    }
+    permissions.grant(&missing, choice);
+    Ok(permissions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::task::{TaskArgument, TaskProcess, TaskRun, TaskStdin};
+    use std::{
+        io::Cursor,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "loadout-task-grant-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn approval(&self, id: &str) -> TaskObserveApproval {
+            TaskObserveApproval::new(
+                self.0.join("config.yaml").to_string_lossy().into_owned(),
+                format!("base/{id}"),
+                format!("sha256:{}", "0".repeat(64)),
+            )
+            .unwrap()
+        }
+        fn execution(&self) -> TaskExecution {
+            TaskExecution {
+                run: TaskRun::Process(TaskProcess {
+                    executable: "/bin/true".into(),
+                    arguments: vec![TaskArgument::Literal("a b".into())],
+                }),
+                working_directory: self.0.to_string_lossy().into_owned(),
+                inherit_env: Vec::new(),
+                stdin: TaskStdin::Closed,
+                timeout_seconds: Some(15),
+            }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn three_choices_and_explicit_flag_have_distinct_writes() {
+        let fixture = Fixture::new();
+        let runtime = fixture.0.join("runtime/loadout.yaml");
+        let execution = fixture.execution();
+        let one = fixture.approval("one");
+        let two = fixture.approval("two");
+        let rows = [
+            RequiredObserve {
+                approval: one.clone(),
+                execution: &execution,
+            },
+            RequiredObserve {
+                approval: two.clone(),
+                execution: &execution,
+            },
+        ];
+        let mut prompt = Vec::new();
+        let denied = authorize(
+            &runtime,
+            &rows,
+            false,
+            true,
+            &mut Cursor::new(b"deny\n"),
+            &mut prompt,
+        )
+        .unwrap();
+        assert!(!denied.is_allowed(&one));
+        assert!(!runtime.exists());
+        let once = authorize(
+            &runtime,
+            &rows,
+            false,
+            true,
+            &mut Cursor::new(b"once\n"),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(once.is_allowed(&one) && once.is_allowed(&two));
+        assert!(!runtime.exists());
+        let mut explicit_prompt = Vec::new();
+        let explicit = authorize(
+            &runtime,
+            &rows,
+            true,
+            false,
+            &mut Cursor::new(b""),
+            &mut explicit_prompt,
+        )
+        .unwrap();
+        assert!(explicit.is_allowed(&one));
+        assert!(
+            String::from_utf8(explicit_prompt)
+                .unwrap()
+                .contains("base/two")
+        );
+        assert!(!runtime.exists());
+        let noninteractive = authorize(
+            &runtime,
+            &rows,
+            false,
+            false,
+            &mut Cursor::new(b""),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(!noninteractive.is_allowed(&one));
+        assert!(!runtime.exists());
+        let always = authorize(
+            &runtime,
+            &rows,
+            false,
+            true,
+            &mut Cursor::new(b"always\n"),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(always.is_saved(&one) && always.is_saved(&two));
+        let written = fs::read_to_string(&runtime).unwrap();
+        assert!(written.contains("schema_version: 2"));
+        assert!(!written.contains("config_path:"));
+        assert_eq!(RuntimeConfig::parse(&written).unwrap().approvals().len(), 2);
+        let again = authorize(
+            &runtime,
+            &rows,
+            false,
+            false,
+            &mut Cursor::new(b""),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(again.is_allowed(&one));
+        assert!(prompt.windows(9).any(|part| part == b"saved: no"));
+    }
+
+    #[test]
+    fn schema_one_is_promoted_and_existing_selection_and_grants_survive() {
+        let fixture = Fixture::new();
+        let runtime = fixture.0.join("runtime.yaml");
+        fs::write(&runtime, "schema_version: 1\nconfig_path: selected.yaml\n").unwrap();
+        let execution = fixture.execution();
+        let grant = fixture.approval("one");
+        let row = [RequiredObserve {
+            approval: grant.clone(),
+            execution: &execution,
+        }];
+        let result = authorize(
+            &runtime,
+            &row,
+            false,
+            true,
+            &mut Cursor::new(b"a\n"),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(result.is_allowed(&grant));
+        let written = fs::read_to_string(&runtime).unwrap();
+        let parsed = RuntimeConfig::parse(&written).unwrap();
+        assert_eq!(parsed.config_path(), Some("selected.yaml"));
+        assert_eq!(parsed.approvals(), &[grant]);
+    }
+
+    #[test]
+    fn schema_two_update_retains_existing_approval_and_selection() {
+        let fixture = Fixture::new();
+        let runtime = fixture.0.join("runtime.yaml");
+        let old = fixture.approval("old");
+        fs::write(
+            &runtime,
+            RuntimeConfig::selected_config_with_approvals(
+                "selected.yaml",
+                std::slice::from_ref(&old),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let execution = fixture.execution();
+        let new = fixture.approval("new");
+        let row = [RequiredObserve {
+            approval: new.clone(),
+            execution: &execution,
+        }];
+        authorize(
+            &runtime,
+            &row,
+            false,
+            true,
+            &mut Cursor::new(b"always\n"),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let written = fs::read_to_string(&runtime).unwrap();
+        let parsed = RuntimeConfig::parse(&written).unwrap();
+        assert_eq!(parsed.config_path(), Some("selected.yaml"));
+        assert_eq!(parsed.approvals().len(), 2);
+        assert!(parsed.approvals().contains(&old));
+        assert!(parsed.approvals().contains(&new));
+    }
+
+    #[test]
+    fn publication_failure_never_returns_an_observation_grant() {
+        let fixture = Fixture::new();
+        let runtime = fixture.0.join("runtime.yaml");
+        fs::create_dir(&runtime).unwrap();
+        let execution = fixture.execution();
+        let row = [RequiredObserve {
+            approval: fixture.approval("one"),
+            execution: &execution,
+        }];
+        assert!(
+            authorize(
+                &runtime,
+                &row,
+                false,
+                true,
+                &mut Cursor::new(b"always\n"),
+                &mut Vec::new()
+            )
+            .is_err()
+        );
+        assert!(runtime.is_dir());
+    }
+
+    #[test]
+    fn output_requires_explicit_request_and_reports_truncation() {
+        let observation = TaskObservation {
+            actual: crate::domain::task::TaskActual::Unsatisfied,
+            exit_code: Some(1),
+            stdout: crate::inspection::task::OutputPrefix {
+                bytes: b"visible".to_vec(),
+                truncated: true,
+            },
+            stderr: crate::inspection::task::OutputPrefix {
+                bytes: b"diagnostic".to_vec(),
+                truncated: false,
+            },
+        };
+        let mut hidden = Vec::new();
+        render_output(&mut hidden, &observation, false).unwrap();
+        let hidden = String::from_utf8(hidden).unwrap();
+        assert!(hidden.contains("stdout truncated: true"));
+        assert!(!hidden.contains("visible"));
+        let mut shown = Vec::new();
+        render_output(&mut shown, &observation, true).unwrap();
+        let shown = String::from_utf8(shown).unwrap();
+        assert!(shown.contains("stdout: visible"));
+        assert!(shown.contains("stderr: diagnostic"));
+    }
+}

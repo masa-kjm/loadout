@@ -98,26 +98,67 @@ impl RuntimeConfig {
         &self.task_observe_approvals
     }
 
-    /// Renders a complete schema-2 selection while retaining saved approvals.
-    pub(crate) fn selected_config_with_approvals(
-        path: &str,
+    pub(crate) fn with_approvals(
+        path: Option<&str>,
         approvals: &[TaskObserveApproval],
     ) -> Result<String, serde_yaml::Error> {
         #[derive(Serialize)]
-        struct SelectedConfig<'a> {
+        struct Document<'a> {
             schema_version: u8,
-            config_path: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            config_path: Option<&'a str>,
             task_observe_approvals: &'a [TaskObserveApproval],
         }
-        serde_yaml::to_string(&SelectedConfig {
+        serde_yaml::to_string(&Document {
             schema_version: 2,
             config_path: path,
             task_observe_approvals: approvals,
         })
     }
 
+    /// Renders a complete schema-2 selection while retaining saved approvals.
+    pub(crate) fn selected_config_with_approvals(
+        path: &str,
+        approvals: &[TaskObserveApproval],
+    ) -> Result<String, serde_yaml::Error> {
+        Self::with_approvals(Some(path), approvals)
+    }
+
     pub(crate) fn selected_config(path: &str) -> Result<String, serde_yaml::Error> {
         Self::selected_config_with_approvals(path, &[])
+    }
+}
+
+impl TaskObserveApproval {
+    pub(crate) fn new(
+        environment_config: String,
+        resource_id: String,
+        observe_hash: String,
+    ) -> Result<Self, String> {
+        let candidate = Self {
+            environment_config,
+            resource_id,
+            observe_hash,
+        };
+        let path =
+            ResolvedPath::new(&candidate.environment_config).map_err(|error| error.to_string())?;
+        if path.as_path().to_str() != Some(candidate.environment_config.as_str()) {
+            return Err("approval environment_config is not normalized".to_owned());
+        }
+        FullyQualifiedResourceId::parse(&candidate.resource_id)
+            .map_err(|error| error.to_string())?;
+        DefinitionHash::parse(&candidate.observe_hash).map_err(|error| error.to_string())?;
+        Ok(candidate)
+    }
+
+    pub(crate) fn environment_config(&self) -> &str {
+        &self.environment_config
+    }
+    pub(crate) fn resource_id(&self) -> &str {
+        &self.resource_id
+    }
+    pub(crate) fn observe_hash(&self) -> &str {
+        &self.observe_hash
     }
 }
 

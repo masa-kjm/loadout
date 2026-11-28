@@ -3,6 +3,8 @@
 mod apply;
 mod args;
 mod render;
+#[allow(dead_code)]
+mod task_observe;
 use crate::application::queries::{
     self, DeclarationRequest, QueryError, StatusDesired, ValidationRequest, ValidationSelection,
 };
@@ -72,7 +74,7 @@ fn run_with(
             }
         };
     }
-    if command == Command::Diff {
+    if matches!(command, Command::Diff { .. }) {
         let paths = match StatePaths::from_environment() {
             Ok(paths) => paths,
             Err(error) => return load_error(err, error),
@@ -99,7 +101,7 @@ fn run_command(
     let result = match command {
         Command::Init { .. } => unreachable!("init returns before machine path selection"),
         Command::Migrate(command) => return run_migration(command, machine, out, err),
-        Command::Diff => queries::diff(
+        Command::Diff { .. } => queries::diff(
             &machine.home,
             &StateRepository::new(machine.state_directory.clone()),
         )
@@ -120,6 +122,7 @@ fn run_command(
             root,
             yes,
             dry_run,
+            ..
         } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
@@ -135,7 +138,7 @@ fn run_command(
                 err,
             );
         }
-        Command::Plan { config, root } => {
+        Command::Plan { config, root, .. } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
@@ -143,7 +146,7 @@ fn run_command(
             queries::plan_request(&DeclarationRequest { context, root })
                 .map(|report| render::plan(out, err, &report))
         }
-        Command::Status { config, root } => {
+        Command::Status { config, root, .. } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
@@ -662,6 +665,8 @@ mod tests {
                         root: None,
                         yes,
                         dry_run: true,
+                        allow_observe: false,
+                        show_task_output: false,
                     },
                     &fixture.machine(),
                     &mut Vec::new(),
@@ -771,7 +776,9 @@ mod tests {
         let _no_desired = test_support::forbid_desired_dependencies();
         assert_eq!(
             run_command(
-                Command::Diff,
+                Command::Diff {
+                    allow_observe: false
+                },
                 &fixture.machine(),
                 &mut Vec::new(),
                 &mut Vec::new()
@@ -863,14 +870,18 @@ mod tests {
         ] {
             fs::write(fixture.root.join("state/state.json"), state).unwrap();
             for command in [
-                Command::Diff,
+                Command::Diff {
+                    allow_observe: false,
+                },
                 Command::Plan {
                     config: Some(fixture.root.join("config.yaml").into_os_string()),
                     root: None,
+                    allow_observe: false,
                 },
                 Command::Status {
                     config: Some(fixture.root.join("config.yaml").into_os_string()),
                     root: None,
+                    allow_observe: false,
                 },
             ] {
                 assert_eq!(

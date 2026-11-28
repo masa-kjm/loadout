@@ -152,3 +152,20 @@ pub(crate) enum TaskCaptureType {
     Integer,
     Boolean,
 }
+
+/// Typed observation result; process output is deliberately kept outside state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TaskActual {
+    Satisfied,
+    Unsatisfied,
+    Unobserved,
+    InspectionError(TaskInspectionError),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TaskInspectionError {
+    Conflict,
+    CommandError,
+    Unavailable,
+    Timeout,
+}

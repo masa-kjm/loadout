@@ -17,19 +17,25 @@ pub(super) enum Command {
     Plan {
         config: Option<OsString>,
         root: Option<String>,
+        allow_observe: bool,
     },
     Apply {
         config: Option<OsString>,
         root: Option<String>,
         yes: bool,
         dry_run: bool,
+        allow_observe: bool,
+        show_task_output: bool,
     },
     Config(ConfigCommand),
     Migrate(MigrationCommand),
-    Diff,
+    Diff {
+        allow_observe: bool,
+    },
     Status {
         config: Option<OsString>,
         root: Option<String>,
+        allow_observe: bool,
     },
     Profile(ProfileCommand),
     Resource(ResourceCommand),
@@ -65,7 +71,7 @@ enum ParsedCommand {
     #[command(about = "Explicitly migrate supported profile and state schemas.")]
     Migrate(MigrationArgs),
     #[command(about = "Report drift between recorded state and managed targets.")]
-    Diff,
+    Diff(ObserveArgs),
     #[command(about = "Report Desired, Known, and observed target facts without planning.")]
     Status(ProfileArgs),
     #[command(about = "Inspect discovered portable profile declarations.")]
@@ -99,6 +105,14 @@ struct ProfileArgs {
     config: Option<OsString>,
     #[arg(value_name = "PROFILE-ID", help = "Select the root profile by its ID.")]
     root: Option<String>,
+    #[arg(long, help = "Allow task observations for this invocation only.")]
+    allow_observe: bool,
+}
+
+#[derive(Args)]
+struct ObserveArgs {
+    #[arg(long, help = "Allow task observations for this invocation only.")]
+    allow_observe: bool,
 }
 
 #[derive(Args)]
@@ -125,8 +139,10 @@ struct ConfigPathArgs {
 
 #[derive(Args)]
 struct ValidateArgs {
-    #[command(flatten)]
-    profile: ProfileArgs,
+    #[arg(long, value_name = "PATH")]
+    config: Option<OsString>,
+    #[arg(value_name = "PROFILE-ID")]
+    root: Option<String>,
 }
 
 #[derive(Args)]
@@ -140,6 +156,11 @@ struct ApplyArgs {
         help = "Run the apply lifecycle without changing persistent state."
     )]
     dry_run: bool,
+    #[arg(
+        long,
+        help = "Display bounded task process output; secrets are not filtered."
+    )]
+    show_task_output: bool,
 }
 
 #[derive(Args)]
@@ -307,18 +328,21 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             dry_run: args.dry_run,
         },
         ParsedCommand::Validate(args) => Command::Validate {
-            config: args.profile.config,
-            root: args.profile.root,
+            config: args.config,
+            root: args.root,
         },
         ParsedCommand::Plan(args) => Command::Plan {
             config: args.config,
             root: args.root,
+            allow_observe: args.allow_observe,
         },
         ParsedCommand::Apply(args) => Command::Apply {
             config: args.profile.config,
             root: args.profile.root,
             yes: args.yes,
             dry_run: args.dry_run,
+            allow_observe: args.profile.allow_observe,
+            show_task_output: args.show_task_output,
         },
         ParsedCommand::Config { command } => Command::Config(match command {
             ParsedConfigCommand::Path(args) => ConfigCommand::Path {
@@ -352,10 +376,13 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
                 .unwrap_or(crate::schema_generation::CURRENT_MANAGED_GENERATION),
             yes: args.yes,
         }),
-        ParsedCommand::Diff => Command::Diff,
+        ParsedCommand::Diff(args) => Command::Diff {
+            allow_observe: args.allow_observe,
+        },
         ParsedCommand::Status(args) => Command::Status {
             config: args.config,
             root: args.root,
+            allow_observe: args.allow_observe,
         },
         ParsedCommand::Profile { command } => Command::Profile(match command {
             ParsedProfileCommand::List(args) => ProfileCommand::List {
@@ -443,7 +470,7 @@ impl Command {
             Self::Resource(ResourceCommand::DesiredList { config, .. })
             | Self::Resource(ResourceCommand::DesiredShow { config, .. }) => config.as_ref(),
             Self::Init { .. }
-            | Self::Diff
+            | Self::Diff { .. }
             | Self::Resource(ResourceCommand::KnownList)
             | Self::Resource(ResourceCommand::KnownShow { .. }) => None,
         }
@@ -525,6 +552,7 @@ mod tests {
             Command::Plan {
                 config: Some(OsString::from("config.yaml")),
                 root: Some("base".into()),
+                allow_observe: false,
             }
         );
         assert_eq!(
@@ -534,14 +562,22 @@ mod tests {
                 root: None,
                 yes: true,
                 dry_run: true,
+                allow_observe: false,
+                show_task_output: false,
             }
         );
-        assert_eq!(parse_strings(&["diff"]).unwrap(), Command::Diff);
+        assert_eq!(
+            parse_strings(&["diff"]).unwrap(),
+            Command::Diff {
+                allow_observe: false
+            }
+        );
         assert_eq!(
             parse_strings(&["status", "--config", "config.yaml", "base"]).unwrap(),
             Command::Status {
                 config: Some(OsString::from("config.yaml")),
                 root: Some("base".into()),
+                allow_observe: false,
             }
         );
         assert_eq!(

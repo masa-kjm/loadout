@@ -5,6 +5,7 @@ pub(crate) mod directory_link;
 pub(crate) mod file_copy;
 pub(crate) mod file_link;
 pub(crate) mod ordering;
+pub(crate) mod task;
 
 use crate::domain::actual::ActualState;
 use crate::domain::desired::ResolvedDesired;
@@ -12,6 +13,7 @@ use crate::domain::diagnostic::Diagnostic;
 use crate::domain::directory_link::ActualDirectoryLinkState;
 use crate::domain::known::KnownState;
 use crate::domain::plan::{Plan, PlannedResourceAction};
+use crate::domain::task::{KnownTask, TaskActualState};
 use crate::planner::action_graph::schedule;
 
 /// One resource planner's private contribution to the aggregate plan.
@@ -82,4 +84,39 @@ pub(crate) fn plan_with_directory_links(
         graph_plan,
     )
     .expect("independent resource planners preserve globally unique desired targets")
+}
+
+/// Plans prevalidated task facts with file effects while normal command entry remains gated.
+pub(crate) fn plan_with_tasks(
+    desired: &ResolvedDesired,
+    known: &KnownState,
+    actual: &ActualState,
+    directory_actual: &ActualDirectoryLinkState,
+    known_tasks: &[KnownTask],
+    task_actual: &TaskActualState,
+) -> Plan {
+    let links = file_link::contribute(desired, known, actual);
+    let copies = file_copy::contribute(desired, known, actual);
+    let directories = directory_link::contribute(desired, known, directory_actual);
+    let tasks = task::contribute(desired, known, known_tasks, task_actual);
+    let mut actions = links.resource_actions;
+    actions.extend(copies.resource_actions);
+    actions.extend(directories.resource_actions);
+    actions.extend(tasks.resource_actions);
+    let graph = action_graph::schedule_with_tasks(desired, known, known_tasks, &actions);
+    let graph_diagnostics = graph.diagnostics().to_vec();
+    let graph_plan = graph.plan_graph();
+    actions = graph.into_actions(actions);
+    Plan::new_with_graph(
+        actions,
+        links
+            .diagnostics
+            .into_iter()
+            .chain(copies.diagnostics)
+            .chain(directories.diagnostics)
+            .chain(tasks.diagnostics)
+            .chain(graph_diagnostics),
+        graph_plan,
+    )
+    .expect("resource planners preserve independent task and target identities")
 }

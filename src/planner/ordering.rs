@@ -20,15 +20,22 @@ impl ActionPhase {
 
     /// Maps every closed resource action to its fixed execution phase.
     pub(crate) fn for_resource_action(action: &PlannedResourceAction) -> Self {
+        if matches!(
+            action,
+            PlannedResourceAction::Task(task) if matches!(task.as_ref(), crate::domain::plan::PlannedTaskAction::Run { previous: Some(_), .. })
+        ) {
+            return Self::ReplaceOrRelocate;
+        }
         Self::for_kind(action.kind())
     }
 
     fn for_kind(kind: ActionKind) -> Self {
         match kind {
             ActionKind::Noop => Self::Noop,
-            ActionKind::CreateLink | ActionKind::CreateCopy | ActionKind::CreateDirectoryLink => {
-                Self::Create
-            }
+            ActionKind::CreateLink
+            | ActionKind::CreateCopy
+            | ActionKind::CreateDirectoryLink
+            | ActionKind::RunTask => Self::Create,
             ActionKind::ReplaceLink
             | ActionKind::ReplaceOwnership
             | ActionKind::RelocateLink
@@ -41,7 +48,9 @@ impl ActionPhase {
             ActionKind::RemoveLink
             | ActionKind::ForgetMissing
             | ActionKind::RemoveCopy
-            | ActionKind::RemoveDirectoryLink => Self::RemoveOrForget,
+            | ActionKind::RemoveDirectoryLink
+            | ActionKind::RemoveTask
+            | ActionKind::ReleaseTask => Self::RemoveOrForget,
         }
     }
 }

@@ -3521,7 +3521,10 @@ fn role_for_kind(kind: ActionKind) -> Option<ActionRole> {
             ActionRole::StaleRemove
         }
         ActionKind::ForgetMissing => ActionRole::ForgetMissing,
-        ActionKind::Noop => return None,
+        ActionKind::Noop
+        | ActionKind::RunTask
+        | ActionKind::RemoveTask
+        | ActionKind::ReleaseTask => return None,
     })
 }
 

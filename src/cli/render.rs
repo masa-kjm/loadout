@@ -112,6 +112,9 @@ pub(super) fn action_name(kind: ActionKind) -> &'static str {
         ActionKind::ReplaceDirectoryLink => "replace_directory_link",
         ActionKind::RelocateDirectoryLink => "relocate_directory_link",
         ActionKind::RemoveDirectoryLink => "remove_directory_link",
+        ActionKind::RunTask => "run_task",
+        ActionKind::RemoveTask => "remove_task",
+        ActionKind::ReleaseTask => "release_task",
         ActionKind::Noop => "noop",
     }
 }
@@ -125,6 +128,8 @@ fn reason(reason: ActionReason) -> &'static str {
         ActionReason::StaleResource => "stale resource",
         ActionReason::StaleResourceTargetMissing => "stale resource target missing",
         ActionReason::AlreadySatisfied => "already satisfied",
+        ActionReason::TaskUnsatisfied => "task unsatisfied",
+        ActionReason::TaskRelease => "persistent task release",
     }
 }
 
@@ -605,6 +610,22 @@ pub(super) fn planned(out: &mut impl Write, err: &mut impl Write, plan: &Plan) -
     }
     for diagnostic in plan.diagnostics() {
         match diagnostic {
+            Diagnostic::TaskEffectKeyCollision {
+                effect_key,
+                resource_ids,
+            } => writeln!(
+                err,
+                "conflict: task effect key {effect_key} claimed by {}",
+                resource_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )?,
+            Diagnostic::TaskBlocked {
+                resource_id,
+                reason,
+            } => writeln!(err, "blocked: {resource_id}: {reason:?}")?,
             Diagnostic::TargetCollision {
                 target_path,
                 resource_ids,

@@ -16,6 +16,7 @@ use crate::domain::plan::{
     ActionRole, GraphAction, GraphBarrier, GraphDirectEdge, PlannedActionGraph,
     PlannedResourceAction,
 };
+use crate::domain::task::KnownTask;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ActionGraph {
@@ -60,7 +61,21 @@ pub(crate) fn schedule(
     known: &KnownState,
     actions: &[PlannedResourceAction],
 ) -> ActionGraph {
+    schedule_with_tasks(desired, known, &[], actions)
+}
+
+/// Includes prevalidated task Known identities in unchanged-predecessor proofs.
+pub(crate) fn schedule_with_tasks(
+    desired: &ResolvedDesired,
+    known: &KnownState,
+    known_tasks: &[KnownTask],
+    actions: &[PlannedResourceAction],
+) -> ActionGraph {
     let mut result = ActionGraph::default();
+    let task_known_ids = known_tasks
+        .iter()
+        .map(|task| task.resource_id.clone())
+        .collect::<BTreeSet<_>>();
     let roles = actions
         .iter()
         .filter_map(|action| {
@@ -89,7 +104,7 @@ pub(crate) fn schedule(
         .collect::<BTreeMap<_, _>>();
     result
         .diagnostics
-        .extend(recorded_order_conflicts(desired, known));
+        .extend(recorded_order_conflicts(desired, known, &task_known_ids));
     let mut direct_edges = BTreeSet::<(FullyQualifiedResourceId, FullyQualifiedResourceId)>::new();
     let mut satisfied_direct =
         BTreeSet::<(FullyQualifiedResourceId, FullyQualifiedResourceId)>::new();
@@ -107,7 +122,10 @@ pub(crate) fn schedule(
                         origin: "depends_on",
                     });
                 }
-                None if is_current(successor_role) && known.get_variant(predecessor).is_some() => {
+                None if is_current(successor_role)
+                    && (known.get_variant(predecessor).is_some()
+                        || task_known_ids.contains(predecessor)) =>
+                {
                     satisfied_direct.insert((predecessor.clone(), successor.clone()));
                 }
                 Some(_) => result.diagnostics.push(blocking(
@@ -181,6 +199,7 @@ pub(crate) fn schedule(
     result.diagnostics.extend(attach_recorded_order_constraints(
         &mut result.graph,
         known,
+        &task_known_ids,
         &resources,
         &roles,
     ));
@@ -223,6 +242,7 @@ pub(crate) fn schedule(
 fn attach_recorded_order_constraints(
     graph: &mut PlannedActionGraph,
     known: &KnownState,
+    task_known_ids: &BTreeSet<FullyQualifiedResourceId>,
     resources: &BTreeMap<
         FullyQualifiedResourceId,
         &crate::domain::desired::ResolvedResourceOrchestration,
@@ -284,7 +304,8 @@ fn attach_recorded_order_constraints(
                     Some(role) if is_current(*role) => {
                         output.input.push(member.as_str().to_owned());
                     }
-                    None if known.get_variant(member).is_some()
+                    None if (known.get_variant(member).is_some()
+                        || task_known_ids.contains(member))
                         && resources.contains_key(member) => {}
                     _ => blocked.push(blocking(
                         &action.resource_id,
@@ -310,7 +331,11 @@ fn attach_recorded_order_constraints(
 type OrderingEdges = BTreeMap<String, BTreeMap<String, String>>;
 
 /// Compares resource reachability, including ordering that has no current action.
-fn recorded_order_conflicts(desired: &ResolvedDesired, known: &KnownState) -> Vec<Diagnostic> {
+fn recorded_order_conflicts(
+    desired: &ResolvedDesired,
+    known: &KnownState,
+    task_known_ids: &BTreeSet<FullyQualifiedResourceId>,
+) -> Vec<Diagnostic> {
     let mut recorded = OrderingEdges::new();
     let topology = known.topology();
     for (array, facts) in [
@@ -434,7 +459,8 @@ fn recorded_order_conflicts(desired: &ResolvedDesired, known: &KnownState) -> Ve
     let known_ids = known
         .variants()
         .map(|resource| resource.resource_id().as_str().to_owned())
-        .collect::<Vec<_>>();
+        .chain(task_known_ids.iter().map(|id| id.as_str().to_owned()))
+        .collect::<BTreeSet<_>>();
     let rebuild_graph = recorded_rebuild_graph(topology);
     let mut conflicts = Vec::new();
     for old_before in &known_ids {

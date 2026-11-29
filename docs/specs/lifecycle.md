@@ -102,6 +102,8 @@ Preflight MUST verify all planned actions without mutation:
 - the state repository is writable; and
 - the exclusive state lock is held.
 
+Task preflight may assemble and verify new execution material in a disposable directory outside managed state, stores, and targets. Publish the durable artifact only after confirmation and before recording the operation.
+
 If preflight fails, apply reports blocking diagnostics and does not create a new operation record or perform new target mutation. Recovery of a prior operation occurs before this preflight and may already have performed its explicitly permitted cleanup or state commits.
 
 ## Apply

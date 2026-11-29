@@ -1,4 +1,4 @@
-//! Combined task-observation permission prompt, kept behind the task command gate.
+//! Combined task observation permission prompt.
 
 use std::{
     fs,
@@ -7,16 +7,38 @@ use std::{
 };
 
 use crate::{
+    application::queries::TaskObserveRequest,
     authoring::config_use,
     declaration::runtime_config::{RuntimeConfig, TaskObserveApproval},
-    domain::task::TaskExecution,
     inspection::task::TaskObservation,
     inspection::task_approval::{ApprovalChoice, ApprovalSet},
 };
 
-pub(crate) struct RequiredObserve<'a> {
+/// One approval request with the normalized execution shown to the user.
+///
+/// Owning the presentation lets Desired and durable old observations share one prompt.
+pub(crate) struct RequiredObserve {
     pub(crate) approval: TaskObserveApproval,
-    pub(crate) execution: &'a TaskExecution,
+    execution_json: String,
+}
+
+impl RequiredObserve {
+    pub(crate) fn from_serialized(approval: TaskObserveApproval, execution_json: String) -> Self {
+        Self {
+            approval,
+            execution_json,
+        }
+    }
+
+    pub(crate) fn new(
+        approval: TaskObserveApproval,
+        execution: &impl serde::Serialize,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self::from_serialized(
+            approval,
+            serde_json::to_string(execution)?,
+        ))
+    }
 }
 
 /// Shows only retained prefixes after an explicit output request.
@@ -50,12 +72,15 @@ pub(crate) fn render_output(
 
 pub(crate) fn authorize(
     runtime_path: &Path,
-    required: &[RequiredObserve<'_>],
+    required: &[RequiredObserve],
     allow_observe: bool,
     interactive: bool,
     input: &mut impl BufRead,
     prompt: &mut impl Write,
 ) -> io::Result<ApprovalSet> {
+    if required.is_empty() {
+        return Ok(ApprovalSet::new(&[]));
+    }
     let saved = match fs::symlink_metadata(runtime_path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
             let document = fs::read_to_string(runtime_path)?;
@@ -91,7 +116,6 @@ pub(crate) fn authorize(
             .iter()
             .find(|item| item.approval == *approval)
             .expect("missing approval came from required observations");
-        let launch = serde_json::to_string(item.execution).map_err(io::Error::other)?;
         writeln!(
             prompt,
             "  {} | {} | {} | saved: {} | {}",
@@ -103,7 +127,7 @@ pub(crate) fn authorize(
             } else {
                 "no"
             },
-            launch
+            item.execution_json
         )?;
     }
     writeln!(
@@ -133,10 +157,38 @@ pub(crate) fn authorize(
     Ok(permissions)
 }
 
+/// Presents application-assembled old and new requests in one approval decision.
+pub(crate) fn authorize_requests(
+    runtime_path: &Path,
+    requests: &[TaskObserveRequest],
+    allow_observe: bool,
+    interactive: bool,
+    input: &mut impl BufRead,
+    prompt: &mut impl Write,
+) -> io::Result<ApprovalSet> {
+    let required = requests
+        .iter()
+        .map(|request| {
+            RequiredObserve::from_serialized(
+                request.approval.clone(),
+                request.execution_json.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    authorize(
+        runtime_path,
+        &required,
+        allow_observe,
+        interactive,
+        input,
+        prompt,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::task::{TaskArgument, TaskProcess, TaskRun, TaskStdin};
+    use crate::domain::task::{TaskArgument, TaskExecution, TaskProcess, TaskRun, TaskStdin};
     use std::{
         io::Cursor,
         path::PathBuf,
@@ -191,14 +243,8 @@ mod tests {
         let one = fixture.approval("one");
         let two = fixture.approval("two");
         let rows = [
-            RequiredObserve {
-                approval: one.clone(),
-                execution: &execution,
-            },
-            RequiredObserve {
-                approval: two.clone(),
-                execution: &execution,
-            },
+            RequiredObserve::new(one.clone(), &execution).unwrap(),
+            RequiredObserve::new(two.clone(), &execution).unwrap(),
         ];
         let mut prompt = Vec::new();
         let denied = authorize(
@@ -285,10 +331,7 @@ mod tests {
         fs::write(&runtime, "schema_version: 1\nconfig_path: selected.yaml\n").unwrap();
         let execution = fixture.execution();
         let grant = fixture.approval("one");
-        let row = [RequiredObserve {
-            approval: grant.clone(),
-            execution: &execution,
-        }];
+        let row = [RequiredObserve::new(grant.clone(), &execution).unwrap()];
         let result = authorize(
             &runtime,
             &row,
@@ -303,6 +346,62 @@ mod tests {
         let parsed = RuntimeConfig::parse(&written).unwrap();
         assert_eq!(parsed.config_path(), Some("selected.yaml"));
         assert_eq!(parsed.approvals(), &[grant]);
+    }
+
+    #[test]
+    fn assembled_old_and_desired_requests_share_one_prompt() {
+        let fixture = Fixture::new();
+        let runtime = fixture.0.join("runtime.yaml");
+        let old = fixture.approval("old");
+        let desired = fixture.approval("desired");
+        let requests = [
+            TaskObserveRequest {
+                approval: old.clone(),
+                execution_json: r#"{"run":{"process":{"executable":"/old","arguments":[]}}}"#
+                    .into(),
+            },
+            TaskObserveRequest {
+                approval: desired.clone(),
+                execution_json: r#"{"run":{"process":{"executable":"/desired","arguments":[]}}}"#
+                    .into(),
+            },
+        ];
+        let mut prompt = Vec::new();
+        let permissions = authorize_requests(
+            &runtime,
+            &requests,
+            false,
+            true,
+            &mut Cursor::new(b"once\n"),
+            &mut prompt,
+        )
+        .unwrap();
+        let prompt = String::from_utf8(prompt).unwrap();
+        assert_eq!(prompt.matches("Allow observations?").count(), 1);
+        assert!(prompt.contains("/old") && prompt.contains("/desired"));
+        assert!(permissions.is_allowed(&old) && permissions.is_allowed(&desired));
+        assert!(!runtime.exists());
+    }
+
+    #[test]
+    fn no_task_request_does_not_read_runtime_file() {
+        let fixture = Fixture::new();
+        let runtime = fixture.0.join("runtime.yaml");
+        fs::write(&runtime, "invalid runtime document").unwrap();
+        let approvals = authorize_requests(
+            &runtime,
+            &[],
+            false,
+            false,
+            &mut Cursor::new(b""),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(!approvals.is_allowed(&fixture.approval("job")));
+        assert_eq!(
+            fs::read_to_string(runtime).unwrap(),
+            "invalid runtime document"
+        );
     }
 
     #[test]
@@ -321,10 +420,7 @@ mod tests {
         .unwrap();
         let execution = fixture.execution();
         let new = fixture.approval("new");
-        let row = [RequiredObserve {
-            approval: new.clone(),
-            execution: &execution,
-        }];
+        let row = [RequiredObserve::new(new.clone(), &execution).unwrap()];
         authorize(
             &runtime,
             &row,
@@ -348,10 +444,7 @@ mod tests {
         let runtime = fixture.0.join("runtime.yaml");
         fs::create_dir(&runtime).unwrap();
         let execution = fixture.execution();
-        let row = [RequiredObserve {
-            approval: fixture.approval("one"),
-            execution: &execution,
-        }];
+        let row = [RequiredObserve::new(fixture.approval("one"), &execution).unwrap()];
         assert!(
             authorize(
                 &runtime,

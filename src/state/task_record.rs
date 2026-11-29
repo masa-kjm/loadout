@@ -196,7 +196,12 @@ pub(crate) struct TaskKnownEffect {
     pub(crate) kind: TaskEffectKind,
     pub(crate) environment_config: String,
     pub(crate) observe_hash: String,
-    pub(crate) observe: TaskExecutionRecord,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) observe: Option<TaskExecutionRecord>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -603,6 +608,46 @@ fn collect_files(
 }
 
 impl TaskKnownMember {
+    pub(crate) fn validate_without_manifest(
+        &self,
+        resource_id: &str,
+    ) -> Result<(), TaskRecordError> {
+        DefinitionHash::parse(&self.definition_hash)
+            .map_err(|_| TaskRecordError::DefinitionHash)?;
+        ObserveHash::parse(&self.effect.observe_hash).map_err(|_| TaskRecordError::ObserveHash)?;
+        self.effect.artifact.validate(resource_id)?;
+        if !normalized_environment_config(&self.effect.environment_config)
+            || !valid_effect_key(self.effect.effect_key.as_deref())
+            || self
+                .effect
+                .observe
+                .as_ref()
+                .is_some_and(|observe| observe.validate(true).is_err())
+            || self.effect.managed_data.len() > 16
+            || self.effect.managed_data.iter().any(|(name, value)| {
+                name.is_empty()
+                    || name.len() > 128
+                    || match value {
+                        Value::String(text) => text.len() > 16 * 1024,
+                        Value::Number(number) => number.as_i64().is_none(),
+                        Value::Bool(_) => false,
+                        _ => true,
+                    }
+            })
+            || match self.effect.origin {
+                TaskKnownOrigin::Execution => self.effect.resolution_id.is_some(),
+                TaskKnownOrigin::ManualResolution => self
+                    .effect
+                    .resolution_id
+                    .as_ref()
+                    .is_none_or(String::is_empty),
+            }
+        {
+            return Err(TaskRecordError::ManagedData);
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(
         &self,
         resource_id: &str,
@@ -613,7 +658,7 @@ impl TaskKnownMember {
         ObserveHash::parse(&self.effect.observe_hash).map_err(|_| TaskRecordError::ObserveHash)?;
         self.effect.artifact.validate(resource_id)?;
         manifest.validate()?;
-        if self.effect.observe != manifest.observe
+        if self.effect.observe.as_ref() != Some(&manifest.observe)
             || self.effect.removal != removal_mode(&manifest.removal)
             || self.effect.artifact.hash != manifest_hash(manifest)
             || self.effect.observe_hash != observe_hash(&manifest.observe)
@@ -644,16 +689,156 @@ fn removal_mode(removal: &TaskRemovalRecord) -> TaskRemovalModeRecord {
 }
 
 impl TaskActionRecord {
+    /// Validates the record's intrinsic facts when a selected historical bundle is physically absent.
+    pub(crate) fn validate_without_manifest(&self) -> Result<(), TaskRecordError> {
+        DefinitionHash::parse(&self.definition_hash)
+            .map_err(|_| TaskRecordError::DefinitionHash)?;
+        if self.old_definition_hash.is_some() != self.old_effect.is_some()
+            || self
+                .old_definition_hash
+                .as_ref()
+                .is_some_and(|hash| DefinitionHash::parse(hash).is_err())
+            || (self.kind != TaskActionKindRecord::Run
+                && self.old_definition_hash.as_ref() != Some(&self.definition_hash))
+            || !normalized_environment_config(&self.environment_config)
+            || self.artifact.validate(&self.resource_id).is_err()
+        {
+            return Err(TaskRecordError::ActionShape);
+        }
+        if let Some(old) = &self.old_effect
+            && (old.artifact.validate(&self.resource_id).is_err()
+                || ObserveHash::parse(&old.observe_hash).is_err()
+                || !normalized_environment_config(&old.environment_config)
+                || !valid_effect_key(old.effect_key.as_deref())
+                || old
+                    .observe
+                    .as_ref()
+                    .is_some_and(|observe| observe.validate(true).is_err()))
+        {
+            return Err(TaskRecordError::ActionShape);
+        }
+        let valid_shape = match self.kind {
+            TaskActionKindRecord::Run => {
+                self.final_effect.as_ref().is_some_and(|effect| {
+                    effect.artifact == self.artifact
+                        && effect.environment_config == self.environment_config
+                        && effect.artifact.validate(&self.resource_id).is_ok()
+                        && ObserveHash::parse(&effect.observe_hash).is_ok()
+                        && effect.observe.validate(true).is_ok()
+                        && valid_effect_key(effect.effect_key.as_deref())
+                }) && valid_capture(self.capture.as_ref())
+                    && self.execution.as_ref().is_some_and(|execution| {
+                        execution.validate(false).is_ok()
+                            && valid_role_arguments(
+                                execution,
+                                TaskArtifactRoleRecord::Apply,
+                                self.capture.as_ref(),
+                            )
+                    })
+                    && self.precondition
+                        == observation(
+                            TaskObservationSourceRecord::Desired,
+                            TaskObservationResultRecord::Unsatisfied,
+                        )
+                    && self.postcondition
+                        == observation(
+                            TaskObservationSourceRecord::Desired,
+                            TaskObservationResultRecord::Satisfied,
+                        )
+            }
+            TaskActionKindRecord::Remove => {
+                self.old_effect.as_ref().is_some_and(|effect| {
+                    effect.artifact == self.artifact
+                        && effect.environment_config == self.environment_config
+                        && effect.removal == TaskRemovalModeRecord::Remove
+                }) && self.final_effect.is_none()
+                    && self.capture.is_none()
+                    && self.execution.as_ref().is_some_and(|execution| {
+                        execution.validate(false).is_ok()
+                            && valid_role_arguments(execution, TaskArtifactRoleRecord::Remove, None)
+                    })
+                    && self.precondition
+                        == observation(
+                            TaskObservationSourceRecord::Old,
+                            TaskObservationResultRecord::Satisfied,
+                        )
+                    && self.postcondition
+                        == observation(
+                            TaskObservationSourceRecord::Old,
+                            TaskObservationResultRecord::Unsatisfied,
+                        )
+            }
+            TaskActionKindRecord::Release => {
+                self.old_effect.as_ref().is_some_and(|effect| {
+                    effect.artifact == self.artifact
+                        && effect.environment_config == self.environment_config
+                        && effect.removal == TaskRemovalModeRecord::Persistent
+                }) && self.final_effect.is_none()
+                    && self.execution.is_none()
+                    && self.capture.is_none()
+                    && matches!(
+                        self.precondition,
+                        TaskConditionRecord::TaskObservation {
+                            source: TaskObservationSourceRecord::Old,
+                            ..
+                        }
+                    )
+                    && self.postcondition == TaskConditionRecord::KnownAbsent
+            }
+        };
+        if !valid_shape {
+            return Err(TaskRecordError::ActionShape);
+        }
+        if self.verified_outcome.as_ref().is_some_and(|outcome| {
+            !self.launch_attempted
+                || outcome.exit_code != 0
+                || !valid_data(&outcome.managed_data, self.capture.as_ref())
+                || outcome.post_observation
+                    != match self.kind {
+                        TaskActionKindRecord::Run => TaskPostObservation::Satisfied,
+                        TaskActionKindRecord::Remove => TaskPostObservation::Unsatisfied,
+                        TaskActionKindRecord::Release => return true,
+                    }
+        }) {
+            return Err(TaskRecordError::ActionProgress);
+        }
+        let progress_ok = match self.kind {
+            TaskActionKindRecord::Release => {
+                !self.launch_attempted && self.verified_outcome.is_none()
+            }
+            _ => match self.status {
+                TaskActionStatusRecord::Pending
+                | TaskActionStatusRecord::Skipped
+                | TaskActionStatusRecord::Failed => {
+                    !self.launch_attempted && self.verified_outcome.is_none()
+                }
+                TaskActionStatusRecord::Running | TaskActionStatusRecord::Resolved => true,
+                TaskActionStatusRecord::Uncertain => {
+                    self.launch_attempted && self.verified_outcome.is_none()
+                }
+                TaskActionStatusRecord::Succeeded => {
+                    self.launch_attempted && self.verified_outcome.is_some()
+                }
+            },
+        };
+        if !progress_ok {
+            return Err(TaskRecordError::ActionProgress);
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_observe_source(
         &self,
         source: TaskObservationSourceRecord,
         manifest: &TaskArtifactManifestRecord,
     ) -> Result<(), TaskRecordError> {
         let (observe, hash) = match source {
-            TaskObservationSourceRecord::Old => self
-                .old_effect
-                .as_ref()
-                .map(|effect| (&effect.observe, &effect.observe_hash)),
+            TaskObservationSourceRecord::Old => self.old_effect.as_ref().and_then(|effect| {
+                effect
+                    .observe
+                    .as_ref()
+                    .map(|observe| (observe, &effect.observe_hash))
+            }),
             TaskObservationSourceRecord::Desired => self
                 .final_effect
                 .as_ref()
@@ -717,7 +902,7 @@ impl TaskActionRecord {
                 self.old_effect.as_ref().is_some_and(|effect| {
                     effect.artifact == self.artifact
                         && effect.environment_config == self.environment_config
-                        && effect.observe == manifest.observe
+                        && effect.observe.as_ref() == Some(&manifest.observe)
                         && effect.removal == TaskRemovalModeRecord::Remove
                 }) && self.final_effect.is_none()
                     && self.capture.is_none()
@@ -737,7 +922,7 @@ impl TaskActionRecord {
                 self.old_effect.as_ref().is_some_and(|effect| {
                     effect.artifact == self.artifact
                         && effect.environment_config == self.environment_config
-                        && effect.observe == manifest.observe
+                        && effect.observe.as_ref() == Some(&manifest.observe)
                         && effect.removal == TaskRemovalModeRecord::Persistent
                 }) && self.final_effect.is_none()
                     && self.execution.is_none()
@@ -898,7 +1083,7 @@ impl TaskActionRecord {
                         kind: effect.kind,
                         environment_config: effect.environment_config.clone(),
                         observe_hash: effect.observe_hash.clone(),
-                        observe: effect.observe.clone(),
+                        observe: Some(effect.observe.clone()),
                         effect_key: effect.effect_key.clone(),
                         artifact: effect.artifact.clone(),
                         removal: effect.removal.clone(),
@@ -1319,7 +1504,7 @@ mod tests {
             kind: TaskEffectKind::Task,
             environment_config: run.environment_config.clone(),
             observe_hash: observe_hash(&manifest.observe),
-            observe: manifest.observe.clone(),
+            observe: Some(manifest.observe.clone()),
             effect_key: Some("key".into()),
             artifact: run.artifact.clone(),
             removal: TaskRemovalModeRecord::Remove,

@@ -60,18 +60,21 @@ impl Fixture {
         Self { root }
     }
 
-    fn run(&self, arguments: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_loadout"))
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loadout"));
+        command
             .current_dir(self.root.join("cwd"))
             .env("HOME", self.root.join("home"))
             .env("USERPROFILE", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("runtime-config"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("APPDATA", self.root.join("runtime-config"))
-            .env("LOCALAPPDATA", self.root.join("state"))
-            .args(arguments)
-            .output()
-            .unwrap()
+            .env("LOCALAPPDATA", self.root.join("state"));
+        command
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.command().args(arguments).output().unwrap()
     }
 
     fn snapshot(&self) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -549,45 +552,149 @@ fn dual_use_stage_profile_rejects_before_any_document_publication() {
     assert_eq!(fixture.snapshot(), before);
 }
 
+#[cfg(unix)]
 #[test]
-fn schema_seven_task_declaration_stays_outside_normal_commands() {
+fn schema_seven_task_cli_requires_observation_permission_and_resolves_uncertainty() {
     let fixture = Fixture::new();
     fixture.state(7);
+    let work = fixture.root.join("home");
+    let store = fixture.root.join("store");
+    fs::create_dir(&store).unwrap();
+    fs::write(store.join("source"), "source").unwrap();
     fs::write(
-        fixture.root.join("portable/profiles/base.yaml"),
-        "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/check, arguments: [] } }\n        working_directory: /tmp\n      apply:\n        run: { process: { executable: /bin/apply, arguments: [] } }\n        working_directory: /tmp\n      persistent: true\n",
-    )
-    .unwrap();
+        fixture.root.join("portable/config.yaml"),
+        format!(
+            "schema_version: 2\ndefault_profile: base\nprofile_discovery: {{ paths: [profiles] }}\nstores:\n  files:\n    type: local\n    properties: {{ path: {} }}\n",
+            store.display()
+        ),
+    ).unwrap();
+    let profile = fixture.root.join("portable/profiles/base.yaml");
+    fs::write(
+        &profile,
+        format!(
+            "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: files, path: source }}\n      target: ~/linked-target\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'test -f effect'] }} }}\n        working_directory: {0}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'test -L linked-target || exit 4; touch effect; echo captured-marker; exit 3'] }} }}\n        working_directory: {0}\n      persistent: true\n",
+            work.display(),
+        ),
+    ).unwrap();
+    let run = |command, flags: &[&str]| {
+        let mut args = vec![command, "--config", "../portable/config.yaml"];
+        args.extend_from_slice(flags);
+        fixture.run(&args)
+    };
+    let check =
+        |output: Output, code| assert_eq!(output.status.code(), Some(code), "{}", text(&output));
     let before = fixture.snapshot();
-    for arguments in [
-        vec!["validate", "--config", "../portable/config.yaml"],
-        vec!["plan", "--config", "../portable/config.yaml"],
-        vec![
-            "plan",
-            "--allow-observe",
-            "--config",
-            "../portable/config.yaml",
-        ],
-        vec!["status", "--config", "../portable/config.yaml"],
-        vec![
-            "status",
-            "--allow-observe",
-            "--config",
-            "../portable/config.yaml",
-        ],
-        vec!["apply", "--config", "../portable/config.yaml", "--yes"],
-        vec![
-            "apply",
-            "--allow-observe",
-            "--config",
-            "../portable/config.yaml",
+    check(run("validate", &[]), 0);
+    check(run("plan", &[]), 2);
+    check(run("status", &[]), 1);
+    check(run("plan", &["--allow-observe"]), 0);
+    check(run("apply", &["--dry-run", "--allow-observe"]), 0);
+    assert_eq!(fixture.snapshot(), before);
+    check(run("apply", &["--yes"]), 2);
+    let mut after_denial = before;
+    after_denial.insert(PathBuf::from("state/loadout/state.lock"), Vec::new());
+    assert_eq!(fixture.snapshot(), after_denial);
+    let applied = run("apply", &["--yes", "--allow-observe", "--show-task-output"]);
+    assert!(text(&applied).contains("captured-marker"));
+    check(applied, 1);
+    assert!(work.join("linked-target").is_symlink());
+    assert!(work.join("effect").is_file());
+    let state_path = fixture.root.join("state/loadout/state.json");
+    let active_bytes = fs::read(&state_path).unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&active_bytes).unwrap();
+    let operation = &state["active_operation"];
+    let operation_id = operation["id"].as_str().unwrap();
+    let (action_id, action) = operation["actions"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, action)| action["kind"] == "run_task")
+        .unwrap();
+    assert_eq!(action["status"], "uncertain");
+    check(run("apply", &["--yes"]), 2);
+    assert_eq!(fs::read(&state_path).unwrap(), active_bytes);
+    check(fixture.run(&["resolve", operation_id, action_id]), 0);
+    assert_eq!(fs::read(&state_path).unwrap(), active_bytes);
+    let artifact = action["artifact"]["path"].as_str().unwrap();
+    fs::remove_dir_all(fixture.root.join("state/loadout").join(artifact)).unwrap();
+    let missing = fixture.run(&["resolve", operation_id, action_id]);
+    assert!(text(&missing).contains("missing"));
+    check(missing, 0);
+    check(
+        fixture.run(&[
+            "resolve",
+            operation_id,
+            action_id,
+            "--as",
+            "applied",
             "--yes",
-        ],
+        ]),
+        2,
+    );
+    assert_eq!(fs::read(&state_path).unwrap(), active_bytes);
+    check(
+        fixture.run(&[
+            "resolve",
+            operation_id,
+            action_id,
+            "--as",
+            "forget-known",
+            "--yes",
+        ]),
+        0,
+    );
+    check(run("plan", &["--allow-observe"]), 2);
+    let closed = fs::read(&state_path).unwrap();
+    let closed_state: serde_json::Value = serde_json::from_slice(&closed).unwrap();
+    for (snapshot, field) in [
+        ("operation_after", "status"),
+        ("operation_before", "schedule"),
+        ("operation_before", "graph"),
+        ("topology_before", "current"),
+        ("delta", "add_current_direct"),
     ] {
-        let output = fixture.run(&arguments);
-        assert_ne!(output.status.code(), Some(0), "{}", text(&output));
-        assert_eq!(fixture.snapshot(), before);
+        let mut tampered = closed_state.clone();
+        let audit = &mut tampered["manual_resolutions"][0];
+        match field {
+            "status" => {
+                audit["resolution_context"][snapshot]["actions"][action_id][field] =
+                    serde_json::json!("succeeded")
+            }
+            "schedule" => audit["resolution_context"][snapshot][field] = serde_json::json!([]),
+            "graph" => {
+                audit["resolution_context"][snapshot][field]["direct_edges"] = serde_json::json!([])
+            }
+            "current" => audit["resolution_context"][snapshot][field] = serde_json::json!([{}]),
+            _ => {
+                audit["topology_delta"][field] = serde_json::json!([{"from":"base/item", "to":"base/job", "origin":"depends_on"}])
+            }
+        }
+        fs::write(&state_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        let invalid = fixture.snapshot();
+        check(run("apply", &["--yes", "--allow-observe"]), 1);
+        assert_eq!(fixture.snapshot(), invalid);
     }
+    fs::write(&state_path, closed).unwrap();
+    fs::remove_file(work.join("effect")).unwrap();
+    check(run("plan", &["--allow-observe"]), 0);
+    let source = fs::read_to_string(&profile).unwrap();
+    fs::write(&profile, source.replace("exit 3", "exit 0")).unwrap();
+    let successful = run("apply", &["--yes", "--allow-observe"]);
+    assert!(!text(&successful).contains("captured-marker"));
+    check(successful, 0);
+    check(fixture.run(&["diff"]), 1);
+    let diff = fixture.run(&["diff", "--allow-observe"]);
+    assert!(text(&diff).contains("satisfied"));
+    check(diff, 0);
+    let known = fixture.run(&["resource", "show", "--known", "base/job"]);
+    assert!(text(&known).contains("origin: execution"));
+    check(known, 0);
+    fs::write(&profile, source.split_once("  job:\n").unwrap().0).unwrap();
+    check(run("apply", &["--yes", "--allow-observe"]), 0);
+    let released: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
+    assert!(released["resources"].get("base/job").is_none());
+    assert!(work.join("effect").is_file());
 }
 
 #[test]
@@ -760,7 +867,7 @@ fn six_to_seven_rejects_active_operation_before_any_publication() {
 }
 
 #[test]
-fn schema_seven_task_state_stays_outside_normal_commands() {
+fn schema_seven_task_state_observes_and_recovers_only_valid_records() {
     for task_field in ["known", "action", "manual_resolution"] {
         let fixture = Fixture::new();
         fixture.state(7);
@@ -881,15 +988,21 @@ fn schema_seven_task_state_stays_outside_normal_commands() {
         }
         fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
         let before = fixture.snapshot();
-        for arguments in [
-            vec!["plan", "--config", "../portable/config.yaml"],
-            vec!["apply", "--config", "../portable/config.yaml", "--yes"],
-            vec!["diff"],
+        for (arguments, code) in [
+            (
+                vec!["plan", "--config", "../portable/config.yaml"],
+                if task_field == "manual_resolution" {
+                    1
+                } else {
+                    2
+                },
+            ),
+            (vec!["diff"], if task_field == "action" { 0 } else { 1 }),
         ] {
             let output = fixture.run(&arguments);
-            assert_ne!(
+            assert_eq!(
                 output.status.code(),
-                Some(0),
+                Some(code),
                 "{task_field}: {}",
                 text(&output)
             );
@@ -903,6 +1016,30 @@ fn schema_seven_task_state_stays_outside_normal_commands() {
             text(&validate)
         );
         assert_eq!(fixture.snapshot(), before);
+        let applied = fixture.run(&["apply", "--config", "../portable/config.yaml", "--yes"]);
+        let expected = match task_field {
+            "action" => 0,
+            "known" => 2,
+            _ => 1,
+        };
+        assert_eq!(
+            applied.status.code(),
+            Some(expected),
+            "{task_field}: {}",
+            text(&applied)
+        );
+        if task_field == "action" {
+            let updated: serde_json::Value =
+                serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+            assert!(updated["active_operation"].is_null());
+            assert!(updated["resources"].as_object().unwrap().is_empty());
+        } else {
+            let mut expected = before;
+            if task_field == "known" {
+                expected.insert(PathBuf::from("state/loadout/state.lock"), Vec::new());
+            }
+            assert_eq!(fixture.snapshot(), expected);
+        }
     }
 }
 
@@ -969,4 +1106,158 @@ fn invalid_runtime_approval_rejects_normal_commands_without_mutation() {
         assert_ne!(output.status.code(), Some(0), "{}", text(&output));
         assert_eq!(fixture.snapshot(), before);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn task_script_observes_helpers_from_another_store_without_managed_writes() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    fs::create_dir(fixture.root.join("scripts")).unwrap();
+    fs::create_dir(fixture.root.join("helpers")).unwrap();
+    fs::write(
+        fixture.root.join("scripts/check.sh"),
+        ". \"${0%/*}/helper.sh\"\nexit \"$result\"\n",
+    )
+    .unwrap();
+    fs::write(fixture.root.join("helpers/helper.sh"), "result=1\n").unwrap();
+    fs::write(
+        fixture.root.join("portable/config.yaml"),
+        "schema_version: 2\ndefault_profile: base\nprofile_discovery: { paths: [profiles] }\nstores:\n  checks: { type: local, properties: { path: ../scripts } }\n  helpers: { type: local, properties: { path: ../helpers } }\n",
+    ).unwrap();
+    let profile = fixture.root.join("portable/profiles/base.yaml");
+    let declaration = |executable: &str| {
+        format!(
+            "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run:\n          script:\n            source: {{ store: checks, path: check.sh }}\n            helpers: [{{ store: helpers, path: helper.sh }}]\n            interpreter: {{ executable: /bin/sh, arguments: [] }}\n            arguments: []\n        working_directory: {0}\n      apply:\n        run: {{ process: {{ executable: {executable}, arguments: [] }} }}\n        working_directory: {0}\n      persistent: true\n",
+            fixture.root.join("home").display()
+        )
+    };
+    fs::write(&profile, declaration("/bin/true")).unwrap();
+    let check = |command, flags: &[&str], code| {
+        let mut args = vec![command, "--config", "../portable/config.yaml"];
+        args.extend_from_slice(flags);
+        let output = fixture.run(&args);
+        assert_eq!(output.status.code(), Some(code), "{}", text(&output));
+        text(&output)
+    };
+    let before = fixture.snapshot();
+    check("validate", &[], 0);
+    assert!(check("plan", &["--allow-observe"], 0).contains("run_task"));
+    assert!(check("status", &["--allow-observe"], 0).contains("unsatisfied"));
+    assert_eq!(fixture.snapshot(), before);
+
+    let unsafe_temp = fixture
+        .command()
+        .env("TMPDIR", fixture.root.join("helpers"))
+        .args([
+            "plan",
+            "--allow-observe",
+            "--config",
+            "../portable/config.yaml",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(unsafe_temp.status.code(), Some(2), "{}", text(&unsafe_temp));
+    assert_eq!(fixture.snapshot(), before);
+
+    let state = fixture.root.join("state/loadout");
+    let original_state = fs::read(state.join("state.json")).unwrap();
+    assert!(check("apply", &["--allow-observe"], 2).contains("confirmation"));
+    assert!(!state.join("resources").exists());
+    assert_eq!(fs::read(state.join("state.json")).unwrap(), original_state);
+
+    fs::write(&profile, declaration("/loadout-test-missing-executable")).unwrap();
+    let rejected = fixture.snapshot();
+    assert!(check("apply", &["--allow-observe", "--yes"], 2).contains("preflight"));
+    assert_eq!(fixture.snapshot(), rejected);
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_rejects_a_missing_manual_origin_on_an_unselected_audit_action() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let home = fixture.root.join("home");
+    let profile = fixture.root.join("portable/profiles/base.yaml");
+    let task = |id, depends_on, observe| {
+        format!(
+            "  {id}:\n    type: task\n{depends_on}    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, '{observe}'] }} }}\n        working_directory: {0}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch {id}-effect; exit 3'] }} }}\n        working_directory: {0}\n      persistent: true\n",
+            home.display(),
+        )
+    };
+    let header = "schema_version: 7\nid: base\nresources:\n";
+    let b_observe = "touch observed; test -f b-effect";
+    fs::write(&profile, format!("{header}{}", task("b", "", b_observe))).unwrap();
+    let state_path = fixture.root.join("state/loadout/state.json");
+    let read_state =
+        || serde_json::from_slice::<serde_json::Value>(&fs::read(&state_path).unwrap()).unwrap();
+    let apply = || {
+        let output = fixture.run(&[
+            "apply",
+            "--yes",
+            "--allow-observe",
+            "--config",
+            "../portable/config.yaml",
+        ]);
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        read_state()
+    };
+    let resolve = |state: &serde_json::Value, wanted, choice| {
+        let operation = &state["active_operation"];
+        let (id, action) = operation["actions"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, action)| action["resource_id"] == wanted)
+            .unwrap();
+        assert_eq!(action["status"], "uncertain");
+        let output = fixture.run(&[
+            "resolve",
+            operation["id"].as_str().unwrap(),
+            id,
+            "--as",
+            choice,
+            "--yes",
+        ]);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    };
+
+    resolve(&apply(), "base/b", "applied");
+    fs::remove_file(home.join("b-effect")).unwrap();
+    fs::write(
+        &profile,
+        format!(
+            "{header}{}{}",
+            task("a", "", "test -f a-effect"),
+            task("b", "    depends_on: [a]\n", b_observe)
+        ),
+    )
+    .unwrap();
+    resolve(&apply(), "base/a", "forget-known");
+
+    let mut state = read_state();
+    assert!(state["active_operation"].is_null());
+    let valid = fixture.run(&["diff", "--allow-observe"]);
+    assert_eq!(valid.status.code(), Some(0), "{}", text(&valid));
+    fs::remove_file(home.join("observed")).unwrap();
+
+    let context = &mut state["manual_resolutions"][1]["resolution_context"];
+    let (id, action) = context["operation_after"]["actions"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, action)| action["resource_id"] == "base/b")
+        .unwrap();
+    assert_eq!(action["status"], "skipped");
+    let id = id.clone();
+    for snapshot in ["operation_before", "operation_after"] {
+        context[snapshot]["actions"][&id]["old_effect"]["resolution_id"] =
+            serde_json::json!("missing-origin");
+    }
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let before = fixture.snapshot();
+    let invalid = fixture.run(&["diff", "--allow-observe"]);
+    assert_eq!(invalid.status.code(), Some(1), "{}", text(&invalid));
+    assert_eq!(fixture.snapshot(), before);
+    assert!(!home.join("observed").exists());
 }

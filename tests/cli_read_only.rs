@@ -2233,3 +2233,78 @@ fn copy_declarations_render_in_read_only_queries() {
 
 #[path = "support/apply.rs"]
 mod apply;
+
+#[cfg(unix)]
+#[test]
+fn contended_task_apply_never_prompts_saves_approval_or_launches_observe() {
+    use std::{io::Read, os::fd::FromRawFd};
+
+    let interactive_apply = |fixture: &Fixture| {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty initializes both descriptors, with default terminal settings.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        // SAFETY: the successful call returned two independently owned descriptors.
+        let (mut master, slave) =
+            unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+        master.write_all(b"always\n").unwrap();
+        let output = fixture
+            .command()
+            .args(["apply", "--yes", "--config", "../portable/config.yaml"])
+            .stdin(slave.try_clone().unwrap())
+            .stderr(slave)
+            .output()
+            .unwrap();
+        let mut terminal = Vec::new();
+        // Linux reports EIO at the end of a closed pseudo-terminal.
+        let _ = master.read_to_end(&mut terminal);
+        (output, String::from_utf8_lossy(&terminal).into_owned())
+    };
+    let fixture = Fixture::new();
+    let home = fixture.path("home");
+    fixture.write(
+        "portable/profiles/base.yaml",
+        &format!(
+            "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch observed; test -f applied'] }} }}\n        working_directory: {0}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch applied'] }} }}\n        working_directory: {0}\n      persistent: true\n",
+            home.display()
+        ),
+    );
+    fs::create_dir_all(fixture.path("state/loadout")).unwrap();
+    let mut witness = StateLockWitness::hold(&fixture.path("state/loadout/state.lock"));
+    let before = fixture.snapshot();
+    let args = [
+        "apply",
+        "--yes",
+        "--allow-observe",
+        "--config",
+        "../portable/config.yaml",
+    ];
+    expect(fixture.run(&args), 1, &["state lock is already held"]);
+    assert_eq!(fixture.snapshot(), before);
+    assert!(!home.join("observed").exists());
+
+    let (interactive, prompt) = interactive_apply(&fixture);
+    assert_eq!(interactive.status.code(), Some(1));
+    assert!(!prompt.contains("Allow observations?"), "{prompt}");
+    assert_eq!(fixture.snapshot(), before);
+    let runtime = fixture.path("config/loadout/loadout.yaml");
+    assert!(!runtime.exists());
+
+    witness.release();
+    let (applied, prompt) = interactive_apply(&fixture);
+    expect(applied, 0, &["apply completed: 1"]);
+    assert!(prompt.contains("Allow observations?"), "{prompt}");
+    assert!(fs::read_to_string(runtime).unwrap().contains("base/job"));
+    assert!(home.join("observed").is_file());
+    assert!(home.join("applied").is_file());
+}

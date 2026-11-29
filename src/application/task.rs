@@ -46,6 +46,7 @@ pub(crate) trait TaskActionBackend {
         artifact_root: &Path,
     ) -> Result<TaskObservationResultRecord, TaskObserveError>;
     fn mark_launch_attempted(&mut self, action: &TaskActionRecord) -> Result<(), Self::Error>;
+    fn process_output(&mut self, _outcome: &TaskRunOutcome) {}
     fn record_verified_outcome(
         &mut self,
         action: &TaskActionRecord,
@@ -142,6 +143,26 @@ pub(crate) fn execute_actions<B: TaskActionBackend>(
     Ok(results)
 }
 
+/// Preflights one recorded task before a mixed operation is created.
+#[allow(dead_code)]
+pub(crate) fn preflight_recorded_action<E>(
+    state_directory: &Path,
+    action: &TaskActionRecord,
+) -> Result<(), TaskCoordinatorError<E>> {
+    prepare_action(state_directory, action).map(|_| ())
+}
+
+/// Executes one scheduled task within an already durable mixed operation.
+#[allow(dead_code)]
+pub(crate) fn execute_recorded_action<B: TaskActionBackend>(
+    state_directory: &Path,
+    action: &TaskActionRecord,
+    backend: &mut B,
+) -> Result<TaskActionResult, TaskCoordinatorError<B::Error>> {
+    let prepared = prepare_action(state_directory, action)?;
+    execute_one(state_directory, prepared, backend)
+}
+
 fn execute_one<B: TaskActionBackend>(
     state_directory: &Path,
     prepared: PreparedAction,
@@ -204,6 +225,7 @@ fn execute_one<B: TaskActionBackend>(
         .mark_launch_attempted()
         .map_err(|error| TaskCoordinatorError::InvalidAction(format!("{error:?}")))?;
     let result = rechecked.launch();
+    backend.process_output(&result);
     let TaskRunOutcome::Success { managed_data, .. } = result else {
         return mark_uncertain(&mut action, backend);
     };
@@ -459,7 +481,7 @@ pub(crate) fn observe_recorded_task(
     }
 }
 
-fn domain_execution(record: &TaskExecutionRecord) -> TaskExecution {
+pub(crate) fn domain_execution(record: &TaskExecutionRecord) -> TaskExecution {
     let run = match &record.run {
         TaskRunRecord::Process(process) => TaskRun::Process(TaskProcess {
             executable: process.executable.clone(),
@@ -639,7 +661,7 @@ mod tests {
                 kind: effect.kind,
                 environment_config: effect.environment_config.clone(),
                 observe_hash: effect.observe_hash.clone(),
-                observe: effect.observe.clone(),
+                observe: Some(effect.observe.clone()),
                 effect_key: None,
                 artifact: artifact.clone(),
                 removal: TaskRemovalModeRecord::Persistent,

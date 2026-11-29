@@ -12,16 +12,16 @@ use crate::executor::task::verify_pinned;
 use crate::inspection::task_approval::ApprovalSet;
 use crate::resolver::ResolvedApplyInput;
 use crate::resolver::{TaskSourceProof, TaskSourceRole};
+use crate::state::operation::{ActionStatus, RecordedAction};
 use crate::state::task_artifact::verify_task_artifact;
-use crate::state::task_document::{TaskDocumentError, TaskLockedDocument, TaskOperationDocument};
-use crate::state::task_record::{
-    TaskActionKindRecord, TaskActionRecord, TaskArtifactManifestRecord, TaskArtifactRoleRecord,
-    TaskConditionRecord, TaskObservationResultRecord, TaskObservationSourceRecord,
-    TaskVerifiedOutcome,
+use crate::state::task_document::{
+    TaskDocumentError, TaskLockedDocument, TaskOperationDocument, TaskStateDocument,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_TASK_OPERATION: AtomicU64 = AtomicU64::new(0);
+use crate::state::task_record::{
+    TaskActionKindRecord, TaskActionRecord, TaskActionStatusRecord, TaskArtifactManifestRecord,
+    TaskArtifactRoleRecord, TaskConditionRecord, TaskObservationResultRecord,
+    TaskObservationSourceRecord, TaskVerifiedOutcome,
+};
 
 #[derive(Debug)]
 pub(crate) enum PlannedTaskExecutionError {
@@ -75,6 +75,7 @@ where
         observe,
         approvals: TaskApprovalPolicy::Checked(approvals),
         source_proofs: BTreeMap::new(),
+        last_process_output: None,
         locked,
     };
     let schedule = backend
@@ -144,6 +145,279 @@ where
     Ok(true)
 }
 
+/// Recovers a recorded mixed operation using its one locked state document.
+///
+/// No planned action is replayed here. File decisions use recorded target predicates and task
+/// decisions use durable launch/outcome facts; pending actions are failed or skipped without launch.
+pub(crate) fn recover_active_mixed_operation(
+    state_directory: ResolvedPath,
+    home_directory: &Path,
+    approvals: ApprovalSet,
+) -> Result<bool, TaskRecoveryError> {
+    let locked =
+        TaskLockedDocument::open(state_directory.clone()).map_err(TaskRecoveryError::State)?;
+    recover_locked_mixed_operation(locked, state_directory.as_path(), home_directory, approvals)
+        .map(|(_, unresolved)| unresolved)
+}
+
+fn recover_locked_mixed_operation(
+    locked: TaskLockedDocument,
+    state_directory: &Path,
+    home_directory: &Path,
+    approvals: ApprovalSet,
+) -> Result<(TaskLockedDocument, bool), TaskRecoveryError> {
+    use crate::application::apply::RecoveryDecision;
+
+    let path = state_directory.to_path_buf();
+    let Some(operation) = locked.document().operation() else {
+        return Ok((locked, false));
+    };
+    let graph = operation.graph().map_err(TaskRecoveryError::State)?;
+    for action in operation.task_actions() {
+        if action.kind == TaskActionKindRecord::Release
+            && action.status == TaskActionStatusRecord::Running
+            && !TaskApprovalPolicy::Checked(approvals.clone())
+                .allows(action, TaskObservationSourceRecord::Old)
+        {
+            return Err(TaskRecoveryError::State(TaskDocumentError::Invalid(
+                "task recovery observe is unapproved",
+            )));
+        }
+    }
+    let observe_approvals = approvals.clone();
+    let observe_path = path.clone();
+    let recovery_state_path = path.clone();
+    let mut backend = TaskRepositoryBackend {
+        state_directory: path,
+        operation_id: operation.id().to_owned(),
+        desired_hash: operation.desired_hash().to_owned(),
+        graph,
+        observe: move |action: &TaskActionRecord, source: TaskObservationSourceRecord, _: &Path| {
+            crate::application::task::observe_recorded_task(
+                &observe_path,
+                action,
+                source,
+                &observe_approvals,
+            )
+        },
+        approvals: TaskApprovalPolicy::Checked(approvals),
+        source_proofs: BTreeMap::new(),
+        last_process_output: None,
+        locked,
+    };
+    let schedule = backend
+        .locked()
+        .document()
+        .operation()
+        .expect("operation was checked")
+        .schedule()
+        .to_vec();
+    for id in schedule {
+        if let Some(action) = backend
+            .locked()
+            .document()
+            .operation()
+            .and_then(|operation| operation.task_action(&id))
+            .cloned()
+        {
+            match action.status {
+                TaskActionStatusRecord::Running => {
+                    let result = crate::application::task::recover_action(
+                        &recovery_state_path,
+                        &action,
+                        &mut backend,
+                    )
+                    .map_err(TaskRecoveryError::Execute)?;
+                    if result != crate::application::task::TaskActionResult::Succeeded {
+                        backend
+                            .abort_after(&action)
+                            .map_err(TaskRecoveryError::State)?;
+                    }
+                }
+                TaskActionStatusRecord::Pending => {
+                    let initiator = mixed_abort_initiator(
+                        backend
+                            .locked()
+                            .document()
+                            .operation()
+                            .expect("operation was checked"),
+                    )
+                    .map_err(TaskRecoveryError::State)?;
+                    backend
+                        .locked_mut()
+                        .transition(|document| {
+                            let operation = document
+                                .operation_mut()
+                                .ok_or(TaskDocumentError::Invalid("no active operation"))?;
+                            if let Some(initiator) = initiator.as_deref() {
+                                operation.skip_pending_after_action(initiator)
+                            } else {
+                                operation.recover_pending_task(&id)
+                            }
+                        })
+                        .map_err(TaskRecoveryError::State)?;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let action = backend
+            .locked()
+            .document()
+            .operation()
+            .expect("operation was checked")
+            .file_action(&id)
+            .map_err(TaskRecoveryError::State)?
+            .ok_or(TaskRecoveryError::State(TaskDocumentError::Invalid(
+                "mixed schedule names an absent action",
+            )))?;
+        match action.status() {
+            ActionStatus::Pending => {
+                let initiator = mixed_abort_initiator(
+                    backend
+                        .locked()
+                        .document()
+                        .operation()
+                        .expect("operation was checked"),
+                )
+                .map_err(TaskRecoveryError::State)?;
+                backend
+                    .locked_mut()
+                    .transition(|document| {
+                        if let Some(initiator) = initiator.as_deref() {
+                            document
+                                .operation_mut()
+                                .ok_or(TaskDocumentError::Invalid("no active operation"))?
+                                .skip_pending_after_action(initiator)
+                        } else {
+                            document.mark_file_without_known(&id, ActionStatus::Failed)
+                        }
+                    })
+                    .map_err(TaskRecoveryError::State)?;
+            }
+            ActionStatus::Running | ActionStatus::Uncertain => {
+                let decision = mixed_file_recovery_decision(home_directory, &action);
+                match decision {
+                    RecoveryDecision::Succeeded => backend
+                        .locked_mut()
+                        .transition(|document| document.commit_file_success(&id))
+                        .map_err(TaskRecoveryError::State)?,
+                    RecoveryDecision::Failed | RecoveryDecision::Uncertain => {
+                        let status = if decision == RecoveryDecision::Failed {
+                            ActionStatus::Failed
+                        } else {
+                            ActionStatus::Uncertain
+                        };
+                        backend
+                            .locked_mut()
+                            .transition(|document| {
+                                if action.status() != status {
+                                    document.mark_file_without_known(&id, status)?;
+                                }
+                                document
+                                    .operation_mut()
+                                    .ok_or(TaskDocumentError::Invalid("no active operation"))?
+                                    .skip_pending_after_action(&id)
+                            })
+                            .map_err(TaskRecoveryError::State)?;
+                    }
+                }
+            }
+            ActionStatus::Succeeded | ActionStatus::Failed | ActionStatus::Skipped => {}
+        }
+    }
+    let terminal = backend
+        .locked()
+        .document()
+        .operation()
+        .expect("operation remains until recovery finishes")
+        .all_actions_terminal();
+    if terminal {
+        backend.finish().map_err(TaskRecoveryError::State)?;
+    }
+    Ok((backend.locked, !terminal))
+}
+
+fn mixed_abort_initiator(
+    operation: &TaskOperationDocument,
+) -> Result<Option<String>, TaskDocumentError> {
+    for id in operation.schedule() {
+        if operation.task_action(id).is_some_and(|task| {
+            matches!(
+                task.status,
+                TaskActionStatusRecord::Failed
+                    | TaskActionStatusRecord::Uncertain
+                    | TaskActionStatusRecord::Resolved
+            )
+        }) || operation.file_action(id)?.is_some_and(|file| {
+            matches!(
+                file.status(),
+                ActionStatus::Failed | ActionStatus::Uncertain
+            )
+        }) {
+            return Ok(Some(id.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn mixed_file_recovery_decision(
+    home_directory: &Path,
+    action: &RecordedAction,
+) -> crate::application::apply::RecoveryDecision {
+    use crate::application::apply::{RecoveryDecision, condition_holds, recovery_decision};
+    use crate::domain::plan::TargetCondition;
+    use crate::inspection::file_link::FileLinkInspector;
+
+    let inspector = FileLinkInspector::new(home_directory).ok();
+    let mut decision = inspector
+        .as_ref()
+        .and_then(|inspector| recovery_decision(inspector, action).ok())
+        .unwrap_or(RecoveryDecision::Uncertain);
+    if decision == RecoveryDecision::Uncertain
+        && action.temporary_path().is_some()
+        && action.temporary_staged().is_none_or(|staged| staged)
+        && inspector.as_ref().is_some_and(|inspector| {
+            condition_holds(inspector, &action.precondition()).unwrap_or(false)
+                || condition_holds(
+                    inspector,
+                    &TargetCondition::Missing {
+                        target_path: action.target_path().clone(),
+                    },
+                )
+                .unwrap_or(false)
+        })
+    {
+        let cleaned = if action.directory_link_facts().is_some() {
+            crate::executor::file_link::FileLinkExecutor::new(home_directory).is_ok_and(
+                |executor| {
+                    executor
+                        .cleanup_recorded_directory_link_temporary(action)
+                        .is_ok()
+                },
+            )
+        } else if action.replacement_facts().is_some() {
+            crate::executor::file_link::FileLinkExecutor::new(home_directory).is_ok_and(
+                |executor| {
+                    executor
+                        .cleanup_recorded_replacement_temporary(action)
+                        .is_ok()
+                },
+            )
+        } else {
+            crate::executor::file_copy::FileCopyExecutor::new(home_directory)
+                .is_ok_and(|executor| executor.cleanup_recorded_temporary(action).is_ok())
+        };
+        if cleaned {
+            decision = inspector
+                .as_ref()
+                .and_then(|inspector| recovery_decision(inspector, action).ok())
+                .unwrap_or(RecoveryDecision::Uncertain);
+        }
+    }
+    decision
+}
+
 /// Internal task-only entry used until manual resolution permits the normal CLI gate to open.
 #[allow(clippy::too_many_arguments)] // The internal coordinator receives the complete approved plan and observation boundary.
 pub(crate) fn execute_planned_tasks<O>(
@@ -176,11 +450,9 @@ where
     })? {
         return Err(PlannedTaskExecutionError::RecoveryRequired);
     }
-    let operation_id = format!(
-        "task-{}-{}",
-        std::process::id(),
-        NEXT_TASK_OPERATION.fetch_add(1, Ordering::Relaxed)
-    );
+    let operation_id = crate::state::repository::new_operation_id()
+        .as_str()
+        .to_owned();
     let state_path = state_directory.as_path().to_path_buf();
     let backend = TaskRepositoryBackend::new(
         state_directory,
@@ -242,6 +514,494 @@ where
         .map_err(PlannedTaskExecutionError::Execute)
 }
 
+#[derive(Debug)]
+pub(crate) enum TaskApplyPreparationError {
+    Unapproved,
+    Lock(TaskDocumentError),
+    Unresolved(String),
+    Query(crate::application::queries::QueryError),
+    Recovery(TaskRecoveryError),
+}
+
+/// Acquires the apply lock before enumerating or presenting any observation requests.
+pub(crate) fn begin_task_apply(
+    request: &crate::application::queries::DeclarationRequest,
+) -> Result<
+    (
+        TaskLockedDocument,
+        crate::application::queries::PreparedTaskApply,
+    ),
+    TaskApplyPreparationError,
+> {
+    use crate::application::queries;
+    let state_directory = request.context.state_directory();
+    // Keep invalid state rejection side effect free even when no lock file exists.
+    TaskStateDocument::load(state_directory)
+        .map_err(|error| TaskApplyPreparationError::Query(queries::QueryError::TaskState(error)))?;
+    let locked = TaskLockedDocument::open(state_directory.clone())
+        .map_err(TaskApplyPreparationError::Lock)?;
+    let prepared = queries::prepare_task_apply(request, locked.document())
+        .map_err(TaskApplyPreparationError::Query)?;
+    Ok((locked, prepared))
+}
+
+pub(crate) fn recover_and_plan_task_apply(
+    request: &crate::application::queries::DeclarationRequest,
+    mut locked: TaskLockedDocument,
+    mut prepared: crate::application::queries::PreparedTaskApply,
+    approvals: &ApprovalSet,
+    mut report_recovery: impl FnMut(&str),
+) -> Result<
+    (
+        TaskLockedDocument,
+        ResolvedApplyInput,
+        crate::domain::plan::Plan,
+    ),
+    TaskApplyPreparationError,
+> {
+    use crate::application::queries;
+    fn check_approval(
+        prepared: &queries::PreparedTaskApply,
+        approvals: &ApprovalSet,
+    ) -> Result<(), TaskApplyPreparationError> {
+        if prepared
+            .required
+            .iter()
+            .any(|entry| !approvals.is_allowed(&entry.approval))
+        {
+            return Err(TaskApplyPreparationError::Unapproved);
+        }
+        Ok(())
+    }
+    check_approval(&prepared, approvals)?;
+    let state_directory = request.context.state_directory();
+    if let Some(id) = locked
+        .document()
+        .operation()
+        .map(|operation| operation.id().to_owned())
+    {
+        let unresolved;
+        (locked, unresolved) = recover_locked_mixed_operation(
+            locked,
+            state_directory.as_path(),
+            request.context.home_directory().as_path(),
+            approvals.clone(),
+        )
+        .map_err(TaskApplyPreparationError::Recovery)?;
+        if unresolved {
+            return Err(TaskApplyPreparationError::Unresolved(id));
+        }
+        report_recovery(&id);
+        prepared = queries::prepare_task_apply(request, locked.document())
+            .map_err(TaskApplyPreparationError::Query)?;
+        check_approval(&prepared, approvals)?;
+    }
+    let plan = queries::plan_task_with_state(
+        &prepared.resolved,
+        locked.document(),
+        &request.context,
+        approvals,
+    )
+    .map_err(TaskApplyPreparationError::Query)?;
+    Ok((locked, prepared.resolved, plan))
+}
+
+#[derive(Debug)]
+pub(crate) enum MixedApplyError {
+    Blocked,
+    State(TaskDocumentError),
+    Build(TaskBuildError),
+    Preflight(String),
+    Execution(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum MixedApplyOutcome {
+    Declined,
+    Applied(Vec<String>),
+    Failed(Vec<String>),
+    Uncertain(Vec<String>),
+}
+
+/// Applies one confirmed mixed schedule using a single locked state writer.
+///
+/// The caller supplies a fresh executable Plan; every file and task action is preflighted
+/// before the complete operation is published, and only recorded actions are dispatched.
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+fn execute_mixed_plan(
+    context: &crate::resolver::ResolverContext,
+    resolved: &ResolvedApplyInput,
+    plan: &crate::domain::plan::Plan,
+    approvals: ApprovalSet,
+    confirm: impl FnOnce() -> bool,
+    report_process: impl FnMut(&str, &crate::executor::task::TaskRunOutcome),
+) -> Result<MixedApplyOutcome, MixedApplyError> {
+    let locked = TaskLockedDocument::open(context.state_directory().clone())
+        .map_err(MixedApplyError::State)?;
+    execute_locked_mixed_plan(
+        context,
+        locked,
+        resolved,
+        plan,
+        approvals,
+        confirm,
+        report_process,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_locked_mixed_plan(
+    context: &crate::resolver::ResolverContext,
+    locked: TaskLockedDocument,
+    resolved: &ResolvedApplyInput,
+    plan: &crate::domain::plan::Plan,
+    approvals: ApprovalSet,
+    confirm: impl FnOnce() -> bool,
+    mut report_process: impl FnMut(&str, &crate::executor::task::TaskRunOutcome),
+) -> Result<MixedApplyOutcome, MixedApplyError> {
+    use crate::application::apply::{ExecutionClassification, classify_resource_execution_error};
+    use crate::domain::plan::{ActionKind, PlannedResourceAction};
+
+    let state_directory = context.state_directory().clone();
+    let home_directory = context.home_directory().as_path();
+    let environment_config =
+        context
+            .environment_config_path()
+            .as_path()
+            .to_str()
+            .ok_or(MixedApplyError::Preflight(
+                "task environment configuration path is not UTF-8".into(),
+            ))?;
+    if !plan.is_executable() {
+        return Err(MixedApplyError::Blocked);
+    }
+    let graph = plan.graph().cloned().ok_or(MixedApplyError::Preflight(
+        "mixed plan lacks a durable graph".into(),
+    ))?;
+    let state_path = state_directory.as_path().to_path_buf();
+    let hash = crate::domain::hashes::desired_hash(resolved.desired())
+        .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+    let operation_id = crate::state::repository::new_operation_id()
+        .as_str()
+        .to_owned();
+    let observe_approvals = approvals.clone();
+    let observe_state_path = state_path.clone();
+    let mut backend = TaskRepositoryBackend::from_lock(
+        state_directory,
+        locked,
+        operation_id,
+        hash.as_str().to_owned(),
+        graph.clone(),
+        move |action, source, _| {
+            crate::application::task::observe_recorded_task(
+                &observe_state_path,
+                action,
+                source,
+                &observe_approvals,
+            )
+        },
+    )
+    .with_approvals(approvals.clone())
+    .with_source_proofs(
+        resolved
+            .verified_task_sources()
+            .iter()
+            .map(|(id, proofs)| (id.as_str().to_owned(), proofs.clone()))
+            .collect(),
+    );
+    if backend.locked().document().operation().is_some() {
+        return Err(MixedApplyError::State(TaskDocumentError::Invalid(
+            "active operation blocks a new mixed plan",
+        )));
+    }
+    let required = crate::application::queries::required_task_observes(
+        Some(resolved.desired()),
+        backend.locked().document(),
+        environment_config,
+    )
+    .map_err(|error| {
+        MixedApplyError::Preflight(format!("invalid task approval request: {error:?}"))
+    })?;
+    if required
+        .iter()
+        .any(|request| !approvals.is_allowed(&request.approval))
+    {
+        return Err(MixedApplyError::Preflight(
+            "mixed plan observations are unapproved".into(),
+        ));
+    }
+    let current_plan = crate::application::queries::plan_task_with_state(
+        resolved,
+        backend.locked().document(),
+        context,
+        &approvals,
+    )
+    .map_err(|error| {
+        MixedApplyError::Preflight(format!("locked mixed replan failed: {error:?}"))
+    })?;
+    if &current_plan != plan {
+        return Err(MixedApplyError::Preflight(
+            "mixed plan changed after acquiring state lock".into(),
+        ));
+    }
+    let link_executor = crate::executor::file_link::FileLinkExecutor::new(home_directory)
+        .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+    let copy_executor = crate::executor::file_copy::FileCopyExecutor::new(home_directory)
+        .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+    let directory_executor =
+        crate::executor::directory_link::DirectoryLinkExecutor::new(home_directory)
+            .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+    let executable = plan
+        .resource_actions()
+        .iter()
+        .filter(|action| action.kind() != ActionKind::Noop)
+        .collect::<Vec<_>>();
+    if executable.len() != graph.schedule.len() {
+        return Err(MixedApplyError::Preflight(
+            "mixed plan action count differs from schedule".into(),
+        ));
+    }
+    let by_resource = executable
+        .iter()
+        .map(|action| (action.resource_id().as_str(), *action))
+        .collect::<BTreeMap<_, _>>();
+    if by_resource.len() != executable.len() {
+        return Err(MixedApplyError::Preflight(
+            "mixed plan repeats a resource ID".into(),
+        ));
+    }
+    let known = backend
+        .locked()
+        .document()
+        .file_known()
+        .map_err(MixedApplyError::State)?;
+    let staging = plan
+        .resource_actions()
+        .iter()
+        .any(|action| action.kind() == ActionKind::RunTask)
+        .then(|| {
+            crate::state::task_artifact::DisposableTaskArtifacts::new(
+                resolved.task_artifact_exclusions().chain(
+                    known
+                        .resources()
+                        .map(|resource| resource.target_path().as_path()),
+                ),
+            )
+        })
+        .transpose()
+        .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+    let run_root = staging.as_ref().map(|directory| directory.path());
+    let mut file_actions = Vec::new();
+    let mut task_records = BTreeMap::new();
+    for action_id in &graph.schedule {
+        let node = graph
+            .actions
+            .iter()
+            .find(|node| &node.id == action_id)
+            .ok_or(MixedApplyError::Preflight(
+                "mixed schedule names an absent graph action".into(),
+            ))?;
+        let action =
+            by_resource
+                .get(node.resource_id.as_str())
+                .ok_or(MixedApplyError::Preflight(
+                    "mixed graph names an absent planned action".into(),
+                ))?;
+        match action {
+            PlannedResourceAction::Task(task) => {
+                let proofs = resolved
+                    .verified_task_sources()
+                    .get(task.resource_id())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let old = backend
+                    .locked()
+                    .document()
+                    .task_known(task.resource_id().as_str());
+                let record = crate::application::task_builder::build_task_action_with_run_root(
+                    task,
+                    old,
+                    environment_config,
+                    &state_path,
+                    run_root.unwrap_or(&state_path),
+                    proofs,
+                )
+                .map_err(MixedApplyError::Build)?;
+                task_records.insert(action_id.clone(), record);
+            }
+            _ => {
+                crate::application::dispatch::preflight(
+                    &link_executor,
+                    &copy_executor,
+                    &directory_executor,
+                    action,
+                    resolved,
+                )
+                .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+                file_actions.push((action_id.clone(), (*action).clone()));
+            }
+        }
+    }
+    let task_order = graph
+        .schedule
+        .iter()
+        .filter_map(|id| task_records.get(id).cloned())
+        .collect::<Vec<_>>();
+    backend
+        .preflight_mixed_tasks_at(&task_order, run_root.map(|root| (root, &approvals)))
+        .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+    let files = backend
+        .locked_mut()
+        .build_file_records(&file_actions)
+        .map_err(MixedApplyError::State)?;
+    if !confirm() {
+        return Ok(MixedApplyOutcome::Declined);
+    }
+    if graph.schedule.is_empty() {
+        return Ok(MixedApplyOutcome::Applied(Vec::new()));
+    }
+    for (action_id, record) in &task_records {
+        let action = by_resource[record.resource_id.as_str()];
+        if let PlannedResourceAction::Task(task) = action
+            && let PlannedTaskAction::Run { desired, .. } = task.as_ref()
+        {
+            let proofs = resolved
+                .verified_task_sources()
+                .get(desired.resource_id())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let artifact =
+                crate::state::task_artifact::publish_task_artifact(&state_path, desired, proofs)
+                    .map_err(|error| MixedApplyError::Execution(error.to_string()))?;
+            if artifact != record.artifact {
+                return Err(MixedApplyError::Execution(format!(
+                    "task artifact changed for {action_id}"
+                )));
+            }
+        }
+    }
+    backend
+        .begin_mixed(files, task_records)
+        .map_err(MixedApplyError::State)?;
+    let mut committed = Vec::new();
+    for action_id in &graph.schedule {
+        let node = graph
+            .actions
+            .iter()
+            .find(|node| &node.id == action_id)
+            .expect("validated graph schedule");
+        let action = by_resource[node.resource_id.as_str()];
+        if let PlannedResourceAction::Task(_) = action {
+            let record = backend
+                .locked()
+                .document()
+                .operation()
+                .and_then(|operation| operation.task_action(action_id))
+                .cloned()
+                .ok_or(MixedApplyError::State(TaskDocumentError::Invalid(
+                    "scheduled task record is absent",
+                )))?;
+            let result = crate::application::task::execute_recorded_action(
+                &state_path,
+                &record,
+                &mut backend,
+            );
+            if let Some(output) = backend.last_process_output.take() {
+                report_process(&record.resource_id, &output);
+            }
+            let result = result.map_err(|error| MixedApplyError::Execution(error.to_string()))?;
+            if result != crate::application::task::TaskActionResult::Succeeded {
+                backend
+                    .abort_after(&record)
+                    .map_err(MixedApplyError::State)?;
+                if result == crate::application::task::TaskActionResult::FailedBeforeLaunch {
+                    backend.finish().map_err(MixedApplyError::State)?;
+                    return Ok(MixedApplyOutcome::Failed(committed));
+                }
+                return Ok(MixedApplyOutcome::Uncertain(committed));
+            }
+        } else {
+            backend
+                .locked_mut()
+                .transition(|document| document.mark_file_running(action_id))
+                .map_err(MixedApplyError::State)?;
+            let recorded = backend
+                .locked()
+                .document()
+                .operation()
+                .ok_or(MixedApplyError::State(TaskDocumentError::Invalid(
+                    "mixed operation is absent",
+                )))?
+                .file_action(action_id)
+                .map_err(MixedApplyError::State)?
+                .ok_or(MixedApplyError::State(TaskDocumentError::Invalid(
+                    "scheduled file record is absent",
+                )))?;
+            let execution = crate::application::dispatch::execute(
+                &link_executor,
+                &copy_executor,
+                &directory_executor,
+                action,
+                &recorded,
+                resolved,
+                &mut |progress| {
+                    backend
+                        .locked_mut()
+                        .transition(|document| match progress {
+                            crate::executor::file_copy::CopyExecutionProgress::TemporaryStaged => {
+                                document.mark_file_temporary_staged(action_id)
+                            }
+                            crate::executor::file_copy::CopyExecutionProgress::PublicationAttempted => {
+                                document.mark_file_publication_attempted(action_id)
+                            }
+                        })
+                        .map_err(std::io::Error::other)
+                },
+            );
+            let classification = execution
+                .as_ref()
+                .map(|_| ExecutionClassification::Succeeded)
+                .unwrap_or_else(|error| {
+                    classify_resource_execution_error(home_directory, &recorded, error)
+                });
+            match classification {
+                ExecutionClassification::Succeeded => backend
+                    .locked_mut()
+                    .transition(|document| document.commit_file_success(action_id))
+                    .map_err(MixedApplyError::State)?,
+                ExecutionClassification::Failed | ExecutionClassification::Uncertain => {
+                    let status = if classification == ExecutionClassification::Failed {
+                        crate::state::operation::ActionStatus::Failed
+                    } else {
+                        crate::state::operation::ActionStatus::Uncertain
+                    };
+                    backend
+                        .locked_mut()
+                        .transition(|document| {
+                            document.mark_file_without_known(action_id, status)?;
+                            document
+                                .operation_mut()
+                                .ok_or(TaskDocumentError::Invalid("mixed operation is absent"))?
+                                .skip_pending_after_action(action_id)
+                        })
+                        .map_err(MixedApplyError::State)?;
+                    if classification == ExecutionClassification::Failed {
+                        backend.finish().map_err(MixedApplyError::State)?;
+                        return Ok(MixedApplyOutcome::Failed(committed));
+                    }
+                    return Ok(MixedApplyOutcome::Uncertain(committed));
+                }
+            }
+        }
+        committed.push(node.resource_id.as_str().to_owned());
+    }
+    if !graph.schedule.is_empty() {
+        backend.finish().map_err(MixedApplyError::State)?;
+    }
+    Ok(MixedApplyOutcome::Applied(committed))
+}
+
 /// The callback performs approved old/desired observation from the recorded artifact.
 pub(crate) struct TaskRepositoryBackend<O> {
     state_directory: PathBuf,
@@ -252,6 +1012,7 @@ pub(crate) struct TaskRepositoryBackend<O> {
     observe: O,
     approvals: TaskApprovalPolicy,
     source_proofs: BTreeMap<String, Vec<TaskSourceProof>>,
+    last_process_output: Option<crate::executor::task::TaskRunOutcome>,
 }
 
 enum TaskApprovalPolicy {
@@ -288,10 +1049,27 @@ where
         graph: PlannedActionGraph,
         observe: O,
     ) -> Result<Self, TaskDocumentError> {
-        let path = state_directory.as_path().to_path_buf();
-        let locked = TaskLockedDocument::open(state_directory)?;
-        Ok(Self {
-            state_directory: path,
+        let locked = TaskLockedDocument::open(state_directory.clone())?;
+        Ok(Self::from_lock(
+            state_directory,
+            locked,
+            operation_id,
+            desired_hash,
+            graph,
+            observe,
+        ))
+    }
+
+    fn from_lock(
+        state_directory: ResolvedPath,
+        locked: TaskLockedDocument,
+        operation_id: String,
+        desired_hash: String,
+        graph: PlannedActionGraph,
+        observe: O,
+    ) -> Self {
+        Self {
+            state_directory: state_directory.as_path().to_path_buf(),
             locked,
             operation_id,
             desired_hash,
@@ -299,7 +1077,8 @@ where
             observe,
             approvals: TaskApprovalPolicy::Checked(ApprovalSet::new(&[])),
             source_proofs: BTreeMap::new(),
-        })
+            last_process_output: None,
+        }
     }
 
     pub(crate) fn with_approvals(mut self, approvals: ApprovalSet) -> Self {
@@ -330,6 +1109,170 @@ where
 
     pub(crate) fn locked(&self) -> &TaskLockedDocument {
         &self.locked
+    }
+
+    pub(crate) fn locked_mut(&mut self) -> &mut TaskLockedDocument {
+        &mut self.locked
+    }
+
+    /// Publishes one complete file/task graph using the same lock that owns task progress.
+    pub(crate) fn begin_mixed(
+        &mut self,
+        files: BTreeMap<String, RecordedAction>,
+        tasks: BTreeMap<String, TaskActionRecord>,
+    ) -> Result<(), TaskDocumentError> {
+        let operation = TaskOperationDocument::new_mixed(
+            self.operation_id.clone(),
+            self.desired_hash.clone(),
+            files,
+            tasks,
+            self.graph.clone(),
+        )?;
+        self.locked
+            .transition(|document| document.set_operation(operation))
+    }
+
+    /// Checks the task subset of one mixed graph before any operation is recorded.
+    pub(crate) fn preflight_mixed_tasks(
+        &mut self,
+        actions: &[TaskActionRecord],
+    ) -> Result<(), TaskDocumentError> {
+        self.preflight_mixed_tasks_at(actions, None)
+    }
+
+    fn preflight_mixed_tasks_at(
+        &mut self,
+        actions: &[TaskActionRecord],
+        staging: Option<(&Path, &ApprovalSet)>,
+    ) -> Result<(), TaskDocumentError> {
+        for action in actions {
+            crate::application::task::preflight_recorded_action::<TaskDocumentError>(
+                self.preflight_artifact_root(action, staging.map(|(directory, _)| directory)),
+                action,
+            )
+            .map_err(|_| TaskDocumentError::Invalid("task runner preflight failed"))?;
+        }
+        self.locked.preflight_writable()?;
+        if self.locked.document().operation().is_some() {
+            return Err(TaskDocumentError::Invalid(
+                "active operation blocks a new mixed operation",
+            ));
+        }
+        let ids = actions
+            .iter()
+            .map(|action| action.resource_id.as_str())
+            .collect::<BTreeSet<_>>();
+        if ids.len() != actions.len()
+            || actions.iter().any(|action| {
+                !self
+                    .graph
+                    .actions
+                    .iter()
+                    .any(|node| node.resource_id.as_str() == action.resource_id)
+            })
+        {
+            return Err(TaskDocumentError::Invalid(
+                "mixed task action set differs from graph",
+            ));
+        }
+        self.preflight_task_inputs(actions, staging)
+    }
+
+    fn preflight_artifact_root<'a>(
+        &'a self,
+        action: &TaskActionRecord,
+        run_root: Option<&'a Path>,
+    ) -> &'a Path {
+        if action.kind == TaskActionKindRecord::Run {
+            run_root.unwrap_or(&self.state_directory)
+        } else {
+            &self.state_directory
+        }
+    }
+
+    fn preflight_task_inputs(
+        &mut self,
+        actions: &[TaskActionRecord],
+        staging: Option<(&Path, &ApprovalSet)>,
+    ) -> Result<(), TaskDocumentError> {
+        for action in actions {
+            if action.old_effect.is_some()
+                && !self
+                    .approvals
+                    .allows(action, TaskObservationSourceRecord::Old)
+            {
+                return Err(TaskDocumentError::Invalid("old task observe is unapproved"));
+            }
+            if action.final_effect.is_some()
+                && !self
+                    .approvals
+                    .allows(action, TaskObservationSourceRecord::Desired)
+            {
+                return Err(TaskDocumentError::Invalid(
+                    "desired task observe is unapproved",
+                ));
+            }
+            let TaskConditionRecord::TaskObservation { source, .. } = action.precondition else {
+                return Err(TaskDocumentError::Invalid("task precondition is invalid"));
+            };
+            if !self.approvals.allows(action, source) {
+                return Err(TaskDocumentError::Invalid(
+                    "task preflight observe is unapproved",
+                ));
+            }
+            if let TaskConditionRecord::TaskObservation { source, .. } = action.postcondition
+                && !self.approvals.allows(action, source)
+            {
+                return Err(TaskDocumentError::Invalid(
+                    "task post-observe is unapproved",
+                ));
+            }
+        }
+        for action in actions {
+            let id = crate::domain::ids::FullyQualifiedResourceId::parse(&action.resource_id)
+                .map_err(|_| TaskDocumentError::Invalid("invalid task action resource ID"))?;
+            let artifact = verify_task_artifact(
+                self.preflight_artifact_root(action, staging.map(|(directory, _)| directory)),
+                &id,
+                &action.artifact,
+            )
+            .map_err(|_| TaskDocumentError::Invalid("task artifact is invalid"))?;
+            let manifest: TaskArtifactManifestRecord =
+                serde_json::from_value(artifact.manifest().clone())
+                    .map_err(|_| TaskDocumentError::Invalid("task artifact manifest is invalid"))?;
+            action
+                .validate(&manifest)
+                .map_err(|_| TaskDocumentError::Invalid("task action is invalid"))?;
+            self.verify_source_proofs(action, &manifest)?;
+            let current = self.locked.document().task_known(&action.resource_id);
+            if current.map(|member| &member.effect) != action.old_effect.as_ref()
+                || current.map(|member| member.definition_hash.as_str())
+                    != action.old_definition_hash.as_deref()
+            {
+                return Err(TaskDocumentError::Invalid(
+                    "task Known changed before operation",
+                ));
+            }
+            let TaskConditionRecord::TaskObservation { source, result } = action.precondition
+            else {
+                return Err(TaskDocumentError::Invalid("task precondition is invalid"));
+            };
+            let observed = if let Some((directory, approvals)) =
+                staging.filter(|_| action.kind == TaskActionKindRecord::Run)
+            {
+                crate::application::task::observe_recorded_task(
+                    directory, action, source, approvals,
+                )
+            } else {
+                (self.observe)(action, source, artifact.root())
+            };
+            if observed != Ok(result) {
+                return Err(TaskDocumentError::Invalid(
+                    "task preflight observation is unavailable or changed",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn action_id(&self, action: &TaskActionRecord) -> Result<String, TaskDocumentError> {
@@ -589,6 +1532,10 @@ where
         (self.observe)(action, source, artifact_root)
     }
 
+    fn process_output(&mut self, outcome: &crate::executor::task::TaskRunOutcome) {
+        self.last_process_output = Some(outcome.clone());
+    }
+
     fn mark_launch_attempted(&mut self, action: &TaskActionRecord) -> Result<(), Self::Error> {
         self.change_action(action, |recorded, _| {
             recorded
@@ -693,6 +1640,151 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn mixed_file_then_task_uses_one_durable_schedule() {
+        for (apply_command, succeeds, stale_known) in [
+            ("touch marker", true, false),
+            ("exit 7", false, false),
+            ("touch marker", true, true),
+        ] {
+            let fixture = Fixture::new();
+            let root = fixture.path();
+            for directory in ["home", "portable/profiles", "store"] {
+                std::fs::create_dir_all(root.join(directory)).unwrap();
+            }
+            std::fs::write(root.join("store/source"), b"source\n").unwrap();
+            std::fs::write(
+            root.join("portable/config.yaml"),
+            "schema_version: 2\ndefault_profile: base\nprofile_discovery:\n  paths: [profiles]\nstores:\n  files:\n    type: local\n    properties:\n      path: ../store\n",
+        )
+        .unwrap();
+            let profile = format!(
+                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: files, path: source }}, target: ~/.item }}\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', 'test -f marker'] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', '{}'] }} }}\n        working_directory: {}\n      persistent: true\n",
+                root.display(),
+                apply_command,
+                root.display()
+            );
+            std::fs::write(root.join("portable/profiles/base.yaml"), profile).unwrap();
+            let context = crate::resolver::ResolverContext::new(
+                root.join("home"),
+                root.join("runtime/loadout.yaml"),
+                root.join("portable/config.yaml"),
+                root.join("state"),
+            )
+            .unwrap();
+            let environment = crate::declaration::environment_config::EnvironmentConfig::parse(
+                &std::fs::read_to_string(root.join("portable/config.yaml")).unwrap(),
+            )
+            .unwrap();
+            let resolved =
+                crate::resolver::resolve_with_tasks(&context, &environment, None).unwrap();
+            let task = resolved
+                .desired()
+                .variants()
+                .iter()
+                .find_map(|resource| match resource {
+                    crate::domain::desired::ResolvedResource::Task(task) => Some(task),
+                    _ => None,
+                })
+                .unwrap();
+            let approval = crate::declaration::runtime_config::TaskObserveApproval::new(
+                context
+                    .environment_config_path()
+                    .as_path()
+                    .to_str()
+                    .unwrap()
+                    .into(),
+                task.resource_id().as_str().into(),
+                task_observe_hash(task).as_str().into(),
+            )
+            .unwrap();
+            let approvals = ApprovalSet::new(&[approval]);
+            let request = crate::application::queries::DeclarationRequest {
+                context: context.clone(),
+                root: None,
+            };
+            let plan = crate::application::queries::plan_task_request(&request, &approvals)
+                .unwrap()
+                .plan;
+            assert!(plan.is_executable());
+            assert_eq!(plan.graph().unwrap().schedule.len(), 2);
+            if stale_known {
+                let mut locked =
+                    TaskLockedDocument::open(context.state_directory().clone()).unwrap();
+                let file_id = plan.graph().unwrap().schedule[0].clone();
+                let files = locked
+                    .build_file_records(&[(file_id.clone(), plan.resource_actions()[0].clone())])
+                    .unwrap();
+                let mut graph = plan.graph().unwrap().clone();
+                graph.actions.truncate(1);
+                graph.direct_edges.clear();
+                graph.barriers.clear();
+                graph.schedule.truncate(1);
+                let operation = TaskOperationDocument::new_mixed(
+                    "intervening-file-operation".into(),
+                    format!("sha256:{}", "0".repeat(64)),
+                    files,
+                    BTreeMap::new(),
+                    graph,
+                )
+                .unwrap();
+                locked
+                    .transition(|document| document.set_operation(operation))
+                    .unwrap();
+                locked
+                    .transition(|document| document.mark_file_running(&file_id))
+                    .unwrap();
+                std::os::unix::fs::symlink(root.join("store/source"), root.join("home/.item"))
+                    .unwrap();
+                locked
+                    .transition(|document| document.commit_file_success(&file_id))
+                    .unwrap();
+                locked
+                    .transition(|document| document.close_operation())
+                    .unwrap();
+                drop(locked);
+                assert!(
+                    execute_mixed_plan(&context, &resolved, &plan, approvals, || true, |_, _| {},)
+                        .is_err()
+                );
+                let state = TaskStateDocument::load(context.state_directory()).unwrap();
+                assert!(state.operation().is_none());
+                assert_eq!(state.file_known().unwrap().resources().count(), 1);
+                assert!(!root.join("marker").exists());
+                continue;
+            }
+            let outcome =
+                execute_mixed_plan(&context, &resolved, &plan, approvals, || true, |_, _| {})
+                    .unwrap();
+            assert_eq!(
+                outcome,
+                if succeeds {
+                    MixedApplyOutcome::Applied(vec!["base/item".into(), "base/job".into()])
+                } else {
+                    MixedApplyOutcome::Uncertain(vec!["base/item".into()])
+                }
+            );
+            assert!(root.join("home/.item").is_symlink());
+            assert_eq!(root.join("marker").exists(), succeeds);
+            let state = TaskStateDocument::load(context.state_directory()).unwrap();
+            assert_eq!(state.operation().is_none(), succeeds);
+            assert_eq!(state.file_known().unwrap().resources().count(), 1);
+            if succeeds {
+                assert_eq!(
+                    state
+                        .file_known()
+                        .unwrap()
+                        .topology()
+                        .current_direct()
+                        .len(),
+                    1
+                );
+            }
+            assert_eq!(state.task_known("base/job").is_some(), succeeds);
+        }
+    }
     use crate::application::task_builder::build_task_action;
     use crate::domain::hashes::DefinitionHash;
     use crate::domain::hashes::{task_definition_hash, task_observe_hash};
@@ -716,6 +1808,7 @@ mod tests {
         MigrationPublicationFault, fail_migration_publication_at_for_test,
     };
     use crate::state::task_artifact::publish_task_artifact;
+    use crate::state::task_document::TaskStateDocument;
     use crate::state::task_record::{
         TaskActionKindRecord, TaskActionStatusRecord, TaskConditionRecord, TaskEffectKind,
         TaskEffectTemplate, TaskExecutionRecord, TaskObservationResultRecord,
@@ -892,6 +1985,949 @@ mod tests {
     }
 
     #[test]
+    fn first_run_manual_forget_closes_without_external_command_or_known() {
+        use crate::state::task_document::{
+            ResolutionChoice, ResolutionObservation, TaskStateDocument,
+        };
+        let root = Fixture::new();
+        let (mut action, graph, marker) = fixture(root.path());
+        action.mark_running().unwrap();
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| {
+                document.set_operation(TaskOperationDocument::new(
+                    "operation-1".into(),
+                    format!("sha256:{}", "0".repeat(64)),
+                    BTreeMap::from([("base/job".into(), action)]),
+                    graph,
+                ))
+            })
+            .unwrap();
+        drop(locked);
+        let preview =
+            TaskStateDocument::read_for_resolution(&state, "operation-1", "base/job").unwrap();
+        let expected = preview.snapshot_bytes().unwrap();
+        let audit = preview
+            .preview_resolution(
+                "operation-1",
+                "base/job",
+                ResolutionChoice::ForgetKnown,
+                ResolutionObservation::Unobserved,
+            )
+            .unwrap();
+        assert_eq!(audit["known_delta"]["before"], serde_json::Value::Null);
+        assert_eq!(audit["known_delta"]["after"], serde_json::Value::Null);
+        let mut locked =
+            TaskLockedDocument::open_for_resolution(state.clone(), "operation-1", "base/job")
+                .unwrap();
+        locked
+            .resolve(
+                "operation-1",
+                "base/job",
+                ResolutionChoice::ForgetKnown,
+                ResolutionObservation::Unobserved,
+                &expected,
+                (
+                    preview
+                        .artifact_state_for_resolution(&state, "base/job", true)
+                        .unwrap(),
+                    preview
+                        .artifact_state_for_resolution(&state, "base/job", false)
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        assert!(locked.document().operation().is_none());
+        assert!(locked.document().task_known("base/job").is_none());
+        assert!(!marker.exists());
+        let state_bytes = std::fs::read(state.as_path().join("state.json")).unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&state_bytes).unwrap()["manual_resolutions"].as_array().is_some_and(|items| items.len() == 1));
+    }
+
+    #[test]
+    fn manual_resolution_publication_failure_keeps_operation_and_audit_unchanged() {
+        use crate::state::task_document::{
+            ResolutionChoice, ResolutionObservation, TaskStateDocument,
+        };
+        let root = Fixture::new();
+        let (mut action, graph, marker) = fixture(root.path());
+        action.mark_running().unwrap();
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| {
+                document.set_operation(TaskOperationDocument::new(
+                    "operation-fault".into(),
+                    format!("sha256:{}", "0".repeat(64)),
+                    BTreeMap::from([("base/job".into(), action)]),
+                    graph,
+                ))
+            })
+            .unwrap();
+        drop(locked);
+        let preview =
+            TaskStateDocument::read_for_resolution(&state, "operation-fault", "base/job").unwrap();
+        let snapshot = preview.snapshot_bytes().unwrap();
+        let states = (
+            preview
+                .artifact_state_for_resolution(&state, "base/job", true)
+                .unwrap(),
+            preview
+                .artifact_state_for_resolution(&state, "base/job", false)
+                .unwrap(),
+        );
+        let mut locked =
+            TaskLockedDocument::open_for_resolution(state.clone(), "operation-fault", "base/job")
+                .unwrap();
+        let _fault = fail_migration_publication_at_for_test(MigrationPublicationFault::Replace);
+        assert!(
+            locked
+                .resolve(
+                    "operation-fault",
+                    "base/job",
+                    ResolutionChoice::ForgetKnown,
+                    ResolutionObservation::Unobserved,
+                    &snapshot,
+                    states
+                )
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(state.as_path().join("state.json")).unwrap(),
+            snapshot
+        );
+        assert!(locked.document().operation().is_some());
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&snapshot).unwrap()["manual_resolutions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn missing_artifact_reader_rejects_malformed_capture_and_applied_choice() {
+        use crate::state::task_document::{
+            ResolutionChoice, ResolutionObservation, ResolutionUnavailableReason, TaskStateDocument,
+        };
+        let root = Fixture::new();
+        let (mut action, graph, marker) = fixture(root.path());
+        let artifact = action.artifact.path.clone();
+        action.mark_running().unwrap();
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| {
+                document.set_operation(TaskOperationDocument::new(
+                    "operation-missing".into(),
+                    format!("sha256:{}", "0".repeat(64)),
+                    BTreeMap::from([("base/job".into(), action)]),
+                    graph,
+                ))
+            })
+            .unwrap();
+        drop(locked);
+        std::fs::remove_dir_all(state.as_path().join(artifact)).unwrap();
+        let preview =
+            TaskStateDocument::read_for_resolution(&state, "operation-missing", "base/job")
+                .unwrap();
+        assert_eq!(
+            preview.observation_unavailable_reason(&state, "base/job"),
+            Some(ResolutionUnavailableReason::MissingArtifact)
+        );
+        let expected = preview.snapshot_bytes().unwrap();
+        let states = (
+            preview
+                .artifact_state_for_resolution(&state, "base/job", true)
+                .unwrap(),
+            preview
+                .artifact_state_for_resolution(&state, "base/job", false)
+                .unwrap(),
+        );
+        let mut locked =
+            TaskLockedDocument::open_for_resolution(state.clone(), "operation-missing", "base/job")
+                .unwrap();
+        assert!(
+            locked
+                .resolve(
+                    "operation-missing",
+                    "base/job",
+                    ResolutionChoice::Applied,
+                    ResolutionObservation::Unavailable {
+                        reason: ResolutionUnavailableReason::MissingArtifact
+                    },
+                    &expected,
+                    states
+                )
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(state.as_path().join("state.json")).unwrap(),
+            expected
+        );
+        assert!(!marker.exists());
+        drop(locked);
+        let path = state.as_path().join("state.json");
+        let mut wire: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        wire["active_operation"]["actions"]["base/job"]["capture"] = serde_json::json!({
+            "token": {"source":"stdout_json", "pointer":"/token", "type":"string", "secret":true, "max_bytes":64}
+        });
+        std::fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert!(
+            TaskStateDocument::read_for_resolution(&state, "operation-missing", "base/job")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn manual_removed_releases_old_known_without_running_remove_command() {
+        use crate::state::task_document::{
+            ResolutionChoice, ResolutionObservation, TaskStateDocument,
+        };
+        let root = Fixture::new();
+        let id = FullyQualifiedResourceId::parse("base/job").unwrap();
+        let marker = root.path().join("remove-command-ran");
+        let observe = TaskExecution {
+            run: TaskRun::Process(TaskProcess {
+                executable: "/bin/true".into(),
+                arguments: vec![],
+            }),
+            working_directory: root.path().to_str().unwrap().into(),
+            inherit_env: vec![],
+            stdin: TaskStdin::Closed,
+            timeout_seconds: Some(15),
+        };
+        let apply = observe.clone();
+        let remove = TaskExecution {
+            run: TaskRun::Process(TaskProcess {
+                executable: "/bin/sh".into(),
+                arguments: vec![
+                    TaskArgument::Literal("-c".into()),
+                    TaskArgument::Literal(format!("touch '{}'", marker.display())),
+                ],
+            }),
+            working_directory: root.path().to_str().unwrap().into(),
+            inherit_env: vec![],
+            stdin: TaskStdin::Closed,
+            timeout_seconds: None,
+        };
+        let desired = ResolvedTask::new(
+            id.clone(),
+            None,
+            observe.clone(),
+            TaskApply {
+                execution: apply,
+                capture: None,
+            },
+            TaskRemoval::Remove {
+                execution: Box::new(remove.clone()),
+            },
+        );
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        std::fs::create_dir_all(state.as_path()).unwrap();
+        let environment = root.path().join("config.yaml").to_str().unwrap().to_owned();
+        let run_plan = PlannedTaskAction::Run {
+            desired: desired.clone(),
+            previous: None,
+            precondition: crate::domain::task::TaskActual::Unsatisfied,
+        };
+        let mut run =
+            build_task_action(&run_plan, None, &environment, state.as_path(), &[]).unwrap();
+        run.mark_running().unwrap();
+        let (_, graph, _) = fixture(root.path());
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| {
+                document.set_operation(TaskOperationDocument::new(
+                    "operation-manual-run".into(),
+                    format!("sha256:{}", "0".repeat(64)),
+                    BTreeMap::from([("base/job".into(), run)]),
+                    graph.clone(),
+                ))
+            })
+            .unwrap();
+        drop(locked);
+        let preview =
+            TaskStateDocument::read_for_resolution(&state, "operation-manual-run", "base/job")
+                .unwrap();
+        let mut locked = TaskLockedDocument::open_for_resolution(
+            state.clone(),
+            "operation-manual-run",
+            "base/job",
+        )
+        .unwrap();
+        locked
+            .resolve(
+                "operation-manual-run",
+                "base/job",
+                ResolutionChoice::Applied,
+                ResolutionObservation::Satisfied,
+                &preview.snapshot_bytes().unwrap(),
+                (
+                    preview
+                        .artifact_state_for_resolution(&state, "base/job", true)
+                        .unwrap(),
+                    preview
+                        .artifact_state_for_resolution(&state, "base/job", false)
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        let old = locked.document().task_known("base/job").unwrap().clone();
+        drop(locked);
+        let previous = KnownTask {
+            resource_id: id,
+            definition_hash: DefinitionHash::parse(&old.definition_hash).unwrap(),
+            effect_key: None,
+            observe,
+            removal: TaskRemoval::Remove {
+                execution: Box::new(remove),
+            },
+        };
+        let remove_plan = PlannedTaskAction::Remove {
+            previous,
+            precondition: crate::domain::task::TaskActual::Satisfied,
+        };
+        let mut removal =
+            build_task_action(&remove_plan, Some(&old), &environment, state.as_path(), &[])
+                .unwrap();
+        removal.mark_running().unwrap();
+        let mut stale_graph = graph;
+        stale_graph.actions[0].role = ActionRole::StaleRemove;
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| {
+                document.set_operation(TaskOperationDocument::new(
+                    "operation-manual-remove".into(),
+                    format!("sha256:{}", "0".repeat(64)),
+                    BTreeMap::from([("base/job".into(), removal)]),
+                    stale_graph,
+                ))
+            })
+            .unwrap();
+        drop(locked);
+        let preview =
+            TaskStateDocument::read_for_resolution(&state, "operation-manual-remove", "base/job")
+                .unwrap();
+        let mut locked = TaskLockedDocument::open_for_resolution(
+            state.clone(),
+            "operation-manual-remove",
+            "base/job",
+        )
+        .unwrap();
+        locked
+            .resolve(
+                "operation-manual-remove",
+                "base/job",
+                ResolutionChoice::Removed,
+                ResolutionObservation::Unsatisfied,
+                &preview.snapshot_bytes().unwrap(),
+                (
+                    preview
+                        .artifact_state_for_resolution(&state, "base/job", true)
+                        .unwrap(),
+                    preview
+                        .artifact_state_for_resolution(&state, "base/job", false)
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        assert!(locked.document().task_known("base/job").is_none());
+        assert!(locked.document().operation().is_none());
+        assert!(!marker.exists());
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.as_path().join("state.json")).unwrap())
+                .unwrap();
+        assert_eq!(value["manual_resolutions"].as_array().unwrap().len(), 2);
+        assert_eq!(value["manual_resolutions"][1]["choice"], "removed");
+    }
+
+    #[test]
+    fn manual_applied_records_known_and_rejects_a_tampered_audit() {
+        use crate::state::task_document::{
+            ResolutionChoice, ResolutionObservation, TaskStateDocument,
+        };
+        let root = Fixture::new();
+        let (mut action, graph, marker) = fixture(root.path());
+        action.mark_running().unwrap();
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| {
+                document.set_operation(TaskOperationDocument::new(
+                    "operation-applied".into(),
+                    format!("sha256:{}", "0".repeat(64)),
+                    BTreeMap::from([("base/job".into(), action)]),
+                    graph,
+                ))
+            })
+            .unwrap();
+        drop(locked);
+        let preview =
+            TaskStateDocument::read_for_resolution(&state, "operation-applied", "base/job")
+                .unwrap();
+        let expected = preview.snapshot_bytes().unwrap();
+        let shown = preview
+            .preview_resolution(
+                "operation-applied",
+                "base/job",
+                ResolutionChoice::Applied,
+                ResolutionObservation::Satisfied,
+            )
+            .unwrap();
+        let mut locked =
+            TaskLockedDocument::open_for_resolution(state.clone(), "operation-applied", "base/job")
+                .unwrap();
+        locked
+            .resolve(
+                "operation-applied",
+                "base/job",
+                ResolutionChoice::Applied,
+                ResolutionObservation::Satisfied,
+                &expected,
+                (
+                    preview
+                        .artifact_state_for_resolution(&state, "base/job", true)
+                        .unwrap(),
+                    preview
+                        .artifact_state_for_resolution(&state, "base/job", false)
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        let member = locked.document().task_known("base/job").unwrap();
+        assert_eq!(
+            member.effect.origin,
+            crate::state::task_record::TaskKnownOrigin::ManualResolution
+        );
+        assert_eq!(
+            shown["known_delta"]["after"]["effect"]["resolution_id"],
+            member.effect.resolution_id.as_deref().unwrap()
+        );
+        assert!(!marker.exists());
+        drop(locked);
+        let path = state.as_path().join("state.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["manual_resolutions"][0]["known_delta"]["after"]["effect"]["resolution_id"] =
+            serde_json::json!("wrong");
+        assert!(
+            TaskStateDocument::decode(&serde_json::to_vec(&value).unwrap(), state.as_path())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn manual_forget_skips_transitive_dependents_and_independent_actions() {
+        use crate::state::task_document::{
+            ResolutionChoice, ResolutionObservation, TaskStateDocument,
+        };
+        let root = Fixture::new();
+        let ids = ["base/a", "base/b", "base/c", "base/d", "base/e", "base/f"];
+        let mut actions = BTreeMap::new();
+        let mut nodes = Vec::new();
+        for id in ids {
+            let (mut action, graph, _) =
+                fixture_with_id(root.path(), id, id.split('/').next_back().unwrap());
+            if id == "base/a" || id == "base/d" {
+                action.mark_running().unwrap();
+            }
+            actions.insert(id.to_owned(), action);
+            nodes.push(graph.actions[0].clone());
+        }
+        let graph = PlannedActionGraph {
+            actions: nodes,
+            direct_edges: vec![
+                GraphDirectEdge {
+                    from: "base/a".into(),
+                    to: "base/b".into(),
+                    origin: "depends_on",
+                },
+                GraphDirectEdge {
+                    from: "base/b".into(),
+                    to: "base/c".into(),
+                    origin: "depends_on",
+                },
+            ],
+            barriers: vec![
+                crate::domain::plan::GraphBarrier {
+                    id: "stage/base/one".into(),
+                    after: vec![],
+                    input: vec!["base/a".into()],
+                    output: vec![],
+                    provenance: vec!["base/a".into()],
+                },
+                crate::domain::plan::GraphBarrier {
+                    id: "stage/base/two".into(),
+                    after: vec!["stage/base/one".into()],
+                    input: vec![],
+                    output: vec!["base/f".into()],
+                    provenance: vec!["base/f".into()],
+                },
+            ],
+            schedule: ids.iter().map(|id| (*id).to_owned()).collect(),
+            stale_topology_snapshot: StaleTopologySnapshot::default(),
+        };
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| {
+                document.set_operation(TaskOperationDocument::new(
+                    "operation-graph".into(),
+                    format!("sha256:{}", "0".repeat(64)),
+                    actions,
+                    graph,
+                ))
+            })
+            .unwrap();
+        drop(locked);
+        let preview =
+            TaskStateDocument::read_for_resolution(&state, "operation-graph", "base/a").unwrap();
+        let mut locked =
+            TaskLockedDocument::open_for_resolution(state.clone(), "operation-graph", "base/a")
+                .unwrap();
+        locked
+            .resolve(
+                "operation-graph",
+                "base/a",
+                ResolutionChoice::ForgetKnown,
+                ResolutionObservation::Unobserved,
+                &preview.snapshot_bytes().unwrap(),
+                (
+                    preview
+                        .artifact_state_for_resolution(&state, "base/a", true)
+                        .unwrap(),
+                    preview
+                        .artifact_state_for_resolution(&state, "base/a", false)
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        let operation = locked.document().operation().unwrap();
+        assert_eq!(
+            operation.task_action("base/a").unwrap().status,
+            TaskActionStatusRecord::Resolved
+        );
+        assert_eq!(
+            operation.task_action("base/d").unwrap().status,
+            TaskActionStatusRecord::Running
+        );
+        for id in ["base/b", "base/c", "base/e", "base/f"] {
+            assert_eq!(
+                operation.task_action(id).unwrap().status,
+                TaskActionStatusRecord::Skipped
+            );
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.as_path().join("state.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            value["active_operation"]["skip_reasons"]["base/b"]["kind"],
+            "dependency"
+        );
+        assert_eq!(
+            value["active_operation"]["skip_reasons"]["base/c"]["kind"],
+            "dependency"
+        );
+        assert_eq!(
+            value["active_operation"]["skip_reasons"]["base/e"]["kind"],
+            "global_abort"
+        );
+        assert_eq!(
+            value["active_operation"]["skip_reasons"]["base/f"]["kind"],
+            "dependency"
+        );
+        assert_eq!(value["manual_resolutions"].as_array().unwrap().len(), 1);
+        assert!(!root.path().join("a").exists());
+        assert!(!root.path().join("b").exists());
+        assert!(!root.path().join("c").exists());
+        assert!(!root.path().join("d").exists());
+        assert!(!root.path().join("e").exists());
+        assert!(!root.path().join("f").exists());
+        drop(locked);
+        let preview =
+            TaskStateDocument::read_for_resolution(&state, "operation-graph", "base/d").unwrap();
+        let artifacts = (
+            preview
+                .artifact_state_for_resolution(&state, "base/d", true)
+                .unwrap(),
+            preview
+                .artifact_state_for_resolution(&state, "base/d", false)
+                .unwrap(),
+        );
+        let mut locked =
+            TaskLockedDocument::open_for_resolution(state.clone(), "operation-graph", "base/d")
+                .unwrap();
+        locked
+            .resolve(
+                "operation-graph",
+                "base/d",
+                ResolutionChoice::ForgetKnown,
+                ResolutionObservation::Unobserved,
+                &preview.snapshot_bytes().unwrap(),
+                artifacts,
+            )
+            .unwrap();
+        assert!(locked.document().operation().is_none());
+        let raw = std::fs::read(state.as_path().join("state.json")).unwrap();
+        let closed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(closed["manual_resolutions"].as_array().unwrap().len(), 2);
+        let mut altered = closed;
+        altered["manual_resolutions"][1]["resolution_context"]["operation_before"]["skip_reasons"]
+            ["base/f"] =
+            serde_json::json!({"kind":"global_abort", "initiating_action_id":"base/a"});
+        assert!(
+            TaskStateDocument::decode(&serde_json::to_vec(&altered).unwrap(), state.as_path())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn manual_forgets_shrink_shared_barrier_in_resolution_order() {
+        use crate::state::task_document::{ResolutionChoice, ResolutionObservation};
+        let root = Fixture::new();
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        let mut records = BTreeMap::new();
+        let mut known = BTreeMap::new();
+        let mut nodes = Vec::new();
+        for (id, marker) in [("base/a", "a"), ("base/b", "b"), ("base/c", "c")] {
+            let (mut action, graph, _) = fixture_with_id(root.path(), id, marker);
+            action.mark_running().unwrap();
+            action.mark_launch_attempted().unwrap();
+            let mut previous = action.clone();
+            previous.status = TaskActionStatusRecord::Succeeded;
+            previous.verified_outcome = Some(TaskVerifiedOutcome {
+                exit_code: 0,
+                post_observation: TaskPostObservation::Satisfied,
+                managed_data: BTreeMap::new(),
+            });
+            let member = previous.expected_success_known().unwrap().unwrap();
+            action.old_definition_hash = Some(member.definition_hash.clone());
+            action.old_effect = Some(member.effect.clone());
+            action.mark_uncertain().unwrap();
+            records.insert(id.to_owned(), action);
+            known.insert(id, member);
+            let mut node = graph.actions[0].clone();
+            node.role = ActionRole::CurrentChange;
+            nodes.push(node);
+        }
+        let graph = PlannedActionGraph {
+            schedule: nodes.iter().map(|node| node.id.clone()).collect(),
+            actions: nodes,
+            direct_edges: vec![],
+            barriers: vec![],
+            stale_topology_snapshot: StaleTopologySnapshot::default(),
+        };
+        let operation = TaskOperationDocument::new(
+            "shared-barrier".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            records,
+            graph,
+        );
+        let wire = serde_json::json!({
+            "schema_version": 7, "resources": known, "active_operation": operation,
+            "manual_resolutions": [],
+            "applied_lifecycle_topology": {
+                "current": [{"id": "stage/base/group", "members": ["base/a", "base/b", "base/c"], "origin": "stage", "after": []}],
+                "historical": []
+            }
+        });
+        std::fs::write(
+            state.as_path().join("state.json"),
+            serde_json::to_vec(&wire).unwrap(),
+        )
+        .unwrap();
+        for id in ["base/b", "base/a", "base/c"] {
+            let mut locked =
+                TaskLockedDocument::open_for_resolution(state.clone(), "shared-barrier", id)
+                    .unwrap();
+            let document = locked.document();
+            let snapshot = document.snapshot_bytes().unwrap();
+            let artifacts = (
+                document
+                    .artifact_state_for_resolution(&state, id, true)
+                    .unwrap(),
+                document
+                    .artifact_state_for_resolution(&state, id, false)
+                    .unwrap(),
+            );
+            locked
+                .resolve(
+                    "shared-barrier",
+                    id,
+                    ResolutionChoice::ForgetKnown,
+                    ResolutionObservation::Unobserved,
+                    &snapshot,
+                    artifacts,
+                )
+                .unwrap();
+        }
+        let closed = TaskStateDocument::load(&state).unwrap();
+        assert!(closed.operation().is_none());
+        assert!(closed.topology().unwrap().current_barriers().is_empty());
+    }
+
+    #[test]
+    fn mixed_recovery_preserves_skips_after_uncertain_remove_succeeds() {
+        use crate::domain::{
+            file_link::ResolvedFileLink, known::KnownFileLink, plan::PlannedAction,
+        };
+        let root = Fixture::new();
+        let (task, mut graph, marker) = fixture(root.path());
+        let id = FullyQualifiedResourceId::parse("base/config").unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        std::fs::write(&source, "fixture").unwrap();
+        std::os::unix::fs::symlink(&source, &target).unwrap();
+        let resolved = ResolvedFileLink::new(
+            id.clone(),
+            ResolvedPath::new(source).unwrap(),
+            ResolvedPath::new(&target).unwrap(),
+        )
+        .unwrap();
+        let old = KnownFileLink::from_resolved(&resolved);
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        let mut initial_graph = graph.clone();
+        initial_graph.actions[0].id = "seed".into();
+        initial_graph.actions[0].resource_id = id.clone();
+        initial_graph.schedule = vec!["seed".into()];
+        let create = RecordedAction::from_action(&PlannedAction::create_link(resolved)).unwrap();
+        let seed = TaskOperationDocument::new_mixed(
+            "seed".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([("seed".into(), create)]),
+            BTreeMap::new(),
+            initial_graph,
+        )
+        .unwrap();
+        locked
+            .transition(|document| document.set_operation(seed))
+            .unwrap();
+        locked
+            .transition(|document| document.mark_file_running("seed"))
+            .unwrap();
+        locked
+            .transition(|document| document.commit_file_success("seed"))
+            .unwrap();
+        locked
+            .transition(|document| document.close_operation())
+            .unwrap();
+        graph.actions.insert(
+            0,
+            GraphAction {
+                id: "a0".into(),
+                resource_id: id.clone(),
+                role: ActionRole::StaleRemove,
+                topology_authority: TopologyAuthority::default(),
+                topology_delta: TopologyDelta::default(),
+            },
+        );
+        graph.schedule.insert(0, "a0".into());
+        let file = RecordedAction::from_action(&PlannedAction::remove_link(old)).unwrap();
+        let operation = TaskOperationDocument::new_mixed(
+            "recover-remove".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([("a0".into(), file)]),
+            BTreeMap::from([("base/job".into(), task)]),
+            graph,
+        )
+        .unwrap();
+        locked
+            .transition(|document| document.set_operation(operation))
+            .unwrap();
+        locked
+            .transition(|document| document.mark_file_running("a0"))
+            .unwrap();
+        locked
+            .transition(|document| {
+                document.mark_file_without_known("a0", ActionStatus::Uncertain)?;
+                document
+                    .operation_mut()
+                    .unwrap()
+                    .skip_pending_after_action("a0")
+            })
+            .unwrap();
+        drop(locked);
+        std::fs::remove_file(target).unwrap();
+        assert!(
+            !recover_active_mixed_operation(state.clone(), root.path(), ApprovalSet::new(&[]))
+                .unwrap()
+        );
+        let closed = TaskStateDocument::load(&state).unwrap();
+        assert!(closed.operation().is_none());
+        assert!(closed.file_known().unwrap().get_variant(&id).is_none());
+        assert!(closed.task_known("base/job").is_none());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn selected_missing_old_observe_can_be_forgotten_without_current_definition_substitution() {
+        check_selected_missing_old_observe(false);
+        check_selected_missing_old_observe(true);
+    }
+
+    fn check_selected_missing_old_observe(manual_origin: bool) {
+        use crate::state::task_document::{
+            ResolutionChoice, ResolutionObservation, ResolutionUnavailableReason, TaskStateDocument,
+        };
+        use crate::state::task_record::TaskKnownOrigin;
+        let root = Fixture::new();
+        let (run, mut graph, _) = fixture(root.path());
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        let mut running = run.clone();
+        running.mark_running().unwrap();
+        if !manual_origin {
+            running.mark_launch_attempted().unwrap();
+            running.verified_outcome = Some(TaskVerifiedOutcome {
+                exit_code: 0,
+                post_observation: TaskPostObservation::Satisfied,
+                managed_data: BTreeMap::new(),
+            });
+        }
+        locked
+            .transition(|document| {
+                document.set_operation(TaskOperationDocument::new(
+                    "operation-first".into(),
+                    format!("sha256:{}", "0".repeat(64)),
+                    BTreeMap::from([("base/job".into(), running)]),
+                    graph.clone(),
+                ))
+            })
+            .unwrap();
+        if manual_origin {
+            let snapshot = locked.document().snapshot_bytes().unwrap();
+            locked
+                .resolve(
+                    "operation-first",
+                    "base/job",
+                    ResolutionChoice::Applied,
+                    ResolutionObservation::Satisfied,
+                    &snapshot,
+                    ("not-recorded", "valid"),
+                )
+                .unwrap();
+        } else {
+            locked
+                .transition(|document| document.commit_task_success("base/job"))
+                .unwrap();
+            locked
+                .transition(|document| document.close_operation())
+                .unwrap();
+        }
+        let old = locked.document().task_known("base/job").unwrap().clone();
+        assert_eq!(
+            old.effect.origin,
+            if manual_origin {
+                TaskKnownOrigin::ManualResolution
+            } else {
+                TaskKnownOrigin::Execution
+            }
+        );
+        drop(locked);
+        let mut repeated = run;
+        repeated.old_definition_hash = Some(old.definition_hash.clone());
+        repeated.old_effect = Some(old.effect);
+        repeated.mark_running().unwrap();
+        graph.actions[0].role = ActionRole::CurrentChange;
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| {
+                document.set_operation(TaskOperationDocument::new(
+                    "operation-repeat".into(),
+                    format!("sha256:{}", "0".repeat(64)),
+                    BTreeMap::from([("base/job".into(), repeated)]),
+                    graph,
+                ))
+            })
+            .unwrap();
+        drop(locked);
+        let path = state.as_path().join("state.json");
+        let mut wire: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        wire["resources"]["base/job"]["effect"]
+            .as_object_mut()
+            .unwrap()
+            .remove("observe");
+        wire["active_operation"]["actions"]["base/job"]["old_effect"]
+            .as_object_mut()
+            .unwrap()
+            .remove("observe");
+        std::fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert!(
+            TaskStateDocument::decode(&std::fs::read(&path).unwrap(), state.as_path()).is_err()
+        );
+        let mut tampered = wire.clone();
+        tampered["active_operation"]["actions"]["base/job"]["final_effect"]["observe_hash"] =
+            serde_json::json!(format!("sha256:{}", "f".repeat(64)));
+        std::fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(
+            TaskStateDocument::read_for_resolution(&state, "operation-repeat", "base/job").is_err()
+        );
+        tampered = wire.clone();
+        tampered["resources"]["base/job"]["definition_hash"] =
+            serde_json::json!(format!("sha256:{}", "f".repeat(64)));
+        std::fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(
+            TaskStateDocument::read_for_resolution(&state, "operation-repeat", "base/job").is_err()
+        );
+        std::fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
+        let preview =
+            TaskStateDocument::read_for_resolution(&state, "operation-repeat", "base/job").unwrap();
+        assert_eq!(
+            preview.observation_unavailable_reason(&state, "base/job"),
+            Some(ResolutionUnavailableReason::MissingOldObserve)
+        );
+        let mut locked =
+            TaskLockedDocument::open_for_resolution(state.clone(), "operation-repeat", "base/job")
+                .unwrap();
+        locked
+            .resolve(
+                "operation-repeat",
+                "base/job",
+                ResolutionChoice::ForgetKnown,
+                ResolutionObservation::Unavailable {
+                    reason: ResolutionUnavailableReason::MissingOldObserve,
+                },
+                &preview.snapshot_bytes().unwrap(),
+                (
+                    preview
+                        .artifact_state_for_resolution(&state, "base/job", true)
+                        .unwrap(),
+                    preview
+                        .artifact_state_for_resolution(&state, "base/job", false)
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        assert!(locked.document().task_known("base/job").is_none());
+        assert!(TaskStateDocument::decode(&std::fs::read(&path).unwrap(), state.as_path()).is_ok());
+        if manual_origin {
+            let mut closed: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert!(closed["active_operation"].is_null());
+            let later = &mut closed["manual_resolutions"][1];
+            later["known_delta"]["before"]["effect"]["resolution_id"] =
+                serde_json::json!("missing-origin");
+            for snapshot in ["operation_before", "operation_after"] {
+                later["resolution_context"][snapshot]["actions"]["base/job"]["old_effect"]["resolution_id"] =
+                    serde_json::json!("missing-origin");
+            }
+            let error =
+                TaskStateDocument::decode(&serde_json::to_vec(&closed).unwrap(), state.as_path())
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains("earlier applied audit"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn durable_task_run_commits_known_only_after_verified_outcome() {
         let root = Fixture::new();
         let (action, graph, marker) = fixture(root.path());
@@ -1065,7 +3101,7 @@ mod tests {
                 &state_path,
                 &action,
                 TaskObservationSourceRecord::Old,
-                &ApprovalSet::new(&[desired_approval]),
+                &ApprovalSet::new(std::slice::from_ref(&desired_approval)),
             ),
             Err(TaskObserveError::Unapproved)
         );
@@ -1080,6 +3116,28 @@ mod tests {
         );
         let mut graph = first_graph;
         graph.actions[0].role = ActionRole::CurrentChange;
+        let observed = std::sync::Arc::new(AtomicU64::new(0));
+        let observed_for_callback = std::sync::Arc::clone(&observed);
+        let mut unapproved = TaskRepositoryBackend::new(
+            ResolvedPath::new(&state_path).unwrap(),
+            "repeated-run-unapproved".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            graph.clone(),
+            move |_, _, _| {
+                observed_for_callback.fetch_add(1, Ordering::Relaxed);
+                Ok(TaskObservationResultRecord::Unsatisfied)
+            },
+        )
+        .unwrap()
+        .with_approvals(ApprovalSet::new(&[desired_approval]));
+        assert!(
+            unapproved
+                .preflight_mixed_tasks(std::slice::from_ref(&action))
+                .is_err()
+        );
+        assert_eq!(observed.load(Ordering::Relaxed), 0);
+        assert!(unapproved.locked().document().operation().is_none());
+        drop(unapproved);
         let mut backend = TaskRepositoryBackend::new_approved_for_test(
             ResolvedPath::new(&state_path).unwrap(),
             "repeated-run".into(),
@@ -2326,9 +4384,296 @@ mod tests {
         let reopened = TaskLockedDocument::open(ResolvedPath::new(&state_path).unwrap()).unwrap();
         assert_eq!(reopened.document().operation().unwrap().actions.len(), 2);
         drop(reopened);
+        state["active_operation"]["actions"]["base/job"]["status"] = serde_json::json!("running");
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(TaskLockedDocument::open(ResolvedPath::new(&state_path).unwrap()).is_err());
+        state["active_operation"]["actions"]["base/job"]["status"] = serde_json::json!("pending");
+        state["active_operation"]["graph"]["direct_edges"] = serde_json::json!([]);
+        state["active_operation"]["graph"]["barriers"] = serde_json::json!([{
+            "id": "stage/base/one", "after": [], "input": ["a0"],
+            "output": ["base/job"], "provenance": ["base/job"]
+        }]);
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(TaskLockedDocument::open(ResolvedPath::new(&state_path).unwrap()).is_ok());
+        state["active_operation"]["actions"]["base/job"]["status"] = serde_json::json!("running");
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(TaskLockedDocument::open(ResolvedPath::new(&state_path).unwrap()).is_err());
+        state["active_operation"]["actions"]["base/job"]["status"] = serde_json::json!("pending");
+        state["active_operation"]["graph"]["barriers"] = serde_json::json!([]);
+        state["active_operation"]["graph"]["direct_edges"] =
+            serde_json::json!([{"from":"a0","to":"base/job","origin":"depends_on"}]);
         state["active_operation"]["actions"]["a0"]["status"] = serde_json::json!("succeeded");
         std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(TaskLockedDocument::open(ResolvedPath::new(&state_path).unwrap()).is_err());
+        state["active_operation"]["actions"]["a0"]["status"] = serde_json::json!("running");
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(
+            !recover_active_mixed_operation(
+                ResolvedPath::new(&state_path).unwrap(),
+                root.path(),
+                ApprovalSet::new(&[]),
+            )
+            .unwrap()
+        );
+        let recovered = TaskStateDocument::load(&ResolvedPath::new(&state_path).unwrap()).unwrap();
+        assert!(recovered.operation().is_none());
+        assert!(recovered.file_known().unwrap().resources().next().is_none());
+        assert!(recovered.task_known("base/job").is_none());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn mixed_recovery_commits_file_and_a_durable_task_outcome() {
+        use crate::domain::file_link::ResolvedFileLink;
+        use crate::domain::plan::PlannedAction;
+        use crate::state::operation::{ActionStatus, RecordedAction};
+        let root = Fixture::new();
+        let (task, mut graph, marker) = fixture(root.path());
+        let file_id = FullyQualifiedResourceId::parse("base/config").unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        let file = RecordedAction::from_action(&PlannedAction::create_link(
+            ResolvedFileLink::new(
+                file_id.clone(),
+                ResolvedPath::new(&source).unwrap(),
+                ResolvedPath::new(&target).unwrap(),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        graph.actions.insert(
+            0,
+            GraphAction {
+                id: "a0".into(),
+                resource_id: file_id.clone(),
+                role: ActionRole::CurrentCreate,
+                topology_authority: TopologyAuthority::default(),
+                topology_delta: TopologyDelta::default(),
+            },
+        );
+        graph.schedule.insert(0, "a0".into());
+        let operation = TaskOperationDocument::new_mixed(
+            "mixed-file-success".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([("a0".into(), file)]),
+            BTreeMap::from([("base/job".into(), task)]),
+            graph,
+        )
+        .unwrap();
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| document.set_operation(operation))
+            .unwrap();
+        locked
+            .transition(|document| document.mark_file_running("a0"))
+            .unwrap();
+        assert_eq!(
+            locked
+                .document()
+                .operation()
+                .unwrap()
+                .file_action("a0")
+                .unwrap()
+                .unwrap()
+                .status(),
+            ActionStatus::Running
+        );
+        std::fs::write(&source, "fixture").unwrap();
+        std::os::unix::fs::symlink(&source, &target).unwrap();
+        drop(locked);
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        assert_eq!(
+            locked
+                .document()
+                .operation()
+                .unwrap()
+                .file_action("a0")
+                .unwrap()
+                .unwrap()
+                .status(),
+            ActionStatus::Running
+        );
+        locked
+            .transition(|document| document.commit_file_success("a0"))
+            .unwrap();
+        assert!(
+            locked
+                .document()
+                .file_known()
+                .unwrap()
+                .get_variant(&file_id)
+                .is_some()
+        );
+        assert_eq!(
+            locked
+                .document()
+                .operation()
+                .unwrap()
+                .file_action("a0")
+                .unwrap()
+                .unwrap()
+                .status(),
+            ActionStatus::Succeeded
+        );
+        assert_eq!(
+            locked
+                .document()
+                .operation()
+                .unwrap()
+                .task_action("base/job")
+                .unwrap()
+                .status,
+            TaskActionStatusRecord::Pending
+        );
+        drop(locked);
+        let mut reopened = TaskLockedDocument::open(state.clone()).unwrap();
+        assert!(
+            reopened
+                .document()
+                .file_known()
+                .unwrap()
+                .get_variant(&file_id)
+                .is_some()
+        );
+        let action = reopened
+            .document()
+            .operation()
+            .unwrap()
+            .task_action("base/job")
+            .unwrap();
+        let manifest = manifest_for(state.as_path(), action).unwrap();
+        reopened
+            .transition(|document| {
+                let action = document
+                    .operation_mut()
+                    .unwrap()
+                    .task_action_mut("base/job")
+                    .unwrap();
+                action.mark_running().unwrap();
+                action.mark_launch_attempted().unwrap();
+                action
+                    .record_verified_outcome(
+                        TaskVerifiedOutcome {
+                            exit_code: 0,
+                            post_observation: TaskPostObservation::Satisfied,
+                            managed_data: BTreeMap::new(),
+                        },
+                        &manifest,
+                    )
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        drop(reopened);
+        assert!(
+            !recover_active_mixed_operation(state.clone(), root.path(), ApprovalSet::new(&[]))
+                .unwrap()
+        );
+        let final_state = TaskStateDocument::load(&state).unwrap();
+        assert!(final_state.operation().is_none());
+        assert!(
+            final_state
+                .file_known()
+                .unwrap()
+                .get_variant(&file_id)
+                .is_some()
+        );
+        assert!(final_state.task_known("base/job").is_some());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn mixed_state_writer_file_failure_skips_pending_task_and_closes() {
+        use crate::domain::file_link::ResolvedFileLink;
+        use crate::domain::plan::PlannedAction;
+        use crate::state::operation::{ActionStatus, RecordedAction};
+        let root = Fixture::new();
+        let (task, mut graph, marker) = fixture(root.path());
+        let file_id = FullyQualifiedResourceId::parse("base/config").unwrap();
+        let file = RecordedAction::from_action(&PlannedAction::create_link(
+            ResolvedFileLink::new(
+                file_id,
+                ResolvedPath::new(root.path().join("source")).unwrap(),
+                ResolvedPath::new(root.path().join("target")).unwrap(),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        graph.actions.insert(
+            0,
+            GraphAction {
+                id: "a0".into(),
+                resource_id: FullyQualifiedResourceId::parse("base/config").unwrap(),
+                role: ActionRole::CurrentCreate,
+                topology_authority: TopologyAuthority::default(),
+                topology_delta: TopologyDelta::default(),
+            },
+        );
+        graph.schedule.insert(0, "a0".into());
+        graph.direct_edges.push(GraphDirectEdge {
+            from: "a0".into(),
+            to: "base/job".into(),
+            origin: "depends_on",
+        });
+        let operation = TaskOperationDocument::new_mixed(
+            "mixed-file-failure".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([("a0".into(), file)]),
+            BTreeMap::from([("base/job".into(), task)]),
+            graph,
+        )
+        .unwrap();
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| document.set_operation(operation))
+            .unwrap();
+        locked
+            .transition(|document| document.mark_file_running("a0"))
+            .unwrap();
+        locked
+            .transition(|document| document.mark_file_without_known("a0", ActionStatus::Failed))
+            .unwrap();
+        locked
+            .transition(|document| {
+                document
+                    .operation_mut()
+                    .unwrap()
+                    .skip_pending_after_action("a0")
+            })
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.as_path().join("state.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            value["active_operation"]["skip_reasons"]["base/job"]["kind"],
+            "dependency"
+        );
+        assert_eq!(
+            locked
+                .document()
+                .operation()
+                .unwrap()
+                .task_action("base/job")
+                .unwrap()
+                .status,
+            TaskActionStatusRecord::Skipped
+        );
+        assert!(!marker.exists());
+        locked
+            .transition(|document| document.close_operation())
+            .unwrap();
+        assert!(locked.document().operation().is_none());
+        assert!(
+            locked
+                .document()
+                .file_known()
+                .unwrap()
+                .resources()
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

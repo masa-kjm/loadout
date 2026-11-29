@@ -1,10 +1,5 @@
 //! Private adjacent schema-6 to schema-7 migration routes.
 
-use std::collections::BTreeSet;
-use std::fmt;
-
-use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::declaration::profile::ProfileDeclaration;
@@ -78,7 +73,7 @@ pub(crate) fn convert_state(source: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn state_candidate(source: &[u8]) -> Result<Vec<u8>, String> {
-    serde_json::from_slice::<NoDuplicateJson>(source).map_err(|error| error.to_string())?;
+    crate::strict_json::reject_duplicate_keys(source).map_err(|error| error.to_string())?;
     let mut value: Value = serde_json::from_slice(source).map_err(|error| error.to_string())?;
     let object = value
         .as_object_mut()
@@ -108,99 +103,6 @@ fn state_candidate(source: &[u8]) -> Result<Vec<u8>, String> {
     object.insert("schema_version".to_owned(), Value::from(TO));
     object.insert("manual_resolutions".to_owned(), Value::Array(Vec::new()));
     serde_json::to_vec(&value).map_err(|error| error.to_string())
-}
-
-/// Checks every JSON object before conversion into a map can discard a duplicate key.
-struct NoDuplicateJson;
-
-impl<'de> Deserialize<'de> for NoDuplicateJson {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct Check;
-
-        impl<'de> Visitor<'de> for Check {
-            type Value = NoDuplicateJson;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("JSON without duplicate object keys")
-            }
-
-            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
-                let mut keys = BTreeSet::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if !keys.insert(key.clone()) {
-                        return Err(M::Error::custom(format!("duplicate JSON key {key:?}")));
-                    }
-                    map.next_value::<NoDuplicateJson>()?;
-                }
-                Ok(NoDuplicateJson)
-            }
-
-            fn visit_seq<S>(self, mut sequence: S) -> Result<Self::Value, S::Error>
-            where
-                S: SeqAccess<'de>,
-            {
-                while sequence.next_element::<NoDuplicateJson>()?.is_some() {}
-                Ok(NoDuplicateJson)
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(NoDuplicateJson)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(NoDuplicateJson)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(NoDuplicateJson)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(NoDuplicateJson)
-            }
-            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(NoDuplicateJson)
-            }
-            fn visit_string<E>(self, _: String) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(NoDuplicateJson)
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(NoDuplicateJson)
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(NoDuplicateJson)
-            }
-        }
-
-        deserializer.deserialize_any(Check)
-    }
 }
 
 #[cfg(test)]

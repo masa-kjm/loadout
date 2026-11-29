@@ -2,8 +2,9 @@ use crate::application::queries::{
     ConfigurationReport, ConfigurationValue, DesiredResourcesReport, DiffReport,
     KnownResourcesReport, PlanReport, ProfileListReport, ProfileShowReport, QueryError,
     StatusActual, StatusDesired, StatusRelationship, StatusReport, StatusUnavailable,
-    ValidationReport,
+    TaskInspectionReport, ValidationReport,
 };
+use crate::domain::task::TaskActual;
 use crate::domain::{
     actual::{ActualResource, CopyTargetObservation, TargetObservation},
     desired::ResolvedResourceOrchestration,
@@ -320,6 +321,9 @@ pub(super) fn profile_show(out: &mut impl Write, report: &ProfileShowReport) -> 
             resource.target_path()
         )?;
     }
+    for id in profile.task_ids() {
+        writeln!(out, "resource {id}: task")?;
+    }
     Ok(())
 }
 
@@ -392,9 +396,37 @@ pub(super) fn known_resources(
     out: &mut impl Write,
     report: &KnownResourcesReport,
 ) -> io::Result<()> {
-    writeln!(out, "Known resources: {}", report.resources.len())?;
+    writeln!(
+        out,
+        "Known resources: {}",
+        report.resources.len() + report.tasks.len()
+    )?;
     for resource in &report.resources {
         render_known_resource(out, resource)?;
+    }
+    for (id, task) in &report.tasks {
+        known_task(out, id, task)?;
+    }
+    Ok(())
+}
+
+pub(super) fn known_task(
+    out: &mut impl Write,
+    id: &str,
+    task: &crate::state::task_record::TaskKnownMember,
+) -> io::Result<()> {
+    use crate::state::task_record::TaskKnownOrigin;
+    let origin = match task.effect.origin {
+        TaskKnownOrigin::Execution => "execution",
+        TaskKnownOrigin::ManualResolution => "manual_resolution",
+    };
+    writeln!(
+        out,
+        "{id}: task, definition_hash: {}, origin: {origin}",
+        task.definition_hash
+    )?;
+    if let Some(resolution_id) = &task.effect.resolution_id {
+        writeln!(out, "  resolution_id: {resolution_id}")?;
     }
     Ok(())
 }
@@ -491,6 +523,143 @@ pub(super) fn status(out: &mut impl Write, report: &StatusReport) -> io::Result<
         }
     }
     Ok(())
+}
+
+/// Renders independently observed file and task facts from a read-only query.
+#[allow(dead_code)]
+pub(super) fn task_inspection(
+    out: &mut impl Write,
+    report: &TaskInspectionReport,
+    diff: bool,
+) -> io::Result<u8> {
+    if let Some(profile) = &report.root_profile {
+        writeln!(out, "status profile: {profile}")?;
+    }
+    if let Some(error) = &report.desired_error {
+        writeln!(out, "desired_unavailable: {}", query_error(error))?;
+    }
+    if diff {
+        writeln!(
+            out,
+            "Known resources: {}",
+            report.file_resources.len() + report.task_resources.len()
+        )?;
+    }
+    let mut resources = std::collections::BTreeMap::new();
+    for resource in &report.file_resources {
+        resources
+            .entry(&resource.resource_id)
+            .or_insert((None, None))
+            .0 = Some(resource);
+    }
+    for resource in &report.task_resources {
+        resources
+            .entry(&resource.resource_id)
+            .or_insert((None, None))
+            .1 = Some(resource);
+    }
+    for (id, (file, task)) in resources {
+        let relationship = if file.is_some() && task.is_some() {
+            "definition_changed (file/task type conflict)"
+        } else if let Some(file) = file {
+            match file.relationship() {
+                StatusRelationship::DesiredOnly => "desired_only",
+                StatusRelationship::KnownOnly => "known_only",
+                StatusRelationship::DefinitionChanged => "definition_changed",
+                StatusRelationship::DefinitionsMatch => "definitions_match",
+            }
+        } else {
+            let task = task.expect("union contains a task");
+            match (task.desired, task.known, task.definitions_match) {
+                (true, false, _) => "desired_only",
+                (false, true, _) => "known_only",
+                (true, true, Some(true)) => "definitions_match",
+                (true, true, _) => "definition_changed",
+                _ => unreachable!("task report has a Desired or Known member"),
+            }
+        };
+        if diff {
+            writeln!(out, "{id}:")?;
+        } else {
+            writeln!(out, "{id}: desired-to-known: {relationship}")?;
+        }
+        if let Some(file) = file {
+            let comparison = if file.desired.is_some() && file.known.is_none() {
+                "desired-to-actual"
+            } else {
+                "known-to-actual"
+            };
+            match &file.actual {
+                StatusActual::Available(actual) => writeln!(
+                    out,
+                    "  file {comparison}: {}: {}",
+                    actual.target_path(),
+                    observation(actual)
+                )?,
+                StatusActual::Unavailable(reason) => {
+                    writeln!(out, "  file {comparison}: unavailable: {reason:?}")?;
+                }
+            }
+        }
+        if let Some(task) = task {
+            if let Some(actual) = task.desired_actual {
+                writeln!(
+                    out,
+                    "  task desired-to-actual: desired_target_observation: {}",
+                    task_actual(actual)
+                )?;
+            }
+            if let Some(actual) = task.known_actual {
+                let category =
+                    if task.definitions_match == Some(true) && actual == TaskActual::Satisfied {
+                        "recorded_and_expected"
+                    } else if actual == TaskActual::Satisfied {
+                        "observed"
+                    } else {
+                        "drifted"
+                    };
+                writeln!(
+                    out,
+                    "  task known-to-actual: {category}: {}",
+                    task_actual(actual)
+                )?;
+            }
+        }
+    }
+    if let Some(operation) = &report.active_operation {
+        writeln!(out, "active_operation: {}", operation.id())?;
+        for action in operation.action_summaries().map_err(io::Error::other)? {
+            writeln!(
+                out,
+                "  {}: {:?} {}: {}{}",
+                action.id,
+                action.kind,
+                action.resource_id,
+                action.status,
+                action
+                    .skip_reason
+                    .as_deref()
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default()
+            )?;
+        }
+    }
+    Ok(if let Some(error) = &report.desired_error {
+        super::query_exit_code(error)
+    } else if report.has_unavailable_observation {
+        1
+    } else {
+        0
+    })
+}
+
+fn task_actual(actual: TaskActual) -> String {
+    match actual {
+        TaskActual::Satisfied => "satisfied".into(),
+        TaskActual::Unsatisfied => "unsatisfied".into(),
+        TaskActual::Unobserved => "unobserved".into(),
+        TaskActual::InspectionError(error) => format!("inspection_error: {error:?}"),
+    }
 }
 
 fn unavailable_status_category(
@@ -747,6 +916,11 @@ pub(super) fn query_error(error: &QueryError) -> String {
         QueryError::Configuration(error) => format!("invalid environment configuration: {error}"),
         QueryError::Resolution(error) => error.to_string(),
         QueryError::State(error) => error.to_string(),
+        QueryError::TaskState(error) => error.to_string(),
+        QueryError::TaskRequest(error) => error.to_string(),
+        QueryError::TaskOperationActive(operation_id) => {
+            format!("task operation {operation_id} needs recovery or manual resolution")
+        }
         QueryError::Inspection(error) => error.to_string(),
         QueryError::DirectoryLinkPlanningNotImplemented { resource_id } => {
             format!("directory-link planning is not implemented for {resource_id}")
@@ -791,6 +965,32 @@ pub(super) fn config_get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_status_reports_unobserved_without_claiming_ownership() {
+        let report = TaskInspectionReport {
+            root_profile: Some(crate::domain::ids::ProfileId::parse("base").unwrap()),
+            desired_error: None,
+            file_resources: Vec::new(),
+            task_resources: vec![crate::application::queries::TaskStatusResource {
+                resource_id: crate::domain::ids::FullyQualifiedResourceId::parse("base/job")
+                    .unwrap(),
+                desired: true,
+                known: false,
+                definitions_match: None,
+                desired_actual: Some(TaskActual::Unobserved),
+                known_actual: None,
+            }],
+            active_operation: None,
+            has_unavailable_observation: true,
+        };
+        let mut output = Vec::new();
+        assert_eq!(task_inspection(&mut output, &report, false).unwrap(), 1);
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("base/job: desired-to-known: desired_only"));
+        assert!(output.contains("task desired-to-actual: desired_target_observation: unobserved"));
+        assert!(!output.contains("owned"));
+    }
     use crate::{
         application::queries::StatusResource,
         domain::{
@@ -801,6 +1001,50 @@ mod tests {
             paths::ResolvedPath,
         },
     };
+
+    #[test]
+    fn task_status_groups_file_task_type_conflict_by_identity() {
+        let id = FullyQualifiedResourceId::parse("base/job").unwrap();
+        let target =
+            ResolvedPath::new(std::env::temp_dir().join("loadout-render-type-conflict")).unwrap();
+        let desired = ResolvedFileLink::new(
+            id.clone(),
+            ResolvedPath::new(std::env::temp_dir().join("loadout-render-source")).unwrap(),
+            target.clone(),
+        )
+        .unwrap();
+        let report = TaskInspectionReport {
+            root_profile: Some(crate::domain::ids::ProfileId::parse("base").unwrap()),
+            desired_error: None,
+            file_resources: vec![StatusResource {
+                resource_id: id.clone(),
+                desired: Some(desired.into()),
+                known: None,
+                actual: StatusActual::Available(
+                    ActualFileLink::new(target, TargetObservation::Missing)
+                        .unwrap()
+                        .into(),
+                ),
+            }],
+            task_resources: vec![crate::application::queries::TaskStatusResource {
+                resource_id: id,
+                desired: false,
+                known: true,
+                definitions_match: None,
+                desired_actual: None,
+                known_actual: Some(TaskActual::Satisfied),
+            }],
+            active_operation: None,
+            has_unavailable_observation: false,
+        };
+        let mut output = Vec::new();
+        assert_eq!(task_inspection(&mut output, &report, false).unwrap(), 0);
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches("base/job: desired-to-known").count(), 1);
+        assert!(output.contains("file/task type conflict"));
+        assert!(output.contains("file desired-to-actual"));
+        assert!(output.contains("task known-to-actual"));
+    }
 
     #[test]
     fn ordering_proof_failure_renders_without_unsupported_noop() {

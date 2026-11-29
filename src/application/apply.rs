@@ -1068,7 +1068,7 @@ fn classify_execution<E>(
     }
 }
 
-fn classify_resource_execution_error(
+pub(super) fn classify_resource_execution_error(
     home_directory: &std::path::Path,
     recorded: &RecordedAction,
     error: &super::dispatch::ResourceExecutionError,
@@ -1131,7 +1131,7 @@ fn recovery_decision_as_execution_classification(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExecutionClassification {
+pub(super) enum ExecutionClassification {
     Succeeded,
     Failed,
     Uncertain,
@@ -1726,13 +1726,13 @@ fn reconcile_active_operation_with_retained_token_capability_for_test(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecoveryDecision {
+pub(super) enum RecoveryDecision {
     Succeeded,
     Failed,
     Uncertain,
 }
 
-fn recovery_decision(
+pub(super) fn recovery_decision(
     inspector: &FileLinkInspector,
     action: &RecordedAction,
 ) -> Result<RecoveryDecision, TargetInspectionError> {
@@ -2037,7 +2037,7 @@ fn safely_observed_different(
     }
 }
 
-fn condition_holds(
+pub(super) fn condition_holds(
     inspector: &FileLinkInspector,
     condition: &TargetCondition,
 ) -> Result<bool, TargetInspectionError> {
@@ -7307,6 +7307,89 @@ mod tests {
                 .get(&FullyQualifiedResourceId::parse("base/git-config-renamed").unwrap())
                 .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_recovery_keeps_skipped_successor_after_uncertain_remove_succeeds() {
+        use crate::domain::known::KnownFileLink;
+        use crate::state::operation::SkipReason;
+        let workspace = TestWorkspace::new();
+        workspace.write("store/git/config", "source");
+        let source = workspace.path("store/git/config");
+        let targets = [workspace.path("home/first"), workspace.path("home/second")];
+        let resolved = targets
+            .iter()
+            .zip(["base/first", "base/second"])
+            .map(|(target, id)| {
+                crate::domain::file_link::ResolvedFileLink::new(
+                    FullyQualifiedResourceId::parse(id).unwrap(),
+                    ResolvedPath::new(&source).unwrap(),
+                    ResolvedPath::new(target).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let repository = workspace.repository();
+        let mut locked = repository.acquire_exclusive().unwrap();
+        let hash = desired_hash(workspace.stale_input().desired()).unwrap();
+        let creates = resolved
+            .iter()
+            .map(|resource| PlannedAction::create_link(resource.clone()).into())
+            .collect::<Vec<_>>();
+        let ids = locked
+            .begin_resource_actions(hash.clone(), &creates)
+            .unwrap();
+        for (id, target) in ids.iter().zip(&targets) {
+            locked.mark_running(id).unwrap();
+            std::os::unix::fs::symlink(source.as_path(), target.as_path()).unwrap();
+            locked.commit_succeeded(id).unwrap();
+        }
+        locked.close_finished_operation().unwrap();
+
+        let removes = resolved
+            .iter()
+            .map(|resource| {
+                PlannedAction::remove_link(KnownFileLink::from_resolved(resource)).into()
+            })
+            .collect::<Vec<_>>();
+        let ids = locked.begin_resource_actions(hash, &removes).unwrap();
+        let (first, second) = (&ids[0], &ids[1]);
+        locked.mark_running(first).unwrap();
+        locked
+            .mark_without_known(first, ActionStatus::Uncertain)
+            .unwrap();
+        locked
+            .mark_skipped(
+                second,
+                SkipReason::GlobalAbort {
+                    initiating_action_id: first.clone(),
+                },
+            )
+            .unwrap();
+        drop(locked);
+        fs::remove_file(targets[0].as_path()).unwrap();
+
+        let mut locked = repository.acquire_exclusive().unwrap();
+        assert!(
+            !reconcile_active_operation(&mut locked, workspace.path("home").as_path()).unwrap()
+        );
+        assert!(locked.state().active_operation().is_none());
+        assert!(
+            locked
+                .state()
+                .known()
+                .get(resolved[0].resource_id())
+                .is_none()
+        );
+        assert!(
+            locked
+                .state()
+                .known()
+                .get(resolved[1].resource_id())
+                .is_some()
+        );
+        assert!(targets[1].as_path().is_symlink());
     }
 
     #[cfg(unix)]

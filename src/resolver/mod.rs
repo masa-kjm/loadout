@@ -47,6 +47,7 @@ pub(crate) struct ResolvedApplyInput {
     verified_directory_sources:
         BTreeMap<FullyQualifiedResourceId, crate::inspection::source::VerifiedDirectorySource>,
     verified_task_sources: BTreeMap<FullyQualifiedResourceId, Vec<TaskSourceProof>>,
+    task_artifact_exclusions: Vec<ResolvedPath>,
 }
 
 impl ResolvedApplyInput {
@@ -75,6 +76,18 @@ impl ResolvedApplyInput {
         &self.verified_task_sources
     }
 
+    pub(crate) fn task_artifact_exclusions(&self) -> impl Iterator<Item = &Path> {
+        self.task_artifact_exclusions
+            .iter()
+            .map(ResolvedPath::as_path)
+            .chain(
+                self.desired
+                    .variants()
+                    .iter()
+                    .filter_map(|resource| resource.target_path().map(ResolvedPath::as_path)),
+            )
+    }
+
     fn into_desired(self) -> ResolvedDesired {
         self.desired
     }
@@ -90,6 +103,7 @@ impl ResolvedApplyInput {
             verified_sources,
             verified_directory_sources: BTreeMap::new(),
             verified_task_sources: BTreeMap::new(),
+            task_artifact_exclusions: Vec::new(),
         }
     }
 }
@@ -149,6 +163,7 @@ pub(crate) struct DeclaredProfile {
     id: ProfileId,
     includes: Vec<String>,
     resources: Vec<DeclaredFileLink>,
+    task_ids: Vec<ResourceId>,
 }
 
 impl DeclaredProfile {
@@ -160,6 +175,10 @@ impl DeclaredProfile {
     /// Included profile IDs in declaration order.
     pub(crate) fn includes(&self) -> &[String] {
         &self.includes
+    }
+
+    pub(crate) fn task_ids(&self) -> &[ResourceId] {
+        &self.task_ids
     }
 
     /// File-link declarations in resource-ID order.
@@ -262,7 +281,7 @@ pub(crate) fn declared_profiles(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
 ) -> Result<Vec<DeclaredProfile>, ResolverError> {
-    discover_profiles(context, environment)?
+    discover_profiles_impl(context, environment, true)?
         .into_values()
         .map(|profile| {
             let resources = profile
@@ -322,6 +341,16 @@ pub(crate) fn declared_profiles(
                     .map(|include| include.id().to_owned())
                     .collect(),
                 resources,
+                task_ids: profile
+                    .declaration
+                    .task_resources()
+                    .map(|(id, _)| ResourceId::parse(id.to_owned()))
+                    .collect::<Result<_, _>>()
+                    .map_err(|source| ResolverError::InvalidIdentifier {
+                        role: "task resource ID",
+                        value: profile.declaration.id().to_owned(),
+                        source,
+                    })?,
             })
         })
         .collect()
@@ -601,8 +630,25 @@ pub(crate) fn resolve(
     environment: &EnvironmentConfig,
     selected_root_profile: Option<&str>,
 ) -> Result<ResolvedDesired, ResolverError> {
-    let (root_profile, resources, tasks, orchestration, _) =
-        resolve_resource_inputs(context, environment, selected_root_profile, false)?;
+    resolve_desired_input(context, environment, selected_root_profile, false)
+}
+
+pub(crate) fn resolve_for_inspection(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root_profile: Option<&str>,
+) -> Result<ResolvedDesired, ResolverError> {
+    resolve_desired_input(context, environment, selected_root_profile, true)
+}
+
+fn resolve_desired_input(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root_profile: Option<&str>,
+    include_tasks: bool,
+) -> Result<ResolvedDesired, ResolverError> {
+    let (root_profile, resources, tasks, orchestration, _, _) =
+        resolve_resource_inputs(context, environment, selected_root_profile, include_tasks)?;
     let mut resources = resources
         .into_iter()
         .map(resolve_resource_for_desired)
@@ -621,8 +667,23 @@ pub(crate) fn resolve_for_apply(
     environment: &EnvironmentConfig,
     selected_root_profile: Option<&str>,
 ) -> Result<ResolvedApplyInput, ResolverError> {
-    let (root_profile, resources, tasks, orchestration, checked_instances) =
-        resolve_resource_inputs(context, environment, selected_root_profile, false)?;
+    resolve_for_apply_impl(context, environment, selected_root_profile, false)
+}
+
+fn resolve_for_apply_impl(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root_profile: Option<&str>,
+    allow_tasks: bool,
+) -> Result<ResolvedApplyInput, ResolverError> {
+    let (
+        root_profile,
+        resources,
+        tasks,
+        orchestration,
+        checked_instances,
+        task_artifact_exclusions,
+    ) = resolve_resource_inputs(context, environment, selected_root_profile, allow_tasks)?;
     let mut resolved_resources = Vec::new();
     let mut verified_sources = BTreeMap::new();
     let mut verified_directory_sources = BTreeMap::new();
@@ -689,6 +750,7 @@ pub(crate) fn resolve_for_apply(
         verified_sources,
         verified_directory_sources,
         verified_task_sources,
+        task_artifact_exclusions,
     })
 }
 
@@ -699,27 +761,7 @@ pub(crate) fn resolve_with_tasks(
     environment: &EnvironmentConfig,
     selected_root_profile: Option<&str>,
 ) -> Result<ResolvedApplyInput, ResolverError> {
-    let (root_profile, resources, tasks, orchestration, checked_instances) =
-        resolve_resource_inputs(context, environment, selected_root_profile, true)?;
-    let mut resolved_resources = resources
-        .into_iter()
-        .map(resolve_resource_for_desired)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut verified_task_sources = BTreeMap::new();
-    for task in tasks {
-        verified_task_sources.insert(task.resource.resource_id().clone(), task.proofs);
-        resolved_resources.push(task.resource.into());
-    }
-    let desired = ResolvedDesired::new(root_profile, resolved_resources)
-        .map(|desired| desired.with_orchestration(orchestration))
-        .map_err(ResolverError::InvalidDesired)?;
-    Ok(ResolvedApplyInput {
-        desired,
-        checked_instances,
-        verified_sources: BTreeMap::new(),
-        verified_directory_sources: BTreeMap::new(),
-        verified_task_sources,
-    })
+    resolve_for_apply_impl(context, environment, selected_root_profile, true)
 }
 
 struct ResolvedResourceInput {
@@ -787,6 +829,7 @@ type ResolvedResourceInputs = (
     Vec<ResolvedTaskInput>,
     ResolvedOrchestration,
     Vec<String>,
+    Vec<ResolvedPath>,
 );
 
 fn resolve_resource_inputs(
@@ -917,12 +960,25 @@ fn resolve_resource_inputs(
             )?);
         }
     }
+    let task_artifact_exclusions = stores
+        .values()
+        .map(|store| store.root.as_path().clone())
+        .chain(std::iter::once(context.state_directory.clone()))
+        .chain(
+            context
+                .runtime_config_path
+                .as_path()
+                .parent()
+                .and_then(|parent| ResolvedPath::new(parent).ok()),
+        )
+        .collect();
     Ok((
         root_profile,
         resources,
         task_resources,
         orchestration,
         checked_instances,
+        task_artifact_exclusions,
     ))
 }
 

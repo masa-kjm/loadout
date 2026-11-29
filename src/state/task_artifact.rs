@@ -186,6 +186,66 @@ pub(crate) fn publish_task_artifact(
     result
 }
 
+/// Owns a temporary bundle root outside the state repository.
+pub(crate) struct DisposableTaskArtifacts {
+    path: PathBuf,
+    identity: fs::Metadata,
+}
+
+impl DisposableTaskArtifacts {
+    pub(crate) fn new<'a>(
+        excluded: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<Self, TaskArtifactError> {
+        let temporary = std::env::temp_dir();
+        let parent = fs::canonicalize(&temporary).map_err(|error| io_error(&temporary, error))?;
+        if excluded.into_iter().any(|root| {
+            parent.starts_with(root)
+                || (fs::symlink_metadata(root).is_ok_and(|metadata| {
+                    metadata.is_dir() && !is_link_or_reparse_point(&metadata)
+                }) && fs::canonicalize(root).is_ok_and(|physical| parent.starts_with(physical)))
+        }) {
+            return Err(invalid("temporary directory overlaps a managed path"));
+        }
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        for _ in 0..128 {
+            let path = unique_temporary(&parent)?;
+            match builder.create(&path) {
+                Ok(()) => {
+                    let identity =
+                        fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
+                    return Ok(Self { path, identity });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(io_error(&path, error)),
+            }
+        }
+        Err(invalid("cannot create disposable task artifact directory"))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DisposableTaskArtifacts {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path).is_ok_and(|current| {
+            current.is_dir()
+                && !is_link_or_reparse_point(&current)
+                && same_file_identity(&self.identity, &current)
+        }) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 /// The caller supplies a newly created disposable directory outside managed state and target trees.
 pub(crate) fn build_disposable_observe_artifact(
     disposable_directory: &Path,

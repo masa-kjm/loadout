@@ -10,6 +10,7 @@ mod application;
 
 mod domain;
 mod schema_generation;
+mod strict_json;
 
 #[allow(dead_code)]
 mod executor;

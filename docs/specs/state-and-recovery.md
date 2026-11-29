@@ -139,7 +139,7 @@ Each action status is one of:
 | `resolved` | A task action was closed by explicit manual resolution, not automatic success. |
 
 `pending`, `running`, and `uncertain` are not successful states.
-Only a task action may be `resolved`. It does not satisfy a successor's success premise. [Tasks](task.md#manual-resolution) defines the atomic audit, skip, Known, and topology update. The normal reader validates current Known and unresolved active-action materials, and the structure and cross-references of all audit records. A `resolved` action retained in an active operation and its matching audit snapshot are historical: only their recorded missing old observe and physically missing artifact may be tolerated under that audit, when no current Known or unresolved action requires them. Present corrupt bundles remain invalid. The dedicated resolution reader's narrow exception also covers the same resource's current Known when it has the identical missing old observe or artifact reference, as defined by [Tasks](task.md#manual-resolution).
+Only a task action may be `resolved`. It does not satisfy a successor's success premise. [Tasks](task.md#manual-resolution) defines the atomic audit, skip, Known, and topology update. Each audit retains the complete operation immediately before and after resolution and the applied topology before resolution. The normal reader validates current Known and unresolved active-action materials, then replays each audit against its retained graph, action facts, prior topology, and skip transition even after the operation closes. A `resolved` action retained in an active operation and its matching audit snapshot are historical: only their recorded missing old observe and physically missing artifact may be tolerated under that audit, when no current Known or unresolved action requires them. Present corrupt bundles remain invalid. The dedicated resolution reader's narrow exception also covers the same resource's current Known when it has the identical missing old observe or artifact reference, as defined by [Tasks](task.md#manual-resolution).
 
 For `replace_link`, `remove_link`, and link `replace_ownership`, the precondition records the old expected link target.
 For `replace_link`, and for link `replace_ownership` whose resolved link targets differ, the record also contains its unique action-local temporary sibling path and expected link target.
@@ -323,7 +323,7 @@ Recovery classifies an active operation from its recorded graph, predicates, aut
 Every non-dry-run apply MUST acquire an exclusive operating-system lock associated with `state.lock` before it reads state for execution.
 It holds the lock until it has closed or retained the active operation record after the apply attempt.
 
-If the lock cannot be acquired, apply MUST fail without inspecting a managed target, recording progress, or mutating a target.
+If the lock cannot be acquired, apply MUST fail without inspecting a managed target, launching a task observe, recording progress, or mutating a target.
 The lock implementation must not rely on a stale-file heuristic.
 Process termination releases the operating-system lock according to platform semantics.
 
@@ -431,6 +431,8 @@ For a copy `replace_ownership` action with changed bytes, recovery instead uses 
 Any other observation follows the normal recorded-precondition and post-condition classification.
 
 After every action has a final status of `succeeded`, `failed`, `skipped`, or task-only `resolved`, the repository removes `active_operation` in a final atomic commit.
+An action already marked `skipped` retains its recorded reason when recovery later proves the initiating file action succeeded. A file action named as the skip initiator must precede the skipped action in the recorded schedule. Recovery does not restart the skipped action.
+
 If any action is `uncertain`, the repository retains the operation record and apply returns a blocking diagnostic without creating a new plan.
 An active operation containing `uncertain` is a global barrier: it prevents every fresh plan and every new planned target mutation, including work for resources not named by the uncertain action.
 Read-only inspection may report the active operation but MUST NOT reconcile it or use it to permit a partial apply.

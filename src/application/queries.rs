@@ -3,15 +3,28 @@
 use std::{fs, io};
 
 use crate::declaration::environment_config::{EnvironmentConfig, EnvironmentConfigError};
+use crate::declaration::runtime_config::TaskObserveApproval;
 use crate::domain::actual::ActualResource;
 use crate::domain::desired::{ResolvedDesired, ResolvedResource, ResolvedResourceOrchestration};
+use crate::domain::hashes::{DefinitionHash, task_definition_hash, task_observe_hash};
 use crate::domain::ids::{FullyQualifiedResourceId, ProfileId};
 use crate::domain::known::KnownResource;
+use crate::domain::known::KnownState;
 use crate::domain::plan::Plan;
+use crate::domain::task::{
+    KnownTask, TaskActual, TaskActualState, TaskInspectionError, TaskObservationSource, TaskRemoval,
+};
 use crate::inspection::file_link::{FileLinkInspector, TargetInspectionError};
+use crate::inspection::task as task_inspection;
+use crate::inspection::task_approval::ApprovalSet;
 use crate::resolver::{self, ResolvedApplyInput, ResolverContext, ResolverError};
 use crate::state::operation::OperationRecord;
 use crate::state::repository::{StateRepository, StateRepositoryError};
+use crate::state::task_artifact::verify_task_artifact;
+use crate::state::task_document::{TaskDocumentError, TaskOperationDocument, TaskStateDocument};
+use crate::state::task_record::{
+    TaskActionKindRecord, TaskActionStatusRecord, TaskArtifactManifestRecord, TaskRemovalRecord,
+};
 
 /// Selected control paths and an optional root; declarations remain unread.
 pub(crate) struct DeclarationRequest {
@@ -72,6 +85,7 @@ pub(crate) struct DesiredResourcesReport {
 #[derive(Debug)]
 pub(crate) struct KnownResourcesReport {
     pub(crate) resources: Vec<KnownResource>,
+    pub(crate) tasks: Vec<(String, crate::state::task_record::TaskKnownMember)>,
 }
 
 /// A status report that keeps Desired/Known association separate from Actual observation.
@@ -81,6 +95,27 @@ pub(crate) struct StatusReport {
     pub(crate) desired: StatusDesired,
     pub(crate) has_unavailable_observation: bool,
     pub(crate) inspection_initialization_error: Option<TargetInspectionError>,
+}
+
+/// Read-only task-capable report; file and task observations remain independent.
+#[derive(Debug)]
+pub(crate) struct TaskInspectionReport {
+    pub(crate) root_profile: Option<ProfileId>,
+    pub(crate) desired_error: Option<QueryError>,
+    pub(crate) file_resources: Vec<StatusResource>,
+    pub(crate) task_resources: Vec<TaskStatusResource>,
+    pub(crate) active_operation: Option<TaskOperationDocument>,
+    pub(crate) has_unavailable_observation: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct TaskStatusResource {
+    pub(crate) resource_id: FullyQualifiedResourceId,
+    pub(crate) desired: bool,
+    pub(crate) known: bool,
+    pub(crate) definitions_match: Option<bool>,
+    pub(crate) desired_actual: Option<TaskActual>,
+    pub(crate) known_actual: Option<TaskActual>,
 }
 
 /// The declaration portion of a status report.
@@ -187,11 +222,319 @@ pub(crate) enum QueryError {
     Configuration(EnvironmentConfigError),
     Resolution(ResolverError),
     State(StateRepositoryError),
+    TaskState(TaskDocumentError),
+    TaskRequest(TaskObserveRequestError),
+    TaskOperationActive(String),
     Inspection(TargetInspectionError),
     DirectoryLinkPlanningNotImplemented {
         resource_id: FullyQualifiedResourceId,
     },
     ConfigField(String),
+}
+
+/// Converts validated persisted task effects into the planner's historical facts.
+#[allow(dead_code)]
+pub(crate) fn planner_known_tasks(
+    state: &TaskStateDocument,
+    state_directory: &std::path::Path,
+) -> Result<Vec<KnownTask>, TaskDocumentError> {
+    state
+        .task_known_entries()
+        .map(|(raw_id, member)| {
+            let id = FullyQualifiedResourceId::parse(raw_id)
+                .map_err(|_| TaskDocumentError::Invalid("invalid task Known ID"))?;
+            let definition_hash = DefinitionHash::parse(&member.definition_hash)
+                .map_err(|_| TaskDocumentError::Invalid("invalid task definition hash"))?;
+            let artifact = verify_task_artifact(state_directory, &id, &member.effect.artifact)
+                .map_err(|_| TaskDocumentError::Invalid("invalid task Known artifact"))?;
+            let manifest: TaskArtifactManifestRecord =
+                serde_json::from_value(artifact.manifest().clone())
+                    .map_err(|_| TaskDocumentError::Invalid("invalid task Known manifest"))?;
+            let observe = member
+                .effect
+                .observe
+                .as_ref()
+                .ok_or(TaskDocumentError::Invalid(
+                    "current task Known lacks observe",
+                ))?;
+            let removal = match manifest.removal {
+                TaskRemovalRecord::Persistent => TaskRemoval::Persistent,
+                TaskRemovalRecord::Remove { execution } => TaskRemoval::Remove {
+                    execution: Box::new(crate::application::task::domain_execution(&execution)),
+                },
+            };
+            Ok(KnownTask {
+                resource_id: id,
+                definition_hash,
+                effect_key: member.effect.effect_key.clone(),
+                observe: crate::application::task::domain_execution(observe),
+                removal,
+            })
+        })
+        .collect()
+}
+
+/// Keeps existing file-only command contracts while routing task state and declarations together.
+pub(crate) fn task_command_required(request: &DeclarationRequest) -> bool {
+    matches!(
+        validate_current_profile_schemas(request),
+        Err(QueryError::Resolution(ResolverError::TaskNotEnabled { .. }))
+    ) || task_state_present(request.context.state_directory())
+}
+
+pub(crate) fn task_state_present(state_directory: &crate::domain::paths::ResolvedPath) -> bool {
+    task_state_for_queries(&StateRepository::new(state_directory.clone())).is_some()
+}
+
+fn task_state_for_queries(repository: &StateRepository) -> Option<TaskStateDocument> {
+    TaskStateDocument::load(repository.state_directory())
+        .ok()
+        .filter(TaskStateDocument::contains_task_history)
+}
+
+pub(crate) struct PreparedTaskApply {
+    pub(crate) resolved: ResolvedApplyInput,
+    pub(crate) required: Vec<TaskObserveRequest>,
+}
+
+pub(crate) fn prepare_task_apply(
+    request: &DeclarationRequest,
+    state: &TaskStateDocument,
+) -> Result<PreparedTaskApply, QueryError> {
+    let environment = load_environment(&request.context)?;
+    let resolved =
+        resolver::resolve_with_tasks(&request.context, &environment, request.root.as_deref())
+            .map_err(QueryError::Resolution)?;
+    if state.operation().is_none() {
+        let known = state.file_known().map_err(QueryError::TaskState)?;
+        let known_tasks = planner_known_tasks(state, request.context.state_directory().as_path())
+            .map_err(QueryError::TaskState)?;
+        if !crate::planner::task::validate_task_identities(resolved.desired(), &known, &known_tasks)
+            .is_empty()
+        {
+            return Ok(PreparedTaskApply {
+                resolved,
+                required: Vec::new(),
+            });
+        }
+    }
+    let environment_config = request
+        .context
+        .environment_config_path()
+        .as_path()
+        .to_str()
+        .ok_or(QueryError::TaskState(TaskDocumentError::Invalid(
+            "task environment configuration path is not UTF-8",
+        )))?;
+    let required = required_task_observes(Some(resolved.desired()), state, environment_config)
+        .map_err(QueryError::TaskRequest)?;
+    Ok(PreparedTaskApply { resolved, required })
+}
+
+/// Plans with task and file observations from one validated state snapshot.
+#[allow(dead_code)]
+pub(crate) fn plan_task_request(
+    request: &DeclarationRequest,
+    approvals: &ApprovalSet,
+) -> Result<PlanReport, QueryError> {
+    let environment = load_environment(&request.context)?;
+    let resolved =
+        resolver::resolve_with_tasks(&request.context, &environment, request.root.as_deref())
+            .map_err(QueryError::Resolution)?;
+    let state = TaskStateDocument::load(request.context.state_directory())
+        .map_err(QueryError::TaskState)?;
+    let plan = plan_task_with_state(&resolved, &state, &request.context, approvals)?;
+    let desired = resolved.desired();
+    Ok(PlanReport {
+        profile: desired.root_profile().clone(),
+        resources: desired.orchestration().resources().to_vec(),
+        plan,
+    })
+}
+
+/// Replans from a caller-held validated state snapshot before mixed preflight.
+#[allow(dead_code)]
+pub(crate) fn plan_task_with_state(
+    resolved: &ResolvedApplyInput,
+    state: &TaskStateDocument,
+    context: &ResolverContext,
+    approvals: &ApprovalSet,
+) -> Result<Plan, QueryError> {
+    if let Some(operation) = state.operation() {
+        return Err(QueryError::TaskOperationActive(operation.id().to_owned()));
+    }
+    let known = state.file_known().map_err(QueryError::TaskState)?;
+    let known_tasks = planner_known_tasks(state, context.state_directory().as_path())
+        .map_err(QueryError::TaskState)?;
+    let desired = resolved.desired();
+    plan_with_task_facts(
+        desired,
+        &known,
+        &known_tasks,
+        context.home_directory().as_path(),
+        || {
+            observe_task_actual(
+                desired,
+                state,
+                resolved,
+                context.environment_config_path().as_path(),
+                context.state_directory().as_path(),
+                approvals,
+            )
+        },
+    )
+}
+
+/// Prepares the complete prompt set for a task plan without launching observe or taking a lock.
+#[allow(dead_code)]
+pub(crate) fn prepare_task_plan_request(
+    request: &DeclarationRequest,
+) -> Result<Vec<TaskObserveRequest>, QueryError> {
+    let environment = load_environment(&request.context)?;
+    let resolved =
+        resolver::resolve_with_tasks(&request.context, &environment, request.root.as_deref())
+            .map_err(QueryError::Resolution)?;
+    let state = TaskStateDocument::load(request.context.state_directory())
+        .map_err(QueryError::TaskState)?;
+    if let Some(operation) = state.operation() {
+        return Err(QueryError::TaskOperationActive(operation.id().to_owned()));
+    }
+    let known = state.file_known().map_err(QueryError::TaskState)?;
+    let known_tasks = planner_known_tasks(&state, request.context.state_directory().as_path())
+        .map_err(QueryError::TaskState)?;
+    if !crate::planner::task::validate_task_identities(resolved.desired(), &known, &known_tasks)
+        .is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let environment_config = request
+        .context
+        .environment_config_path()
+        .as_path()
+        .to_str()
+        .ok_or(QueryError::TaskState(TaskDocumentError::Invalid(
+            "task environment configuration path is not UTF-8",
+        )))?;
+    required_task_observes(Some(resolved.desired()), &state, environment_config)
+        .map_err(QueryError::TaskRequest)
+}
+
+fn observe_desired_task(
+    task: &crate::domain::task::ResolvedTask,
+    resolved: Option<&ResolvedApplyInput>,
+    allowed: bool,
+    known: &KnownState,
+) -> TaskActual {
+    use crate::domain::task::TaskRun;
+    use crate::state::task_artifact::{DisposableTaskArtifacts, build_disposable_observe_artifact};
+
+    if !allowed {
+        return TaskActual::Unobserved;
+    }
+    if !matches!(task.observe().run, TaskRun::Script(_)) {
+        return task_inspection::observe(task.observe(), true, None).actual;
+    }
+    let unavailable = TaskActual::InspectionError(TaskInspectionError::Unavailable);
+    let Some(resolved) = resolved else {
+        return unavailable;
+    };
+    let Some(proofs) = resolved.verified_task_sources().get(task.resource_id()) else {
+        return unavailable;
+    };
+    let excluded = resolved.task_artifact_exclusions().chain(
+        known
+            .resources()
+            .map(|resource| resource.target_path().as_path()),
+    );
+    let Ok(disposable) = DisposableTaskArtifacts::new(excluded) else {
+        return unavailable;
+    };
+    let Ok(artifact) = build_disposable_observe_artifact(disposable.path(), task, proofs) else {
+        return unavailable;
+    };
+    let root = artifact.root().join("files").join("observe");
+    task_inspection::observe(task.observe(), true, Some(&root)).actual
+}
+
+fn observe_task_actual(
+    desired: &ResolvedDesired,
+    state: &TaskStateDocument,
+    resolved: &ResolvedApplyInput,
+    environment_config: &std::path::Path,
+    state_directory: &std::path::Path,
+    approvals: &ApprovalSet,
+) -> Result<TaskActualState, QueryError> {
+    let environment_config =
+        environment_config
+            .to_str()
+            .ok_or(QueryError::TaskState(TaskDocumentError::Invalid(
+                "task environment configuration path is not UTF-8",
+            )))?;
+    let known = state.file_known().map_err(QueryError::TaskState)?;
+    let mut actual = TaskActualState::default();
+    for resource in desired.variants() {
+        let ResolvedResource::Task(task) = resource else {
+            continue;
+        };
+        let approval = TaskObserveApproval::new(
+            environment_config.to_owned(),
+            task.resource_id().as_str().to_owned(),
+            task_observe_hash(task).as_str().to_owned(),
+        )
+        .map_err(|_| {
+            QueryError::TaskState(TaskDocumentError::Invalid("invalid task approval identity"))
+        })?;
+        let observation = observe_desired_task(
+            task,
+            Some(resolved),
+            approvals.is_allowed(&approval),
+            &known,
+        );
+        actual
+            .insert(
+                task.resource_id().clone(),
+                TaskObservationSource::Desired,
+                observation,
+            )
+            .expect("Desired task identities are unique");
+    }
+    for (raw_id, member) in state.task_known_entries() {
+        let id = FullyQualifiedResourceId::parse(raw_id).map_err(|_| {
+            QueryError::TaskState(TaskDocumentError::Invalid("invalid Known task identity"))
+        })?;
+        if desired.variants().iter().any(|resource| {
+            resource.resource_id() == &id && matches!(resource, ResolvedResource::Task(_))
+        }) {
+            continue;
+        }
+        let approval = TaskObserveApproval::new(
+            member.effect.environment_config.clone(),
+            raw_id.to_owned(),
+            member.effect.observe_hash.clone(),
+        )
+        .map_err(|_| {
+            QueryError::TaskState(TaskDocumentError::Invalid(
+                "invalid old task approval identity",
+            ))
+        })?;
+        let observe = member.effect.observe.as_ref().ok_or(QueryError::TaskState(
+            TaskDocumentError::Invalid("current task Known lacks old observe"),
+        ))?;
+        let artifact = verify_task_artifact(state_directory, &id, &member.effect.artifact)
+            .map_err(|_| {
+                QueryError::TaskState(TaskDocumentError::Invalid("invalid old task artifact"))
+            })?;
+        let root = artifact.root().join("files").join("observe");
+        let observation = task_inspection::observe(
+            &crate::application::task::domain_execution(observe),
+            approvals.is_allowed(&approval),
+            Some(&root),
+        );
+        actual
+            .insert(id, TaskObservationSource::Old, observation.actual)
+            .expect("Known task identities are unique");
+    }
+    Ok(actual)
 }
 
 fn load_environment(context: &ResolverContext) -> Result<EnvironmentConfig, QueryError> {
@@ -326,7 +669,10 @@ pub(crate) fn profile(
 pub(crate) fn desired_resources(
     request: &DeclarationRequest,
 ) -> Result<DesiredResourcesReport, QueryError> {
-    let desired = resolve_desired(request)?;
+    let environment = load_environment(&request.context)?;
+    let desired =
+        resolver::resolve_for_inspection(&request.context, &environment, request.root.as_deref())
+            .map_err(QueryError::Resolution)?;
     Ok(DesiredResourcesReport {
         root_profile: desired.root_profile().clone(),
         resources: desired.variants().to_vec(),
@@ -338,9 +684,24 @@ pub(crate) fn desired_resources(
 pub(crate) fn known_resources(
     repository: &StateRepository,
 ) -> Result<KnownResourcesReport, QueryError> {
+    if let Some(state) = task_state_for_queries(repository) {
+        return Ok(KnownResourcesReport {
+            resources: state
+                .file_known()
+                .map_err(QueryError::TaskState)?
+                .variants()
+                .cloned()
+                .collect(),
+            tasks: state
+                .task_known_entries()
+                .map(|(id, record)| (id.to_owned(), record.clone()))
+                .collect(),
+        });
+    }
     let state = repository.load().map_err(QueryError::State)?;
     Ok(KnownResourcesReport {
         resources: state.known().variants().cloned().collect(),
+        tasks: Vec::new(),
     })
 }
 
@@ -350,6 +711,323 @@ pub(crate) fn status(
     repository: &StateRepository,
 ) -> Result<StatusReport, QueryError> {
     status_with_inspector(request, repository, FileLinkInspector::new)
+}
+
+/// Reports task and file observations without planning, locking, or recovery.
+#[allow(dead_code)]
+pub(crate) fn task_status(
+    request: &DeclarationRequest,
+    approvals: &ApprovalSet,
+) -> Result<TaskInspectionReport, QueryError> {
+    let state = TaskStateDocument::load(request.context.state_directory())
+        .map_err(QueryError::TaskState)?;
+    let active_operation = state.operation().cloned();
+    let environment = match load_environment(&request.context) {
+        Ok(environment) => environment,
+        Err(error) => return Ok(unavailable_task_report(active_operation, error)),
+    };
+    let resolved =
+        match resolver::resolve_with_tasks(&request.context, &environment, request.root.as_deref())
+        {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                return Ok(unavailable_task_report(
+                    active_operation,
+                    QueryError::Resolution(error),
+                ));
+            }
+        };
+    let desired = resolved.desired();
+    let known = state.file_known().map_err(QueryError::TaskState)?;
+    let (file_resources, mut unavailable) = task_file_status_resources(
+        Some(desired),
+        &known,
+        request.context.home_directory().as_path(),
+    );
+    let environment_config = request
+        .context
+        .environment_config_path()
+        .as_path()
+        .to_str()
+        .ok_or(QueryError::TaskState(TaskDocumentError::Invalid(
+            "task environment configuration path is not UTF-8",
+        )))?;
+    let task_resources = task_status_resources(
+        Some(desired),
+        &state,
+        &known,
+        Some(&resolved),
+        environment_config,
+        request.context.state_directory().as_path(),
+        approvals,
+    );
+    unavailable |= task_resources.iter().any(|resource| {
+        [resource.desired_actual, resource.known_actual]
+            .into_iter()
+            .flatten()
+            .any(|actual| !matches!(actual, TaskActual::Satisfied | TaskActual::Unsatisfied))
+    });
+    Ok(TaskInspectionReport {
+        root_profile: Some(desired.root_profile().clone()),
+        desired_error: None,
+        file_resources,
+        task_resources,
+        active_operation,
+        has_unavailable_observation: unavailable,
+    })
+}
+
+/// Lists task status permissions only after the normal state reader accepts the snapshot.
+#[allow(dead_code)]
+pub(crate) fn prepare_task_status_request(
+    request: &DeclarationRequest,
+) -> Result<Vec<TaskObserveRequest>, QueryError> {
+    let state = TaskStateDocument::load(request.context.state_directory())
+        .map_err(QueryError::TaskState)?;
+    let Ok(environment) = load_environment(&request.context) else {
+        return Ok(Vec::new());
+    };
+    let Ok(resolved) =
+        resolver::resolve_with_tasks(&request.context, &environment, request.root.as_deref())
+    else {
+        return Ok(Vec::new());
+    };
+    let environment_config = request
+        .context
+        .environment_config_path()
+        .as_path()
+        .to_str()
+        .ok_or(QueryError::TaskState(TaskDocumentError::Invalid(
+            "task environment configuration path is not UTF-8",
+        )))?;
+    required_task_observes(Some(resolved.desired()), &state, environment_config)
+        .map_err(QueryError::TaskRequest)
+}
+
+/// Reads only state and home; no portable configuration is needed for task diff.
+#[allow(dead_code)]
+pub(crate) fn task_diff(
+    home: &crate::domain::paths::ResolvedPath,
+    state_directory: &crate::domain::paths::ResolvedPath,
+    approvals: &ApprovalSet,
+) -> Result<TaskInspectionReport, QueryError> {
+    let state = TaskStateDocument::load(state_directory).map_err(QueryError::TaskState)?;
+    let known = state.file_known().map_err(QueryError::TaskState)?;
+    let (file_resources, mut unavailable) =
+        task_file_status_resources(None, &known, home.as_path());
+    let task_resources = task_status_resources(
+        None,
+        &state,
+        &known,
+        None,
+        "",
+        state_directory.as_path(),
+        approvals,
+    );
+    unavailable |= task_resources.iter().any(|resource| {
+        resource.known_actual.is_some_and(|actual| {
+            !matches!(actual, TaskActual::Satisfied | TaskActual::Unsatisfied)
+        })
+    });
+    Ok(TaskInspectionReport {
+        root_profile: None,
+        desired_error: None,
+        file_resources,
+        task_resources,
+        active_operation: state.operation().cloned(),
+        has_unavailable_observation: unavailable,
+    })
+}
+
+/// Diff approval discovery has no portable declaration dependency.
+#[allow(dead_code)]
+pub(crate) fn prepare_task_diff_request(
+    state_directory: &crate::domain::paths::ResolvedPath,
+) -> Result<Vec<TaskObserveRequest>, QueryError> {
+    let state = TaskStateDocument::load(state_directory).map_err(QueryError::TaskState)?;
+    required_task_observes(None, &state, "").map_err(QueryError::TaskRequest)
+}
+
+fn unavailable_task_report(
+    active_operation: Option<TaskOperationDocument>,
+    error: QueryError,
+) -> TaskInspectionReport {
+    TaskInspectionReport {
+        root_profile: None,
+        desired_error: Some(error),
+        file_resources: Vec::new(),
+        task_resources: Vec::new(),
+        active_operation,
+        has_unavailable_observation: false,
+    }
+}
+
+fn task_file_status_resources(
+    desired: Option<&ResolvedDesired>,
+    known: &KnownState,
+    home: &std::path::Path,
+) -> (Vec<StatusResource>, bool) {
+    let mut desired_by_id = desired
+        .into_iter()
+        .flat_map(ResolvedDesired::variants)
+        .filter(|resource| !matches!(resource, ResolvedResource::Task(_)))
+        .cloned()
+        .map(|resource| (resource.resource_id().clone(), resource))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut known_by_id = known
+        .variants()
+        .cloned()
+        .map(|resource| (resource.resource_id().clone(), resource))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let ids = desired_by_id
+        .keys()
+        .chain(known_by_id.keys())
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    let inspector = FileLinkInspector::new(home).ok();
+    let mut unavailable = false;
+    let mut resources = Vec::new();
+    for id in ids {
+        let desired_resource = desired_by_id.remove(&id);
+        let known_resource = known_by_id.remove(&id);
+        let actual = match &inspector {
+            Some(inspector) => {
+                let result = match (&known_resource, &desired_resource) {
+                    (Some(KnownResource::FileLink(known)), _) => inspector
+                        .inspect_target_for_expected_link(known.target_path(), known.link_target())
+                        .map(ActualResource::from),
+                    (Some(KnownResource::FileCopy(known)), _) => inspector
+                        .inspect_target_for_expected_copy(
+                            known.target_path(),
+                            known.content_fingerprint(),
+                        )
+                        .map(ActualResource::from),
+                    (Some(KnownResource::DirectoryLink(known)), _) => inspector
+                        .inspect_target_for_expected_directory_link(
+                            known.target_path(),
+                            known.link_target(),
+                        )
+                        .map(ActualResource::from),
+                    (None, Some(ResolvedResource::FileLink(desired))) => inspector
+                        .inspect_target_for_desired_link(
+                            desired.target_path(),
+                            desired.link_target(),
+                        )
+                        .map(ActualResource::from),
+                    (None, Some(ResolvedResource::FileCopy(desired))) => inspector
+                        .inspect_target_for_desired_copy(desired.target_path())
+                        .map(ActualResource::from),
+                    (None, Some(ResolvedResource::DirectoryLink(desired))) => inspector
+                        .inspect_target_for_desired_directory_link(
+                            desired.target_path(),
+                            desired.link_target(),
+                        )
+                        .map(ActualResource::from),
+                    _ => unreachable!("file union contains a resource"),
+                };
+                match result {
+                    Ok(actual) => StatusActual::Available(actual),
+                    Err(error) => {
+                        unavailable = true;
+                        StatusActual::Unavailable(StatusUnavailable::Observation(error))
+                    }
+                }
+            }
+            None => {
+                unavailable = true;
+                StatusActual::Unavailable(StatusUnavailable::InspectorInitialization)
+            }
+        };
+        resources.push(StatusResource {
+            resource_id: id,
+            desired: desired_resource,
+            known: known_resource,
+            actual,
+        });
+    }
+    (resources, unavailable)
+}
+
+fn task_status_resources(
+    desired: Option<&ResolvedDesired>,
+    state: &TaskStateDocument,
+    known: &KnownState,
+    resolved: Option<&ResolvedApplyInput>,
+    environment_config: &str,
+    state_directory: &std::path::Path,
+    approvals: &ApprovalSet,
+) -> Vec<TaskStatusResource> {
+    let desired_tasks = desired
+        .into_iter()
+        .flat_map(ResolvedDesired::variants)
+        .filter_map(|resource| match resource {
+            ResolvedResource::Task(task) => Some((task.resource_id().clone(), task.as_ref())),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let known_tasks = state
+        .task_known_entries()
+        .map(|(id, member)| {
+            (
+                FullyQualifiedResourceId::parse(id).expect("validated task Known ID"),
+                member,
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let ids = desired_tasks
+        .keys()
+        .chain(known_tasks.keys())
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    ids.into_iter()
+        .map(|resource_id| {
+            let desired_task = desired_tasks.get(&resource_id).copied();
+            let known_task = known_tasks.get(&resource_id).copied();
+            let desired_actual = desired_task.map(|task| {
+                let approval = TaskObserveApproval::new(
+                    environment_config.to_owned(),
+                    resource_id.as_str().to_owned(),
+                    task_observe_hash(task).as_str().to_owned(),
+                );
+                let allowed = approval
+                    .as_ref()
+                    .is_ok_and(|approval| approvals.is_allowed(approval));
+                observe_desired_task(task, resolved, allowed, known)
+            });
+            let known_actual = known_task.map(|known| {
+                let approval = TaskObserveApproval::new(
+                    known.effect.environment_config.clone(),
+                    resource_id.as_str().to_owned(),
+                    known.effect.observe_hash.clone(),
+                );
+                let observe = known.effect.observe.as_ref();
+                let artifact =
+                    verify_task_artifact(state_directory, &resource_id, &known.effect.artifact);
+                match (approval, observe, artifact) {
+                    (Ok(approval), Some(observe), Ok(artifact)) => {
+                        let root = artifact.root().join("files").join("observe");
+                        task_inspection::observe(
+                            &crate::application::task::domain_execution(observe),
+                            approvals.is_allowed(&approval),
+                            Some(&root),
+                        )
+                        .actual
+                    }
+                    _ => TaskActual::InspectionError(TaskInspectionError::Unavailable),
+                }
+            });
+            TaskStatusResource {
+                resource_id,
+                desired: desired_task.is_some(),
+                known: known_task.is_some(),
+                definitions_match: desired_task.zip(known_task).map(|(desired, known)| {
+                    task_definition_hash(desired).as_str() == known.definition_hash
+                }),
+                desired_actual,
+                known_actual,
+            }
+        })
+        .collect()
 }
 
 fn status_with_inspector(
@@ -492,6 +1170,40 @@ pub(crate) fn validate(request: &ValidationRequest) -> Result<ValidationReport, 
     })
 }
 
+/// Validates task declarations and source proofs without state or target access.
+#[allow(dead_code)]
+pub(crate) fn validate_with_tasks(
+    request: &ValidationRequest,
+) -> Result<ValidationReport, QueryError> {
+    let environment = load_environment(&request.context)?;
+    let roots = match &request.selection {
+        ValidationSelection::Root(root) => {
+            let resolved =
+                resolver::resolve_with_tasks(&request.context, &environment, root.as_deref())
+                    .map_err(QueryError::Resolution)?;
+            return Ok(ValidationReport {
+                profiles: vec![(resolved.desired().root_profile().clone(), Ok(()))],
+                checked_instances: resolved.checked_instances().to_vec(),
+            });
+        }
+        ValidationSelection::All => resolver::discovered_roots(&request.context, &environment)
+            .map_err(QueryError::Resolution)?,
+    };
+    let profiles = roots
+        .into_iter()
+        .map(|root| {
+            let result =
+                resolver::resolve_with_tasks(&request.context, &environment, Some(root.as_str()))
+                    .map(|_| ());
+            (root, result)
+        })
+        .collect();
+    Ok(ValidationReport {
+        profiles,
+        checked_instances: Vec::new(),
+    })
+}
+
 /// Has no declaration or source dependency and never reconciles operations.
 pub(crate) fn diff(
     home: &crate::domain::paths::ResolvedPath,
@@ -558,6 +1270,142 @@ pub(crate) fn plan_request(request: &DeclarationRequest) -> Result<PlanReport, Q
     })
 }
 
+/// Plans supplied validated task facts after proving identity claims before any observation.
+///
+#[allow(dead_code)]
+pub(crate) fn plan_with_task_facts(
+    desired: &ResolvedDesired,
+    known: &KnownState,
+    known_tasks: &[KnownTask],
+    home: &std::path::Path,
+    observe_tasks: impl FnOnce() -> Result<TaskActualState, QueryError>,
+) -> Result<Plan, QueryError> {
+    let identity_errors =
+        crate::planner::task::validate_task_identities(desired, known, known_tasks);
+    if !identity_errors.is_empty() {
+        return Ok(Plan::new_with_resource_actions([], identity_errors)
+            .expect("task identity rejection contains no actions"));
+    }
+    let task_actual = observe_tasks()?;
+    let inspector = FileLinkInspector::new(home).map_err(QueryError::Inspection)?;
+    let actual = inspector
+        .inspect(desired, known)
+        .map_err(QueryError::Inspection)?;
+    let directory_actual = inspector
+        .inspect_directory_links(desired, known)
+        .map_err(QueryError::Inspection)?;
+    Ok(crate::planner::plan_with_tasks(
+        desired,
+        known,
+        &actual,
+        &directory_actual,
+        known_tasks,
+        &task_actual,
+    ))
+}
+
+/// An owned prompt item assembled before recovering an old task operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TaskObserveRequest {
+    pub(crate) approval: TaskObserveApproval,
+    pub(crate) execution_json: String,
+}
+
+#[derive(Debug)]
+pub(crate) enum TaskObserveRequestError {
+    Invalid(String),
+    Serialize(serde_json::Error),
+}
+
+impl std::fmt::Display for TaskObserveRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(reason) => {
+                write!(formatter, "invalid task observation request: {reason}")
+            }
+            Self::Serialize(error) => write!(formatter, "cannot render task observation: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for TaskObserveRequestError {}
+
+/// Collects Desired, Known, and required old-operation observations without launching them.
+///
+/// A running release may need its old observe during recovery. New planning uses the current
+/// Desired observe for a retained task and the recorded old observe for Known task facts.
+#[allow(dead_code)]
+pub(crate) fn required_task_observes(
+    desired: Option<&ResolvedDesired>,
+    state: &TaskStateDocument,
+    environment_config: &str,
+) -> Result<Vec<TaskObserveRequest>, TaskObserveRequestError> {
+    let mut requests = std::collections::BTreeMap::new();
+    for task in desired
+        .into_iter()
+        .flat_map(ResolvedDesired::variants)
+        .filter_map(|resource| match resource {
+            ResolvedResource::Task(task) => Some(task),
+            _ => None,
+        })
+    {
+        let approval = TaskObserveApproval::new(
+            environment_config.to_owned(),
+            task.resource_id().as_str().to_owned(),
+            task_observe_hash(task).as_str().to_owned(),
+        )
+        .map_err(TaskObserveRequestError::Invalid)?;
+        let execution_json =
+            serde_json::to_string(task.observe()).map_err(TaskObserveRequestError::Serialize)?;
+        requests.insert(approval, execution_json);
+    }
+    for (id, known) in state.task_known_entries() {
+        let approval = TaskObserveApproval::new(
+            known.effect.environment_config.clone(),
+            id.to_owned(),
+            known.effect.observe_hash.clone(),
+        )
+        .map_err(TaskObserveRequestError::Invalid)?;
+        let observe = known.effect.observe.as_ref().ok_or_else(|| {
+            TaskObserveRequestError::Invalid("current Known lacks old observe".into())
+        })?;
+        let execution_json =
+            serde_json::to_string(observe).map_err(TaskObserveRequestError::Serialize)?;
+        requests.insert(approval, execution_json);
+    }
+    if let Some(operation) = state.operation() {
+        for action in operation.task_actions() {
+            if action.kind != TaskActionKindRecord::Release
+                || action.status != TaskActionStatusRecord::Running
+            {
+                continue;
+            }
+            let old = action.old_effect.as_ref().ok_or_else(|| {
+                TaskObserveRequestError::Invalid("running release lacks old observe".into())
+            })?;
+            let approval = TaskObserveApproval::new(
+                old.environment_config.clone(),
+                action.resource_id.clone(),
+                old.observe_hash.clone(),
+            )
+            .map_err(TaskObserveRequestError::Invalid)?;
+            let observe = old.observe.as_ref().ok_or_else(|| {
+                TaskObserveRequestError::Invalid("running release lacks old observe".into())
+            })?;
+            let execution_json =
+                serde_json::to_string(observe).map_err(TaskObserveRequestError::Serialize)?;
+            requests.insert(approval, execution_json);
+        }
+    }
+    Ok(requests
+        .into_iter()
+        .map(|(approval, execution_json)| TaskObserveRequest {
+            approval,
+            execution_json,
+        })
+        .collect())
+}
+
 /// Returns the first resource that requires DirectoryLink lifecycle support.
 pub(crate) fn directory_link_resource_id(
     desired: &ResolvedDesired,
@@ -589,6 +1437,149 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn task_identity_collision_rejects_before_task_or_file_observation() {
+        use crate::domain::task::{
+            ResolvedTask, TaskApply, TaskExecution, TaskProcess, TaskRemoval, TaskRun, TaskStdin,
+        };
+
+        let execution = TaskExecution {
+            run: TaskRun::Process(TaskProcess {
+                executable: "/bin/true".into(),
+                arguments: Vec::new(),
+            }),
+            working_directory: std::env::temp_dir().to_string_lossy().into_owned(),
+            inherit_env: Vec::new(),
+            stdin: TaskStdin::Closed,
+            timeout_seconds: Some(15),
+        };
+        let task = |name: &str| {
+            ResolvedTask::new(
+                FullyQualifiedResourceId::parse(name).unwrap(),
+                Some("same-effect".into()),
+                execution.clone(),
+                TaskApply {
+                    execution: execution.clone(),
+                    capture: None,
+                },
+                TaskRemoval::Persistent,
+            )
+        };
+        let desired = ResolvedDesired::new(
+            ProfileId::parse("base").unwrap(),
+            vec![task("base/a"), task("base/b")],
+        )
+        .unwrap();
+        let _no_target_inspection = forbid_target_inspection();
+        let plan = plan_with_task_facts(
+            &desired,
+            &KnownState::empty(),
+            &[],
+            std::path::Path::new("/missing-home"),
+            || panic!("effect-key collision must prevent task observation"),
+        )
+        .unwrap();
+        assert!(!plan.is_executable());
+        assert!(plan.resource_actions().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_status_keeps_file_observation_when_task_observe_is_unapproved() {
+        let workspace = Workspace::new();
+        let marker = workspace.root.join("observe-ran");
+        fs::write(
+            workspace.root.join("portable/profiles/base.yaml"),
+            format!(
+                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: files, path: source }}\n      target: ~/.item\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                marker.display(),
+                workspace.root.display(),
+                workspace.root.display(),
+            ),
+        )
+        .unwrap();
+        let request = DeclarationRequest {
+            context: workspace.context(),
+            root: None,
+        };
+        let _read_only = crate::test_support::forbid_mutation();
+        let report = task_status(&request, &ApprovalSet::new(&[])).unwrap();
+        assert_eq!(report.file_resources.len(), 1);
+        assert!(matches!(
+            report.file_resources[0].actual,
+            StatusActual::Available(_)
+        ));
+        assert_eq!(report.task_resources.len(), 1);
+        assert_eq!(
+            report.task_resources[0].desired_actual,
+            Some(TaskActual::Unobserved)
+        );
+        assert!(report.has_unavailable_observation);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn task_plan_uses_typed_observation_after_identity_preflight() {
+        use crate::domain::plan::ActionKind;
+        use crate::domain::task::{
+            ResolvedTask, TaskActual, TaskApply, TaskExecution, TaskObservationSource, TaskProcess,
+            TaskRemoval, TaskRun, TaskStdin,
+        };
+
+        let id = FullyQualifiedResourceId::parse("base/job").unwrap();
+        let execution = TaskExecution {
+            run: TaskRun::Process(TaskProcess {
+                executable: "/bin/true".into(),
+                arguments: Vec::new(),
+            }),
+            working_directory: std::env::temp_dir().to_string_lossy().into_owned(),
+            inherit_env: Vec::new(),
+            stdin: TaskStdin::Closed,
+            timeout_seconds: Some(15),
+        };
+        let desired = ResolvedDesired::new(
+            ProfileId::parse("base").unwrap(),
+            vec![ResolvedTask::new(
+                id.clone(),
+                Some("job".into()),
+                execution.clone(),
+                TaskApply {
+                    execution,
+                    capture: None,
+                },
+                TaskRemoval::Persistent,
+            )],
+        )
+        .unwrap();
+        let state = TaskStateDocument::decode(
+            br#"{"schema_version":7,"resources":{},"applied_lifecycle_topology":{"current":[],"historical":[]},"active_operation":null,"manual_resolutions":[]}"#,
+            &std::env::temp_dir(),
+        )
+        .unwrap();
+        let requests =
+            required_task_observes(Some(&desired), &state, "/portable/config.yaml").unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].approval.resource_id(), "base/job");
+        assert!(requests[0].execution_json.contains("/bin/true"));
+        let _no_mutation = forbid_mutation();
+        let plan = plan_with_task_facts(
+            &desired,
+            &KnownState::empty(),
+            &[],
+            &std::env::temp_dir(),
+            || {
+                let mut actual = TaskActualState::default();
+                actual
+                    .insert(id, TaskObservationSource::Desired, TaskActual::Unsatisfied)
+                    .unwrap();
+                Ok(actual)
+            },
+        )
+        .unwrap();
+        assert!(plan.is_executable());
+        assert_eq!(plan.resource_actions()[0].kind(), ActionKind::RunTask);
+    }
 
     struct Workspace {
         root: std::path::PathBuf,

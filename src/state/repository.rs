@@ -199,9 +199,20 @@ impl StateRepository {
         }
     }
 
+    pub(crate) fn state_directory(&self) -> &ResolvedPath {
+        &self.state_directory
+    }
+
     /// Loads and validates state without creating a directory, lock, or state file.
     pub(crate) fn load(&self) -> Result<PersistedState, StateRepositoryError> {
         read_state_file(&self.state_file_path())
+    }
+
+    /// Reads a task state snapshot without taking a lock, preserving the task reader's no-follow and identity checks.
+    pub(crate) fn read_task_source_unlocked(
+        &self,
+    ) -> Result<Option<Vec<u8>>, StateRepositoryError> {
+        read_task_source_file(self.state_file_path())
     }
 
     /// Reads opaque bytes for the explicit migration preflight without creating a lock or state directory.
@@ -285,7 +296,7 @@ impl StateRepository {
         })
     }
 
-    /// Acquires the lock without the temporary normal-command task gate for the internal task codec.
+    /// Acquires the shared state lock for task and mixed operations.
     pub(crate) fn acquire_exclusive_for_task(
         &self,
     ) -> Result<MigrationLockedStateRepository, StateRepositoryError> {
@@ -344,72 +355,75 @@ pub(crate) struct MigrationLockedStateRepository {
 impl MigrationLockedStateRepository {
     /// Returns an absent state as `None` for the first internal task operation.
     pub(crate) fn read_task_source(&self) -> Result<Option<Vec<u8>>, StateRepositoryError> {
-        let path = self.repository.state_file_path();
-        let named = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => return Err(StateRepositoryError::StateRead { path, source }),
-        };
-        if !named.is_file() || crate::filesystem::is_link_or_reparse_point(&named) {
-            return Err(StateRepositoryError::StateRead {
-                path,
-                source: io::Error::other("task state is not a plain file"),
-            });
-        }
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let mut file = options
-            .open(&path)
-            .map_err(|source| StateRepositoryError::StateRead {
-                path: path.clone(),
-                source,
-            })?;
-        let opened = file
-            .metadata()
-            .map_err(|source| StateRepositoryError::StateRead {
-                path: path.clone(),
-                source,
-            })?;
-        if !same_task_state_file(&named, &opened) {
-            return Err(StateRepositoryError::StateRead {
-                path,
-                source: io::Error::other("task state file identity changed"),
-            });
-        }
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|source| {
-            StateRepositoryError::StateRead {
-                path: path.clone(),
-                source,
-            }
-        })?;
-        let after =
-            fs::symlink_metadata(&path).map_err(|source| StateRepositoryError::StateRead {
-                path: path.clone(),
-                source,
-            })?;
-        if crate::filesystem::is_link_or_reparse_point(&after)
-            || !same_task_state_file(&opened, &after)
-        {
-            return Err(StateRepositoryError::StateRead {
-                path,
-                source: io::Error::other("task state file identity changed during read"),
-            });
-        }
-        Ok(Some(bytes))
+        read_task_source_file(self.repository.state_file_path())
     }
+}
 
+fn read_task_source_file(path: PathBuf) -> Result<Option<Vec<u8>>, StateRepositoryError> {
+    let named = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(StateRepositoryError::StateRead { path, source }),
+    };
+    if !named.is_file() || crate::filesystem::is_link_or_reparse_point(&named) {
+        return Err(StateRepositoryError::StateRead {
+            path,
+            source: io::Error::other("task state is not a plain file"),
+        });
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|source| StateRepositoryError::StateRead {
+            path: path.clone(),
+            source,
+        })?;
+    let opened = file
+        .metadata()
+        .map_err(|source| StateRepositoryError::StateRead {
+            path: path.clone(),
+            source,
+        })?;
+    if !same_task_state_file(&named, &opened) {
+        return Err(StateRepositoryError::StateRead {
+            path,
+            source: io::Error::other("task state file identity changed"),
+        });
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|source| {
+        StateRepositoryError::StateRead {
+            path: path.clone(),
+            source,
+        }
+    })?;
+    let after = fs::symlink_metadata(&path).map_err(|source| StateRepositoryError::StateRead {
+        path: path.clone(),
+        source,
+    })?;
+    if crate::filesystem::is_link_or_reparse_point(&after) || !same_task_state_file(&opened, &after)
+    {
+        return Err(StateRepositoryError::StateRead {
+            path,
+            source: io::Error::other("task state file identity changed during read"),
+        });
+    }
+    Ok(Some(bytes))
+}
+
+impl MigrationLockedStateRepository {
     /// Proves the state channel is writable before a task operation is recorded.
     pub(crate) fn preflight_task_writable(&self) -> Result<(), StateRepositoryError> {
         self._lock
@@ -1019,66 +1033,7 @@ impl LockedStateRepository {
         for (index, action) in actions.iter().enumerate() {
             let id = ActionId::parse(format!("a{}", index + 1))
                 .map_err(StateRepositoryError::Operation)?;
-            let facts = match action {
-                PlannedResourceAction::Task(_) => Err(OperationRecordError::UnsupportedActionKind { kind: action.kind() }),
-                PlannedResourceAction::FileLink(link) => match link.kind() {
-                    ActionKind::ReplaceLink => RecordedAction::replace_link(
-                        link,
-                        self.allocate_replacement_temporary_path(link, &reserved)?,
-                    ),
-                    ActionKind::ReplaceOwnership => {
-                        let temporary = if link.preconditions() == link.postconditions() {
-                            None
-                        } else {
-                            Some(self.allocate_replacement_temporary_path(link, &reserved)?)
-                        };
-                        RecordedAction::replace_ownership(link, temporary)
-                    }
-                    ActionKind::RelocateLink => RecordedAction::relocate_link(link),
-                    ActionKind::Noop => {
-                        Err(OperationRecordError::UnsupportedActionKind { kind: link.kind() })
-                    }
-                    _ => RecordedAction::from_action(link),
-                },
-                PlannedResourceAction::FileCopy(copy) => match copy.kind() {
-                    ActionKind::CreateCopy | ActionKind::ReplaceCopy | ActionKind::RelocateCopy => {
-                        let target = copy
-                            .desired()
-                            .expect("materialized copies have a desired target")
-                            .target_path();
-                        let temporary = self.allocate_temporary_sibling(target, &reserved)?;
-                        RecordedAction::copy(copy, temporary)
-                    }
-                    ActionKind::RemoveCopy | ActionKind::ForgetMissing => {
-                        RecordedAction::copy_removal(copy)
-                    }
-                    ActionKind::Noop => {
-                        Err(OperationRecordError::UnsupportedActionKind { kind: copy.kind() })
-                    }
-                    _ => Err(OperationRecordError::UnsupportedActionKind { kind: copy.kind() }),
-                },
-                PlannedResourceAction::DirectoryLink(directory) => {
-                    let temporary = matches!(directory.kind(), ActionKind::ReplaceDirectoryLink)
-                        || matches!(directory, crate::domain::plan::PlannedDirectoryLinkAction::ReplaceOwnership { desired, previous } if desired.link_target() != previous.link_target());
-                    let temporary = temporary.then(|| self.allocate_temporary_sibling(directory.touched_targets()[0], &reserved)).transpose()?;
-                    RecordedAction::directory_link(directory, temporary)
-                }
-                PlannedResourceAction::ReplaceEffect(handoff) => {
-                    let temporary = matches!(
-                        handoff.final_effect(),
-                        crate::domain::desired::ResolvedResource::FileCopy(_)
-                    )
-                    .then(|| {
-                        self.allocate_temporary_sibling(
-                            handoff.final_effect().target_path().expect("file handoff has a target"),
-                            &reserved,
-                        )
-                    })
-                    .transpose()?;
-                    RecordedAction::replace_effect(handoff, temporary)
-                }
-            }
-            .map_err(StateRepositoryError::Operation)?;
+            let facts = record_file_action(action, &reserved)?;
             if let Some(temporary) = facts.temporary_path() {
                 reserved.insert(temporary.clone());
             }
@@ -1217,8 +1172,7 @@ impl LockedStateRepository {
         Ok(ids)
     }
 
-    fn allocate_temporary_sibling(
-        &self,
+    pub(crate) fn allocate_temporary_sibling(
         target: &ResolvedPath,
         reserved: &BTreeSet<ResolvedPath>,
     ) -> Result<ResolvedPath, StateRepositoryError> {
@@ -1245,8 +1199,7 @@ impl LockedStateRepository {
         ))
     }
 
-    fn allocate_replacement_temporary_path(
-        &self,
+    pub(crate) fn allocate_replacement_temporary_path(
         action: &PlannedAction,
         reserved: &BTreeSet<ResolvedPath>,
     ) -> Result<ResolvedPath, StateRepositoryError> {
@@ -1639,6 +1592,12 @@ fn read_state_file(path: &Path) -> Result<PersistedState, StateRepositoryError> 
             });
         }
     };
+    crate::strict_json::reject_duplicate_keys(&bytes).map_err(|source| {
+        StateRepositoryError::InvalidStateJson {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
     let document = serde_json::from_slice::<StateDocument>(&bytes).map_err(|source| {
         StateRepositoryError::InvalidStateJson {
             path: path.to_path_buf(),
@@ -1665,7 +1624,7 @@ fn flush_state_directory(state_directory: &Path) -> io::Result<()> {
     }
 }
 
-fn new_operation_id() -> OperationId {
+pub(crate) fn new_operation_id() -> OperationId {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1673,6 +1632,118 @@ fn new_operation_id() -> OperationId {
     let nonce = NEXT_OPERATION_NONCE.fetch_add(1, Ordering::Relaxed);
     OperationId::parse(format!("op-{}-{timestamp}-{nonce}", std::process::id()))
         .expect("generated operation IDs are always non-empty")
+}
+
+fn record_file_action(
+    action: &PlannedResourceAction,
+    reserved: &BTreeSet<ResolvedPath>,
+) -> Result<RecordedAction, StateRepositoryError> {
+    let facts = match action {
+        PlannedResourceAction::Task(_) => Err(OperationRecordError::UnsupportedActionKind {
+            kind: action.kind(),
+        }),
+        PlannedResourceAction::FileLink(link) => match link.kind() {
+            ActionKind::ReplaceLink => RecordedAction::replace_link(
+                link,
+                LockedStateRepository::allocate_replacement_temporary_path(link, reserved)?,
+            ),
+            ActionKind::ReplaceOwnership => {
+                let temporary = if link.preconditions() == link.postconditions() {
+                    None
+                } else {
+                    Some(LockedStateRepository::allocate_replacement_temporary_path(
+                        link, reserved,
+                    )?)
+                };
+                RecordedAction::replace_ownership(link, temporary)
+            }
+            ActionKind::RelocateLink => RecordedAction::relocate_link(link),
+            ActionKind::Noop => {
+                Err(OperationRecordError::UnsupportedActionKind { kind: link.kind() })
+            }
+            _ => RecordedAction::from_action(link),
+        },
+        PlannedResourceAction::FileCopy(copy) => match copy.kind() {
+            ActionKind::CreateCopy | ActionKind::ReplaceCopy | ActionKind::RelocateCopy => {
+                let target = copy
+                    .desired()
+                    .expect("materialized copies have a desired target")
+                    .target_path();
+                let temporary =
+                    LockedStateRepository::allocate_temporary_sibling(target, reserved)?;
+                RecordedAction::copy(copy, temporary)
+            }
+            ActionKind::RemoveCopy | ActionKind::ForgetMissing => {
+                RecordedAction::copy_removal(copy)
+            }
+            _ => Err(OperationRecordError::UnsupportedActionKind { kind: copy.kind() }),
+        },
+        PlannedResourceAction::DirectoryLink(directory) => {
+            let temporary = matches!(directory.kind(), ActionKind::ReplaceDirectoryLink)
+                || matches!(directory, crate::domain::plan::PlannedDirectoryLinkAction::ReplaceOwnership { desired, previous } if desired.link_target() != previous.link_target());
+            let temporary = temporary
+                .then(|| {
+                    LockedStateRepository::allocate_temporary_sibling(
+                        directory.touched_targets()[0],
+                        reserved,
+                    )
+                })
+                .transpose()?;
+            RecordedAction::directory_link(directory, temporary)
+        }
+        PlannedResourceAction::ReplaceEffect(handoff) => {
+            let temporary = matches!(
+                handoff.final_effect(),
+                crate::domain::desired::ResolvedResource::FileCopy(_)
+            )
+            .then(|| {
+                LockedStateRepository::allocate_temporary_sibling(
+                    handoff
+                        .final_effect()
+                        .target_path()
+                        .expect("file handoff has a target"),
+                    reserved,
+                )
+            })
+            .transpose()?;
+            RecordedAction::replace_effect(handoff, temporary)
+        }
+    };
+    facts.map_err(StateRepositoryError::Operation)
+}
+
+/// Builds file records under the caller's task-state lock using the same allocation rules as file-only operations.
+pub(crate) fn build_file_records_for_task(
+    known: &KnownState,
+    actions: &[(String, PlannedResourceAction)],
+) -> Result<std::collections::BTreeMap<String, RecordedAction>, StateRepositoryError> {
+    let mut reserved = known
+        .resources()
+        .map(|resource| resource.target_path().clone())
+        .collect::<BTreeSet<_>>();
+    for (_, action) in actions {
+        for condition in action
+            .preconditions()
+            .into_iter()
+            .chain(action.postconditions())
+        {
+            reserved.insert(condition.target_path().clone());
+        }
+    }
+    let mut records = std::collections::BTreeMap::new();
+    for (id, action) in actions {
+        ActionId::parse(id.clone()).map_err(StateRepositoryError::Operation)?;
+        let record = record_file_action(action, &reserved)?;
+        if let Some(temporary) = record.temporary_path() {
+            reserved.insert(temporary.clone());
+        }
+        if records.insert(id.clone(), record).is_some() {
+            return Err(StateRepositoryError::Operation(
+                OperationRecordError::InvalidGraph,
+            ));
+        }
+    }
+    Ok(records)
 }
 
 pub(super) fn validate_succeeded_actions(

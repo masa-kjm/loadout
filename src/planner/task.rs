@@ -19,6 +19,10 @@ pub(super) fn contribute(
     known_tasks: &[KnownTask],
     actual: &TaskActualState,
 ) -> PlanContribution {
+    let identity_errors = validate_task_identities(desired, known, known_tasks);
+    if !identity_errors.is_empty() {
+        return PlanContribution::new([], identity_errors);
+    }
     let desired_tasks = desired
         .variants()
         .iter()
@@ -31,55 +35,6 @@ pub(super) fn contribute(
         .iter()
         .map(|task| (task.resource_id.clone(), task))
         .collect::<BTreeMap<_, _>>();
-    let mut seen_old = BTreeSet::new();
-    let invalid = known_tasks
-        .iter()
-        .filter(|task| {
-            !seen_old.insert(task.resource_id.clone())
-                || known.get_variant(&task.resource_id).is_some()
-        })
-        .map(|task| task.resource_id.clone())
-        .collect::<BTreeSet<_>>();
-    if !invalid.is_empty() {
-        return PlanContribution::new(
-            [],
-            invalid
-                .into_iter()
-                .map(|id| blocked(&id, TaskBlockReason::InvalidKnownTask)),
-        );
-    }
-
-    // Every declaration and every historical task claims its key, including stale effects.
-    let mut claims = BTreeMap::<String, BTreeSet<FullyQualifiedResourceId>>::new();
-    for task in desired_tasks.values() {
-        if let Some(key) = task.effect_key() {
-            claims
-                .entry(key.into())
-                .or_default()
-                .insert(task.resource_id().clone());
-        }
-    }
-    for task in old_tasks.values() {
-        if let Some(key) = &task.effect_key {
-            claims
-                .entry(key.clone())
-                .or_default()
-                .insert(task.resource_id.clone());
-        }
-    }
-    let collisions = claims
-        .into_iter()
-        .filter_map(|(effect_key, resource_ids)| {
-            (resource_ids.len() > 1).then(|| Diagnostic::TaskEffectKeyCollision {
-                effect_key,
-                resource_ids: resource_ids.into_iter().collect(),
-            })
-        })
-        .collect::<Vec<_>>();
-    if !collisions.is_empty() {
-        return PlanContribution::new([], collisions);
-    }
-
     let mut actions = Vec::new();
     let mut diagnostics = Vec::new();
     let ids = desired_tasks
@@ -187,6 +142,59 @@ pub(super) fn contribute(
         }
     }
     PlanContribution::new(actions, diagnostics)
+}
+
+/// Checks every task identity claim before any task observation is permitted.
+pub(crate) fn validate_task_identities(
+    desired: &ResolvedDesired,
+    known: &KnownState,
+    known_tasks: &[KnownTask],
+) -> Vec<Diagnostic> {
+    let mut seen_old = BTreeSet::new();
+    let invalid = known_tasks
+        .iter()
+        .filter(|task| {
+            !seen_old.insert(task.resource_id.clone())
+                || known.get_variant(&task.resource_id).is_some()
+        })
+        .map(|task| task.resource_id.clone())
+        .collect::<BTreeSet<_>>();
+    if !invalid.is_empty() {
+        return invalid
+            .into_iter()
+            .map(|id| blocked(&id, TaskBlockReason::InvalidKnownTask))
+            .collect();
+    }
+
+    // Every declaration and every historical task claims its key, including stale effects.
+    let mut claims = BTreeMap::<String, BTreeSet<FullyQualifiedResourceId>>::new();
+    for resource in desired.variants() {
+        if let ResolvedResource::Task(task) = resource
+            && let Some(key) = task.effect_key()
+        {
+            claims
+                .entry(key.into())
+                .or_default()
+                .insert(task.resource_id().clone());
+        }
+    }
+    for task in known_tasks {
+        if let Some(key) = &task.effect_key {
+            claims
+                .entry(key.clone())
+                .or_default()
+                .insert(task.resource_id.clone());
+        }
+    }
+    claims
+        .into_iter()
+        .filter_map(|(effect_key, resource_ids)| {
+            (resource_ids.len() > 1).then(|| Diagnostic::TaskEffectKeyCollision {
+                effect_key,
+                resource_ids: resource_ids.into_iter().collect(),
+            })
+        })
+        .collect()
 }
 
 fn observation(
@@ -571,6 +579,14 @@ mod tests {
         );
         assert_eq!(stale.diagnostics(), two_desired.diagnostics());
         assert!(stale.resource_actions().is_empty());
+        assert_eq!(
+            validate_task_identities(
+                &desired(vec![b.clone().into()]),
+                &KnownState::empty(),
+                &[old(&a)]
+            ),
+            two_desired.diagnostics()
+        );
         let mut changed_key = old(&a);
         changed_key.effect_key = Some("old-key".into());
         let same_id = plan(

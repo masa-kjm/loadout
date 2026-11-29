@@ -41,6 +41,7 @@ pub(super) struct StateDocument {
     schema_version: u32,
     resources: BTreeMap<String, PersistedKnownMember>,
     applied_lifecycle_topology: PersistedTopology,
+    #[serde(deserialize_with = "crate::strict_json::required_nullable")]
     active_operation: Option<PersistedOperationRecord>,
     manual_resolutions: Vec<serde_json::Value>,
 }
@@ -596,7 +597,7 @@ struct PersistedBarrierReplacement {
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PersistedTopologyDelta {
+pub(super) struct PersistedTopologyDelta {
     add_current_direct: Vec<PersistedDirectEdge>,
     remove_current_direct: Vec<PersistedDirectEdge>,
     add_historical_direct: Vec<PersistedDirectEdge>,
@@ -857,7 +858,7 @@ fn parse_role(value: &str) -> Option<ActionRole> {
 fn topology_to_persisted(topology: &AppliedLifecycleTopology) -> PersistedTopology {
     PersistedTopology::from_topology(topology)
 }
-fn delta_to_persisted(delta: &TopologyDelta) -> PersistedTopologyDelta {
+pub(super) fn delta_to_persisted(delta: &TopologyDelta) -> PersistedTopologyDelta {
     PersistedTopologyDelta {
         add_current_direct: delta
             .add_current_direct
@@ -933,7 +934,9 @@ fn delta_to_persisted(delta: &TopologyDelta) -> PersistedTopologyDelta {
             .collect(),
     }
 }
-fn persisted_to_delta(delta: PersistedTopologyDelta) -> Result<TopologyDelta, StateDecodeError> {
+pub(super) fn persisted_to_delta(
+    delta: PersistedTopologyDelta,
+) -> Result<TopologyDelta, StateDecodeError> {
     let direct = |values: Vec<PersistedDirectEdge>| {
         values
             .into_iter()

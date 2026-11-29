@@ -3,6 +3,7 @@
 mod apply;
 mod args;
 mod render;
+mod resolve;
 #[allow(dead_code)]
 mod task_observe;
 use crate::application::queries::{
@@ -74,11 +75,25 @@ fn run_with(
             }
         };
     }
-    if matches!(command, Command::Diff { .. }) {
+    if let Command::Diff { allow_observe } = command {
         let paths = match StatePaths::from_environment() {
             Ok(paths) => paths,
             Err(error) => return load_error(err, error),
         };
+        if queries::task_state_present(&paths.state_directory) {
+            let machine = match MachinePaths::from_environment() {
+                Ok(machine) => machine,
+                Err(error) => return load_error(err, error),
+            };
+            return run_task_diff(
+                &machine,
+                allow_observe,
+                &mut io::stdin().lock(),
+                io::stdin().is_terminal() && io::stderr().is_terminal(),
+                out,
+                err,
+            );
+        }
         return render_result(
             queries::diff(&paths.home, &StateRepository::new(paths.state_directory))
                 .map(|report| render::diff(out, &report)),
@@ -111,7 +126,7 @@ fn run_command(
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
-            queries::validate(&ValidationRequest {
+            queries::validate_with_tasks(&ValidationRequest {
                 context,
                 selection: ValidationSelection::Root(root),
             })
@@ -122,14 +137,45 @@ fn run_command(
             root,
             yes,
             dry_run,
-            ..
+            allow_observe,
+            show_task_output,
         } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
+            let request = DeclarationRequest { context, root };
+            if queries::task_command_required(&request) {
+                let mut input = io::stdin().lock();
+                let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+                return if dry_run {
+                    run_task_plan(
+                        &request,
+                        machine,
+                        allow_observe,
+                        &mut input,
+                        interactive,
+                        out,
+                        err,
+                    )
+                } else {
+                    apply::run_tasks(
+                        &request,
+                        machine,
+                        apply::TaskOptions {
+                            yes,
+                            allow_observe,
+                            interactive,
+                            show_task_output,
+                        },
+                        &mut input,
+                        out,
+                        err,
+                    )
+                };
+            }
             return apply::run(
-                &DeclarationRequest { context, root },
+                &request,
                 yes,
                 dry_run,
                 &mut io::stdin().lock(),
@@ -138,21 +184,52 @@ fn run_command(
                 err,
             );
         }
-        Command::Plan { config, root, .. } => {
+        Command::Plan {
+            config,
+            root,
+            allow_observe,
+        } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
-            queries::plan_request(&DeclarationRequest { context, root })
-                .map(|report| render::plan(out, err, &report))
+            let request = DeclarationRequest { context, root };
+            if queries::task_command_required(&request) {
+                return run_task_plan(
+                    &request,
+                    machine,
+                    allow_observe,
+                    &mut io::stdin().lock(),
+                    io::stdin().is_terminal() && io::stderr().is_terminal(),
+                    out,
+                    err,
+                );
+            }
+            queries::plan_request(&request).map(|report| render::plan(out, err, &report))
         }
-        Command::Status { config, root, .. } => {
+        Command::Status {
+            config,
+            root,
+            allow_observe,
+        } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
+            let request = DeclarationRequest { context, root };
+            if queries::task_command_required(&request) {
+                return run_task_status(
+                    &request,
+                    machine,
+                    allow_observe,
+                    &mut io::stdin().lock(),
+                    io::stdin().is_terminal() && io::stderr().is_terminal(),
+                    out,
+                    err,
+                );
+            }
             queries::status(
-                &DeclarationRequest { context, root },
+                &request,
                 &StateRepository::new(machine.state_directory.clone()),
             )
             .map(|report| {
@@ -160,11 +237,140 @@ fn run_command(
                 render::status(out, &report).map(|()| code)
             })
         }
+        Command::Resolve(command) => {
+            return resolve::run(
+                &command,
+                machine,
+                &mut io::stdin().lock(),
+                io::stdin().is_terminal() && io::stderr().is_terminal(),
+                out,
+                err,
+            );
+        }
         Command::Profile(command) => return run_profile(command, machine, out, err),
         Command::Resource(command) => return run_resource(command, machine, out, err),
         Command::Config(command) => return run_config(command, machine, out, err),
     };
     render_result(result, err)
+}
+
+/// Presents the task plan and obtains any required observation permission.
+#[allow(dead_code)]
+fn run_task_plan(
+    request: &DeclarationRequest,
+    machine: &MachinePaths,
+    allow_observe: bool,
+    input: &mut impl BufRead,
+    interactive: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    let required = match queries::prepare_task_plan_request(request) {
+        Ok(required) => required,
+        Err(error) => {
+            writeln!(err, "error: {}", render::query_error(&error))?;
+            return Ok(query_exit_code(&error));
+        }
+    };
+    let runtime = machine.runtime_directory.as_path().join("loadout.yaml");
+    let approvals = match task_observe::authorize_requests(
+        &runtime,
+        &required,
+        allow_observe,
+        interactive,
+        input,
+        err,
+    ) {
+        Ok(approvals) => approvals,
+        Err(error) => {
+            writeln!(err, "task observation approval failed: {error}")?;
+            return Ok(1);
+        }
+    };
+    render_result(
+        queries::plan_task_request(request, &approvals)
+            .map(|report| render::plan(out, err, &report)),
+        err,
+    )
+}
+
+/// Presents task and file status with any permitted observations.
+#[allow(dead_code)]
+fn run_task_status(
+    request: &DeclarationRequest,
+    machine: &MachinePaths,
+    allow_observe: bool,
+    input: &mut impl BufRead,
+    interactive: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    let required = match queries::prepare_task_status_request(request) {
+        Ok(required) => required,
+        Err(error) => {
+            writeln!(err, "error: {}", render::query_error(&error))?;
+            return Ok(query_exit_code(&error));
+        }
+    };
+    let runtime = machine.runtime_directory.as_path().join("loadout.yaml");
+    let approvals = match task_observe::authorize_requests(
+        &runtime,
+        &required,
+        allow_observe,
+        interactive,
+        input,
+        err,
+    ) {
+        Ok(approvals) => approvals,
+        Err(error) => {
+            writeln!(err, "task observation approval failed: {error}")?;
+            return Ok(1);
+        }
+    };
+    render_result(
+        queries::task_status(request, &approvals)
+            .map(|report| render::task_inspection(out, &report, false)),
+        err,
+    )
+}
+
+/// Read-only task diff adapter; never reads the portable environment configuration.
+#[allow(dead_code)]
+fn run_task_diff(
+    machine: &MachinePaths,
+    allow_observe: bool,
+    input: &mut impl BufRead,
+    interactive: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    let required = match queries::prepare_task_diff_request(&machine.state_directory) {
+        Ok(required) => required,
+        Err(error) => {
+            writeln!(err, "error: {}", render::query_error(&error))?;
+            return Ok(query_exit_code(&error));
+        }
+    };
+    let runtime = machine.runtime_directory.as_path().join("loadout.yaml");
+    let approvals = match task_observe::authorize_requests(
+        &runtime,
+        &required,
+        allow_observe,
+        interactive,
+        input,
+        err,
+    ) {
+        Ok(approvals) => approvals,
+        Err(error) => {
+            writeln!(err, "task observation approval failed: {error}")?;
+            return Ok(1);
+        }
+    };
+    render_result(
+        queries::task_diff(&machine.home, &machine.state_directory, &approvals)
+            .map(|report| render::task_inspection(out, &report, true)),
+        err,
+    )
 }
 
 fn run_migration(
@@ -311,14 +517,23 @@ fn run_resource(
                 Err(error) => return input_error(err, error),
             };
             match queries::known_resources(&StateRepository::new(machine.state_directory.clone())) {
-                Ok(report) => match report
-                    .resources
-                    .into_iter()
-                    .find(|resource| resource.resource_id() == &resource_id)
-                {
-                    Some(resource) => render::known_resource(out, &resource).map(|()| 0),
-                    None => input_error(err, format!("unknown resource ID: {resource_id}")),
-                },
+                Ok(report) => {
+                    if let Some((id, task)) = report
+                        .tasks
+                        .iter()
+                        .find(|(id, _)| id == resource_id.as_str())
+                    {
+                        return render::known_task(out, id, task).map(|()| 0);
+                    }
+                    match report
+                        .resources
+                        .iter()
+                        .find(|resource| resource.resource_id() == &resource_id)
+                    {
+                        Some(resource) => render::known_resource(out, resource).map(|()| 0),
+                        None => input_error(err, format!("unknown resource ID: {resource_id}")),
+                    }
+                }
                 Err(error) => render_result(Err(error), err),
             }
         }
@@ -590,8 +805,15 @@ fn query_exit_code(error: &QueryError) -> u8 {
         QueryError::ConfigurationRead { .. } | QueryError::State(_) | QueryError::Inspection(_) => {
             1
         }
+        QueryError::TaskState(
+            crate::state::task_document::TaskDocumentError::UnsupportedSchema { .. },
+        ) => 2,
+        QueryError::TaskState(_) => 1,
         QueryError::Resolution(error) => resolver_exit_code(error),
-        QueryError::Configuration(_) | QueryError::ConfigField(_) => 2,
+        QueryError::Configuration(_)
+        | QueryError::ConfigField(_)
+        | QueryError::TaskRequest(_)
+        | QueryError::TaskOperationActive(_) => 2,
         QueryError::DirectoryLinkPlanningNotImplemented { .. } => 2,
     }
 }
@@ -612,6 +834,341 @@ fn resolver_exit_code(error: &crate::resolver::ResolverError) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_state_schema_gate_has_distinct_exit_status() {
+        assert_eq!(
+            query_exit_code(&QueryError::TaskState(
+                crate::state::task_document::TaskDocumentError::UnsupportedSchema { actual: 6 }
+            )),
+            2
+        );
+        assert_eq!(
+            query_exit_code(&QueryError::TaskState(
+                crate::state::task_document::TaskDocumentError::Invalid("invalid task state")
+            )),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_task_plan_requires_observe_permission_without_state_write() {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.root.join("profiles/base.yaml"),
+            format!(
+                "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/false, arguments: [] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                fixture.root.display(),
+                fixture.root.display(),
+            ),
+        )
+        .unwrap();
+        let machine = fixture.machine();
+        let request = DeclarationRequest {
+            context: machine
+                .select(Some(fixture.root.join("config.yaml").as_os_str()))
+                .unwrap(),
+            root: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_task_plan(
+                &request,
+                &machine,
+                false,
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap(),
+            2
+        );
+        assert!(!machine.state_directory.as_path().exists());
+        assert!(!machine.runtime_directory.as_path().exists());
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run_task_plan(
+                &request,
+                &machine,
+                true,
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap(),
+            0
+        );
+        assert!(String::from_utf8(out).unwrap().contains("run_task"));
+        assert!(!machine.state_directory.as_path().exists());
+        assert!(!machine.runtime_directory.as_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_task_validate_is_static_even_with_invalid_state() {
+        let fixture = Fixture::new();
+        let marker = fixture.root.join("validate-observe-ran");
+        fs::write(
+            fixture.root.join("profiles/base.yaml"),
+            format!(
+                "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                marker.display(),
+                fixture.root.display(),
+                fixture.root.display(),
+            ),
+        )
+        .unwrap();
+        let machine = fixture.machine();
+        fs::create_dir(machine.state_directory.as_path()).unwrap();
+        fs::write(
+            machine.state_directory.as_path().join("state.json"),
+            "invalid",
+        )
+        .unwrap();
+        let request = ValidationRequest {
+            context: machine
+                .select(Some(fixture.root.join("config.yaml").as_os_str()))
+                .unwrap(),
+            selection: ValidationSelection::Root(None),
+        };
+        let report = queries::validate_with_tasks(&request).unwrap();
+        assert_eq!(report.profiles.len(), 1);
+        assert!(report.profiles[0].1.is_ok());
+        assert!(!marker.exists());
+        assert_eq!(
+            fs::read(machine.state_directory.as_path().join("state.json")).unwrap(),
+            b"invalid"
+        );
+        assert!(!machine.runtime_directory.as_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_task_status_reports_active_operation_without_recovery() {
+        let fixture = Fixture::new();
+        let action_id = fixture.uncertain_task();
+        let machine = fixture.machine();
+        let request = DeclarationRequest {
+            context: machine
+                .select(Some(fixture.root.join("config.yaml").as_os_str()))
+                .unwrap(),
+            root: None,
+        };
+        let before = fs::read(machine.state_directory.as_path().join("state.json")).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_task_status(
+                &request,
+                &machine,
+                false,
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap(),
+            0
+        );
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("active_operation:"));
+        assert!(output.contains(&action_id));
+        assert!(output.contains("uncertain"));
+        assert!(output.contains("base/item: desired-to-known: desired_only"));
+        assert!(output.contains("file desired-to-actual"));
+        assert_eq!(
+            fs::read(machine.state_directory.as_path().join("state.json")).unwrap(),
+            before
+        );
+        assert!(!fixture.root.join("apply-ran").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_task_status_reports_file_fact_when_task_observe_is_unapproved() {
+        let fixture = Fixture::new();
+        let marker = fixture.root.join("status-observe-ran");
+        fs::write(
+            fixture.root.join("profiles/base.yaml"),
+            format!(
+                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                marker.display(),
+                fixture.root.display(),
+                fixture.root.display(),
+            ),
+        )
+        .unwrap();
+        let machine = fixture.machine();
+        let request = DeclarationRequest {
+            context: machine
+                .select(Some(fixture.root.join("config.yaml").as_os_str()))
+                .unwrap(),
+            root: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_task_status(
+                &request,
+                &machine,
+                false,
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap(),
+            1
+        );
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("base/item: desired-to-known: desired_only"));
+        assert!(output.contains("file desired-to-actual"));
+        assert!(output.contains("base/job: desired-to-known: desired_only"));
+        assert!(output.contains("task desired-to-actual: desired_target_observation: unobserved"));
+        assert!(!marker.exists());
+        assert!(!machine.state_directory.as_path().exists());
+        assert!(!machine.runtime_directory.as_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_task_status_reports_active_operation_when_desired_is_invalid() {
+        let fixture = Fixture::new();
+        let action_id = fixture.uncertain_task();
+        let machine = fixture.machine();
+        fs::write(fixture.root.join("profiles/base.yaml"), "invalid yaml: [").unwrap();
+        let request = DeclarationRequest {
+            context: machine
+                .select(Some(fixture.root.join("config.yaml").as_os_str()))
+                .unwrap(),
+            root: None,
+        };
+        let before = fs::read(machine.state_directory.as_path().join("state.json")).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_task_status(
+                &request,
+                &machine,
+                false,
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap(),
+            2
+        );
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("desired_unavailable"));
+        assert!(output.contains("active_operation:"));
+        assert!(output.contains(&action_id));
+        assert!(!output.contains("desired-to-actual"));
+        assert_eq!(
+            fs::read(machine.state_directory.as_path().join("state.json")).unwrap(),
+            before
+        );
+        assert!(!machine.runtime_directory.as_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_task_diff_reads_active_state_without_portable_config() {
+        let fixture = Fixture::new();
+        let action_id = fixture.uncertain_task();
+        let machine = fixture.machine();
+        fs::remove_file(fixture.root.join("config.yaml")).unwrap();
+        fs::remove_file(fixture.root.join("profiles/base.yaml")).unwrap();
+        let before = fs::read(machine.state_directory.as_path().join("state.json")).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_task_diff(
+                &machine,
+                false,
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap(),
+            0
+        );
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("active_operation:"));
+        assert!(output.contains(&action_id));
+        assert_eq!(
+            fs::read(machine.state_directory.as_path().join("state.json")).unwrap(),
+            before
+        );
+        assert!(!machine.runtime_directory.as_path().exists());
+        assert!(!fixture.root.join("apply-ran").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_task_diff_reports_known_task_without_portable_config_or_observe_permission() {
+        let fixture = Fixture::new();
+        let marker = fixture.known_task();
+        let machine = fixture.machine();
+        fs::remove_file(fixture.root.join("config.yaml")).unwrap();
+        fs::remove_file(fixture.root.join("profiles/base.yaml")).unwrap();
+        let before = fs::read(machine.state_directory.as_path().join("state.json")).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_task_diff(
+                &machine,
+                false,
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap(),
+            1
+        );
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("base/job:"));
+        assert!(output.contains("task known-to-actual"));
+        assert!(output.contains("unobserved"));
+        assert!(!marker.exists());
+        assert_eq!(
+            fs::read(machine.state_directory.as_path().join("state.json")).unwrap(),
+            before
+        );
+        assert!(!machine.runtime_directory.as_path().exists());
+        let mut allowed_out = Vec::new();
+        err.clear();
+        assert_eq!(
+            run_task_diff(
+                &machine,
+                true,
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut allowed_out,
+                &mut err,
+            )
+            .unwrap(),
+            0
+        );
+        assert!(
+            String::from_utf8(allowed_out)
+                .unwrap()
+                .contains("satisfied")
+        );
+        assert!(marker.exists());
+        assert_eq!(
+            fs::read(machine.state_directory.as_path().join("state.json")).unwrap(),
+            before
+        );
+        assert!(!machine.runtime_directory.as_path().exists());
+    }
     use crate::{domain::paths::ResolvedPath, test_support};
     use std::{
         fs,
@@ -645,11 +1202,852 @@ mod tests {
                 state_directory: ResolvedPath::new(self.root.join("state")).unwrap(),
             }
         }
+
+        #[cfg(unix)]
+        fn known_task(&self) -> std::path::PathBuf {
+            use crate::domain::hashes::{task_definition_hash, task_observe_hash};
+            use crate::domain::ids::FullyQualifiedResourceId;
+            use crate::domain::task::{
+                ResolvedTask, TaskApply, TaskArgument, TaskExecution, TaskProcess, TaskRemoval,
+                TaskRun, TaskStdin,
+            };
+            use crate::state::task_artifact::{publish_task_artifact, verify_task_artifact};
+            use crate::state::task_document::TaskLockedDocument;
+            use crate::state::task_record::{
+                TaskArtifactManifestRecord, TaskEffectKind, TaskKnownEffect, TaskKnownMember,
+                TaskKnownOrigin, TaskRemovalModeRecord,
+            };
+            let marker = self.root.join("known-observe-ran");
+            let execution = |executable: &str, arguments: Vec<TaskArgument>| TaskExecution {
+                run: TaskRun::Process(TaskProcess {
+                    executable: executable.into(),
+                    arguments,
+                }),
+                working_directory: self.root.to_string_lossy().into_owned(),
+                inherit_env: vec![],
+                stdin: TaskStdin::Closed,
+                timeout_seconds: Some(15),
+            };
+            let id = FullyQualifiedResourceId::parse("base/job").unwrap();
+            let task = ResolvedTask::new(
+                id.clone(),
+                None,
+                execution(
+                    "/bin/sh",
+                    vec![
+                        TaskArgument::Literal("-c".into()),
+                        TaskArgument::Literal(format!("touch '{}'", marker.display())),
+                    ],
+                ),
+                TaskApply {
+                    execution: execution("/bin/true", vec![]),
+                    capture: None,
+                },
+                TaskRemoval::Persistent,
+            );
+            let machine = self.machine();
+            fs::create_dir_all(machine.state_directory.as_path()).unwrap();
+            let reference =
+                publish_task_artifact(machine.state_directory.as_path(), &task, &[]).unwrap();
+            let manifest: TaskArtifactManifestRecord = serde_json::from_value(
+                verify_task_artifact(machine.state_directory.as_path(), &id, &reference)
+                    .unwrap()
+                    .manifest()
+                    .clone(),
+            )
+            .unwrap();
+            let known = TaskKnownMember {
+                definition_hash: task_definition_hash(&task).as_str().into(),
+                effect: TaskKnownEffect {
+                    kind: TaskEffectKind::Task,
+                    environment_config: self
+                        .root
+                        .join("config.yaml")
+                        .to_string_lossy()
+                        .into_owned(),
+                    observe_hash: task_observe_hash(&task).as_str().into(),
+                    observe: Some(manifest.observe),
+                    effect_key: None,
+                    artifact: reference,
+                    removal: TaskRemovalModeRecord::Persistent,
+                    managed_data: std::collections::BTreeMap::new(),
+                    origin: TaskKnownOrigin::Execution,
+                    resolution_id: None,
+                },
+            };
+            let mut locked = TaskLockedDocument::open(machine.state_directory.clone()).unwrap();
+            locked
+                .transition(|document| document.set_task_known(id.as_str(), Some(known)))
+                .unwrap();
+            marker
+        }
+
+        #[cfg(unix)]
+        fn uncertain_task(&self) -> String {
+            self.uncertain_task_with_observe_marker(None)
+        }
+
+        #[cfg(unix)]
+        fn uncertain_task_with_observe_marker(&self, marker: Option<&std::path::Path>) -> String {
+            use crate::application::task_builder::build_task_action;
+            use crate::domain::ids::FullyQualifiedResourceId;
+            use crate::domain::known::{StaleTopologySnapshot, TopologyAuthority, TopologyDelta};
+            use crate::domain::plan::{
+                ActionRole, GraphAction, PlannedActionGraph, PlannedTaskAction,
+            };
+            use crate::domain::task::{
+                ResolvedTask, TaskActual, TaskApply, TaskArgument, TaskExecution, TaskProcess,
+                TaskRemoval, TaskRun, TaskStdin,
+            };
+            use crate::state::task_document::{TaskLockedDocument, TaskOperationDocument};
+
+            let id = FullyQualifiedResourceId::parse("base/job").unwrap();
+            let observe = TaskExecution {
+                run: TaskRun::Process(match marker {
+                    Some(marker) => TaskProcess {
+                        executable: "/bin/sh".into(),
+                        arguments: vec![
+                            TaskArgument::Literal("-c".into()),
+                            TaskArgument::Literal(format!("test -e '{}'", marker.display())),
+                        ],
+                    },
+                    None => TaskProcess {
+                        executable: "/bin/true".into(),
+                        arguments: vec![],
+                    },
+                }),
+                working_directory: self.root.to_string_lossy().into_owned(),
+                inherit_env: vec![],
+                stdin: TaskStdin::Closed,
+                timeout_seconds: Some(15),
+            };
+            let apply = TaskExecution {
+                run: TaskRun::Process(TaskProcess {
+                    executable: "/bin/sh".into(),
+                    arguments: vec![
+                        TaskArgument::Literal("-c".into()),
+                        TaskArgument::Literal(format!(
+                            "touch '{}'",
+                            self.root.join("apply-ran").display()
+                        )),
+                    ],
+                }),
+                working_directory: self.root.to_string_lossy().into_owned(),
+                inherit_env: vec![],
+                stdin: TaskStdin::Closed,
+                timeout_seconds: None,
+            };
+            let task = ResolvedTask::new(
+                id.clone(),
+                None,
+                observe,
+                TaskApply {
+                    execution: apply,
+                    capture: None,
+                },
+                TaskRemoval::Persistent,
+            );
+            let plan = PlannedTaskAction::Run {
+                desired: task,
+                previous: None,
+                precondition: TaskActual::Unsatisfied,
+            };
+            let state_dir = self.root.join("state");
+            fs::create_dir(&state_dir).unwrap();
+            let action = build_task_action(
+                &plan,
+                None,
+                self.root.join("config.yaml").to_str().unwrap(),
+                &state_dir,
+                &[],
+            )
+            .unwrap();
+            let graph = PlannedActionGraph {
+                actions: vec![GraphAction {
+                    id: id.as_str().into(),
+                    resource_id: id.clone(),
+                    role: ActionRole::CurrentCreate,
+                    topology_authority: TopologyAuthority::default(),
+                    topology_delta: TopologyDelta::default(),
+                }],
+                direct_edges: vec![],
+                barriers: vec![],
+                schedule: vec![id.as_str().into()],
+                stale_topology_snapshot: StaleTopologySnapshot::default(),
+            };
+            let mut locked = TaskLockedDocument::open(self.machine().state_directory).unwrap();
+            locked
+                .transition(|document| {
+                    document.set_operation(TaskOperationDocument::new(
+                        "operation-1".into(),
+                        format!("sha256:{}", "0".repeat(64)),
+                        std::collections::BTreeMap::from([(id.as_str().to_owned(), action)]),
+                        graph,
+                    ))
+                })
+                .unwrap();
+            locked
+                .transition(|document| {
+                    let action = document
+                        .operation_mut()
+                        .unwrap()
+                        .task_action_mut(id.as_str())
+                        .unwrap();
+                    action.mark_running().unwrap();
+                    action.mark_launch_attempted().unwrap();
+                    action.mark_uncertain().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            drop(locked);
+            id.as_str().to_owned()
+        }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn resolve_preview_invalid_target_does_not_create_lock_state_or_runtime() {
+        let fixture = Fixture::new();
+        let machine = fixture.machine();
+        let _read_only = test_support::forbid_mutation();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "missing-operation".into(),
+                    action_id: "missing-action".into(),
+                    choice: None,
+                    allow_observe: false,
+                    yes: false,
+                },
+                &machine,
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap(),
+            2
+        );
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("invalid resolution target")
+        );
+        assert!(!fixture.root.join("state").exists());
+        assert!(!fixture.root.join("runtime").exists());
+    }
+
+    #[test]
+    fn resolve_rejects_invalid_state_before_observation_or_lock() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.root.join("state")).unwrap();
+        fs::write(fixture.root.join("state/state.json"), b"invalid-json").unwrap();
+        let before = fs::read(fixture.root.join("state/state.json")).unwrap();
+        let _read_only = test_support::forbid_mutation();
+        let mut errors = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "op".into(),
+                    action_id: "action".into(),
+                    choice: Some(args::ResolutionChoice::ForgetKnown),
+                    allow_observe: true,
+                    yes: true,
+                },
+                &fixture.machine(),
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut Vec::new(),
+                &mut errors,
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            fs::read(fixture.root.join("state/state.json")).unwrap(),
+            before
+        );
+        assert!(!fixture.root.join("state/state.lock").exists());
+        assert!(!fixture.root.join("runtime").exists());
+        assert!(
+            String::from_utf8(errors)
+                .unwrap()
+                .contains("invalid resolution target")
+        );
+    }
+
+    #[test]
+    fn resolve_state_read_failure_returns_one_without_lock() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.root.join("state")).unwrap();
+        fs::create_dir(fixture.root.join("state/state.json")).unwrap();
+        let mut err = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "op".into(),
+                    action_id: "action".into(),
+                    choice: None,
+                    allow_observe: false,
+                    yes: false,
+                },
+                &fixture.machine(),
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut Vec::new(),
+                &mut err,
+            )
+            .unwrap(),
+            1
+        );
+        assert!(!fixture.root.join("state/state.lock").exists());
+        assert!(!fixture.root.join("runtime").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_preview_reads_uncertain_task_without_lock_or_task_launch() {
+        let fixture = Fixture::new();
+        let action_id = fixture.uncertain_task();
+        let state = fixture.root.join("state/state.json");
+        let lock = fixture.root.join("state/state.lock");
+        fs::remove_file(&lock).unwrap();
+        let before = fs::read(&state).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "operation-1".into(),
+                    action_id,
+                    choice: None,
+                    allow_observe: false,
+                    yes: false,
+                },
+                &fixture.machine(),
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut out,
+                &mut Vec::new(),
+            )
+            .unwrap(),
+            0
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("observation: Unobserved")
+        );
+        assert_eq!(fs::read(&state).unwrap(), before);
+        assert!(!lock.exists());
+        assert!(!fixture.root.join("runtime").exists());
+        assert!(!fixture.root.join("apply-ran").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_forget_known_closes_operation_without_task_launch_or_approval_save() {
+        let fixture = Fixture::new();
+        let action_id = fixture.uncertain_task();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "operation-1".into(),
+                    action_id,
+                    choice: Some(args::ResolutionChoice::ForgetKnown),
+                    allow_observe: false,
+                    yes: true,
+                },
+                &fixture.machine(),
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap(),
+            0,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("planned state delta")
+        );
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.root.join("state/state.json")).unwrap())
+                .unwrap();
+        assert!(state["active_operation"].is_null());
+        assert_eq!(state["manual_resolutions"].as_array().unwrap().len(), 1);
+        assert_eq!(state["manual_resolutions"][0]["choice"], "forget-known");
+        assert!(!fixture.root.join("apply-ran").exists());
+        assert!(!fixture.root.join("runtime").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_rejects_choice_incompatible_with_record_without_state_change() {
+        let fixture = Fixture::new();
+        let action_id = fixture.uncertain_task();
+        let state = fixture.root.join("state/state.json");
+        let before = fs::read(&state).unwrap();
+        let mut err = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "operation-1".into(),
+                    action_id,
+                    choice: Some(args::ResolutionChoice::Removed),
+                    allow_observe: false,
+                    yes: true,
+                },
+                &fixture.machine(),
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut Vec::new(),
+                &mut err,
+            )
+            .unwrap(),
+            2
+        );
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("invalid resolution choice")
+        );
+        assert_eq!(fs::read(state).unwrap(), before);
+        assert!(!fixture.root.join("apply-ran").exists());
+        assert!(!fixture.root.join("runtime").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_state_publication_failure_returns_one_and_retains_operation() {
+        use crate::state::repository::{
+            MigrationPublicationFault, fail_migration_publication_at_for_test,
+        };
+        let fixture = Fixture::new();
+        let action_id = fixture.uncertain_task();
+        let state = fixture.root.join("state/state.json");
+        let before = fs::read(&state).unwrap();
+        let _fault = fail_migration_publication_at_for_test(MigrationPublicationFault::Replace);
+        let mut err = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "operation-1".into(),
+                    action_id,
+                    choice: Some(args::ResolutionChoice::ForgetKnown),
+                    allow_observe: false,
+                    yes: true,
+                },
+                &fixture.machine(),
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut Vec::new(),
+                &mut err,
+            )
+            .unwrap(),
+            1,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        assert_eq!(fs::read(state).unwrap(), before);
+        assert!(!fixture.root.join("apply-ran").exists());
+        assert!(!fixture.root.join("runtime").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_applied_records_manual_known_without_running_apply() {
+        let fixture = Fixture::new();
+        let action_id = fixture.uncertain_task();
+        let mut err = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "operation-1".into(),
+                    action_id,
+                    choice: Some(args::ResolutionChoice::Applied),
+                    allow_observe: true,
+                    yes: true,
+                },
+                &fixture.machine(),
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut Vec::new(),
+                &mut err,
+            )
+            .unwrap(),
+            0,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.root.join("state/state.json")).unwrap())
+                .unwrap();
+        assert!(state["active_operation"].is_null());
+        let known = &state["resources"]["base/job"]["effect"];
+        assert_eq!(known["origin"], "manual_resolution");
+        assert_eq!(known["resolution_id"], state["manual_resolutions"][0]["id"]);
+        assert_eq!(
+            state["manual_resolutions"][0]["observation"]["kind"],
+            "satisfied"
+        );
+        assert!(!fixture.root.join("apply-ran").exists());
+        assert!(!fixture.root.join("runtime").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_without_confirmation_returns_two_and_preserves_state() {
+        let fixture = Fixture::new();
+        let action_id = fixture.uncertain_task();
+        let state = fixture.root.join("state/state.json");
+        let before = fs::read(&state).unwrap();
+        let mut err = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "operation-1".into(),
+                    action_id,
+                    choice: Some(args::ResolutionChoice::ForgetKnown),
+                    allow_observe: false,
+                    yes: false,
+                },
+                &fixture.machine(),
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut Vec::new(),
+                &mut err,
+            )
+            .unwrap(),
+            2
+        );
+        assert!(String::from_utf8(err).unwrap().contains("requires --yes"));
+        assert_eq!(fs::read(state).unwrap(), before);
+        assert!(!fixture.root.join("apply-ran").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_rejects_artifact_removed_during_confirmation() {
+        use std::io::{BufRead, Read};
+
+        struct RemovingInput {
+            answer: io::Cursor<Vec<u8>>,
+            artifact: PathBuf,
+            removed: bool,
+        }
+        impl Read for RemovingInput {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.answer.read(buf)
+            }
+        }
+        impl BufRead for RemovingInput {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if !self.removed {
+                    fs::remove_dir_all(&self.artifact)?;
+                    self.removed = true;
+                }
+                self.answer.fill_buf()
+            }
+            fn consume(&mut self, amount: usize) {
+                self.answer.consume(amount);
+            }
+        }
+
+        let fixture = Fixture::new();
+        let action_id = fixture.uncertain_task();
+        let state = fixture.root.join("state/state.json");
+        let before = fs::read(&state).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        let artifact = fixture.root.join("state").join(
+            json["active_operation"]["actions"]["base/job"]["artifact"]["path"]
+                .as_str()
+                .unwrap(),
+        );
+        let mut input = RemovingInput {
+            answer: io::Cursor::new(b"yes\n".to_vec()),
+            artifact,
+            removed: false,
+        };
+        let mut err = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "operation-1".into(),
+                    action_id,
+                    choice: Some(args::ResolutionChoice::ForgetKnown),
+                    allow_observe: true,
+                    yes: false,
+                },
+                &fixture.machine(),
+                &mut input,
+                true,
+                &mut Vec::new(),
+                &mut err,
+            )
+            .unwrap(),
+            2,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(input.removed);
+        assert_eq!(fs::read(state).unwrap(), before);
+        assert!(!fixture.root.join("apply-ran").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_rejects_observation_changed_during_confirmation() {
+        use std::io::{BufRead, Read};
+
+        struct RemovingInput {
+            answer: io::Cursor<Vec<u8>>,
+            marker: PathBuf,
+            removed: bool,
+        }
+        impl Read for RemovingInput {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.answer.read(buf)
+            }
+        }
+        impl BufRead for RemovingInput {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if !self.removed {
+                    fs::remove_file(&self.marker)?;
+                    self.removed = true;
+                }
+                self.answer.fill_buf()
+            }
+            fn consume(&mut self, amount: usize) {
+                self.answer.consume(amount);
+            }
+        }
+
+        let fixture = Fixture::new();
+        let marker = fixture.root.join("observed-effect");
+        fs::write(&marker, b"present").unwrap();
+        let action_id = fixture.uncertain_task_with_observe_marker(Some(&marker));
+        let state = fixture.root.join("state/state.json");
+        let before = fs::read(&state).unwrap();
+        let mut input = RemovingInput {
+            answer: io::Cursor::new(b"yes\n".to_vec()),
+            marker,
+            removed: false,
+        };
+        let mut err = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "operation-1".into(),
+                    action_id,
+                    choice: Some(args::ResolutionChoice::ForgetKnown),
+                    allow_observe: true,
+                    yes: false,
+                },
+                &fixture.machine(),
+                &mut input,
+                true,
+                &mut Vec::new(),
+                &mut err,
+            )
+            .unwrap(),
+            2,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(input.removed);
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("observation changed")
+        );
+        assert_eq!(fs::read(state).unwrap(), before);
+        assert!(!fixture.root.join("apply-ran").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_preview_reports_missing_old_and_valid_final_artifacts_separately() {
+        use crate::application::task_builder::build_task_action;
+        use crate::domain::hashes::DefinitionHash;
+        use crate::domain::ids::FullyQualifiedResourceId;
+        use crate::domain::known::{StaleTopologySnapshot, TopologyAuthority, TopologyDelta};
+        use crate::domain::plan::{ActionRole, GraphAction, PlannedActionGraph, PlannedTaskAction};
+        use crate::domain::task::{
+            KnownTask, ResolvedTask, TaskActual, TaskApply, TaskArgument, TaskExecution,
+            TaskProcess, TaskRemoval, TaskRun, TaskStdin,
+        };
+        use crate::state::task_document::{TaskLockedDocument, TaskOperationDocument};
+        use crate::state::task_record::{
+            TaskActionStatusRecord, TaskPostObservation, TaskVerifiedOutcome,
+        };
+
+        let fixture = Fixture::new();
+        let action_id = fixture.uncertain_task();
+        let state_directory = fixture.machine().state_directory;
+        let mut locked = TaskLockedDocument::open(state_directory.clone()).unwrap();
+        locked
+            .transition(|document| {
+                let action = document
+                    .operation_mut()
+                    .unwrap()
+                    .task_action_mut(&action_id)
+                    .unwrap();
+                action.status = TaskActionStatusRecord::Running;
+                action.verified_outcome = Some(TaskVerifiedOutcome {
+                    exit_code: 0,
+                    post_observation: TaskPostObservation::Satisfied,
+                    managed_data: Default::default(),
+                });
+                document.commit_task_success(&action_id)?;
+                document.close_operation()
+            })
+            .unwrap();
+        let old = locked.document().task_known(&action_id).unwrap().clone();
+        let old_artifact_path = fixture.root.join("state").join(&old.effect.artifact.path);
+        drop(locked);
+
+        let id = FullyQualifiedResourceId::parse(&action_id).unwrap();
+        let observe = TaskExecution {
+            run: TaskRun::Process(TaskProcess {
+                executable: "/bin/true".into(),
+                arguments: vec![],
+            }),
+            working_directory: fixture.root.to_string_lossy().into_owned(),
+            inherit_env: vec![],
+            stdin: TaskStdin::Closed,
+            timeout_seconds: Some(15),
+        };
+        let new_task = ResolvedTask::new(
+            id.clone(),
+            None,
+            observe.clone(),
+            TaskApply {
+                execution: TaskExecution {
+                    run: TaskRun::Process(TaskProcess {
+                        executable: "/bin/sh".into(),
+                        arguments: vec![
+                            TaskArgument::Literal("-c".into()),
+                            TaskArgument::Literal(format!(
+                                "touch '{}'",
+                                fixture.root.join("second-apply-ran").display()
+                            )),
+                        ],
+                    }),
+                    working_directory: fixture.root.to_string_lossy().into_owned(),
+                    inherit_env: vec![],
+                    stdin: TaskStdin::Closed,
+                    timeout_seconds: None,
+                },
+                capture: None,
+            },
+            TaskRemoval::Persistent,
+        );
+        let plan = PlannedTaskAction::Run {
+            desired: new_task,
+            previous: Some(KnownTask {
+                resource_id: id.clone(),
+                definition_hash: DefinitionHash::parse(old.definition_hash.clone()).unwrap(),
+                effect_key: None,
+                observe,
+                removal: TaskRemoval::Persistent,
+            }),
+            precondition: TaskActual::Unsatisfied,
+        };
+        let next = build_task_action(
+            &plan,
+            Some(&old),
+            fixture.root.join("config.yaml").to_str().unwrap(),
+            &fixture.root.join("state"),
+            &[],
+        )
+        .unwrap();
+        let graph = PlannedActionGraph {
+            actions: vec![GraphAction {
+                id: action_id.clone(),
+                resource_id: id,
+                role: ActionRole::CurrentChange,
+                topology_authority: TopologyAuthority::default(),
+                topology_delta: TopologyDelta::default(),
+            }],
+            direct_edges: vec![],
+            barriers: vec![],
+            schedule: vec![action_id.clone()],
+            stale_topology_snapshot: StaleTopologySnapshot::default(),
+        };
+        let mut locked = TaskLockedDocument::open(state_directory).unwrap();
+        locked
+            .transition(|document| {
+                document.set_operation(TaskOperationDocument::new(
+                    "operation-2".into(),
+                    format!("sha256:{}", "0".repeat(64)),
+                    std::collections::BTreeMap::from([(action_id.clone(), next)]),
+                    graph,
+                ))
+            })
+            .unwrap();
+        locked
+            .transition(|document| {
+                let action = document
+                    .operation_mut()
+                    .unwrap()
+                    .task_action_mut(&action_id)
+                    .unwrap();
+                action.mark_running().unwrap();
+                action.mark_launch_attempted().unwrap();
+                action.mark_uncertain().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        drop(locked);
+        fs::remove_dir_all(old_artifact_path).unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            resolve::run(
+                &args::ResolveCommand {
+                    operation_id: "operation-2".into(),
+                    action_id,
+                    choice: None,
+                    allow_observe: true,
+                    yes: false,
+                },
+                &fixture.machine(),
+                &mut io::Cursor::new(Vec::<u8>::new()),
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap(),
+            0,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let output = String::from_utf8(out).unwrap();
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains("old artifact:") && line.contains("(missing)"))
+        );
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains("final artifact:") && line.contains("(valid)"))
+        );
+        assert!(output.contains("observation: Satisfied"));
+        assert!(!fixture.root.join("second-apply-ran").exists());
     }
 
     #[test]

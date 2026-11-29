@@ -251,6 +251,15 @@ enum ActionFacts {
 }
 
 impl RecordedAction {
+    /// File recovery can prove success after uncertainty stopped the schedule.
+    pub(crate) fn can_preserve_skip_after_recovery(&self) -> bool {
+        self.status() == ActionStatus::Succeeded
+            && !matches!(
+                self.kind(),
+                ActionKind::CreateLink | ActionKind::CreateCopy | ActionKind::CreateDirectoryLink
+            )
+    }
+
     /// Records complete DirectoryLink facts; the repository supplies a temporary only for atomic replacement.
     pub(crate) fn directory_link(
         action: &PlannedDirectoryLinkAction,
@@ -1707,7 +1716,7 @@ impl RecordedAction {
         }
     }
 
-    fn mark_running(&mut self) -> Result<(), OperationRecordError> {
+    pub(crate) fn mark_running(&mut self) -> Result<(), OperationRecordError> {
         if self.status != ActionStatus::Pending {
             return Err(OperationRecordError::InvalidStatusTransition {
                 from: self.status,
@@ -1718,7 +1727,7 @@ impl RecordedAction {
         Ok(())
     }
 
-    fn mark_temporary_staged(&mut self) -> Result<(), OperationRecordError> {
+    pub(crate) fn mark_temporary_staged(&mut self) -> Result<(), OperationRecordError> {
         if self.status != ActionStatus::Running {
             return Err(OperationRecordError::InvalidStatusTransition {
                 from: self.status,
@@ -1740,7 +1749,7 @@ impl RecordedAction {
         }
     }
 
-    fn mark_publication_attempted(&mut self) -> Result<(), OperationRecordError> {
+    pub(crate) fn mark_publication_attempted(&mut self) -> Result<(), OperationRecordError> {
         if self.status != ActionStatus::Running {
             return Err(OperationRecordError::InvalidStatusTransition {
                 from: self.status,
@@ -1763,7 +1772,10 @@ impl RecordedAction {
         }
     }
 
-    fn mark_without_known(&mut self, status: ActionStatus) -> Result<(), OperationRecordError> {
+    pub(crate) fn mark_without_known(
+        &mut self,
+        status: ActionStatus,
+    ) -> Result<(), OperationRecordError> {
         let permitted = match status {
             ActionStatus::Failed => matches!(
                 self.status,
@@ -1785,7 +1797,9 @@ impl RecordedAction {
         Ok(())
     }
 
-    fn mark_succeeded(&mut self) -> Result<RecordedKnownStateUpdate, OperationRecordError> {
+    pub(crate) fn mark_succeeded(
+        &mut self,
+    ) -> Result<RecordedKnownStateUpdate, OperationRecordError> {
         if !matches!(self.status, ActionStatus::Running | ActionStatus::Uncertain) {
             return Err(OperationRecordError::InvalidStatusTransition {
                 from: self.status,
@@ -2032,6 +2046,16 @@ pub(crate) struct OperationRecord {
     schedule: Vec<ActionId>,
     skip_reasons: BTreeMap<ActionId, SkipReason>,
     graph: Option<PlannedActionGraph>,
+}
+
+pub(super) fn precedes_in_schedule<T: PartialEq>(
+    schedule: &[T],
+    initiator: &T,
+    skipped: &T,
+) -> bool {
+    let before = schedule.iter().position(|id| id == initiator);
+    let after = schedule.iter().position(|id| id == skipped);
+    matches!((before, after), (Some(before), Some(after)) if before < after)
 }
 
 impl OperationRecord {
@@ -2514,12 +2538,22 @@ impl OperationRecord {
         mut self,
         skip_reasons: BTreeMap<ActionId, SkipReason>,
     ) -> Result<Self, OperationRecordError> {
+        let recovered_initiators = skip_reasons
+            .values()
+            .map(|reason| match reason {
+                SkipReason::Dependency { blocking_action_id } => blocking_action_id,
+                SkipReason::GlobalAbort {
+                    initiating_action_id,
+                } => initiating_action_id,
+            })
+            .collect::<BTreeSet<_>>();
         let first_abort = self.schedule.iter().find(|action_id| {
             self.actions.get(*action_id).is_some_and(|action| {
                 matches!(
                     action.status(),
                     ActionStatus::Failed | ActionStatus::Uncertain
-                )
+                ) || (recovered_initiators.contains(action_id)
+                    && action.can_preserve_skip_after_recovery())
             })
         });
         for (action_id, reason) in &skip_reasons {
@@ -2545,7 +2579,11 @@ impl OperationRecord {
             if !matches!(
                 referenced_action.status(),
                 ActionStatus::Failed | ActionStatus::Uncertain
-            ) {
+            ) && !referenced_action.can_preserve_skip_after_recovery()
+            {
+                return Err(OperationRecordError::InvalidSkipReason);
+            }
+            if !precedes_in_schedule(&self.schedule, referenced, action_id) {
                 return Err(OperationRecordError::InvalidSkipReason);
             }
             match reason {

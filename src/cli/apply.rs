@@ -222,6 +222,225 @@ fn failure_output(err: &mut impl Write, failure: &ApplyFailure) -> io::Result<()
     Ok(())
 }
 
+pub(super) struct TaskOptions {
+    pub(super) yes: bool,
+    pub(super) allow_observe: bool,
+    pub(super) interactive: bool,
+    pub(super) show_task_output: bool,
+}
+
+pub(super) fn run_tasks(
+    request: &DeclarationRequest,
+    machine: &crate::loader::MachinePaths,
+    options: TaskOptions,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    use crate::application::task_backend;
+    use task_backend::{MixedApplyError, MixedApplyOutcome};
+
+    let (locked, prepared) = match task_backend::begin_task_apply(request) {
+        Ok(prepared) => prepared,
+        Err(error) => return render_task_preparation_error(err, error),
+    };
+    let approvals = match super::task_observe::authorize_requests(
+        &machine.runtime_directory.as_path().join("loadout.yaml"),
+        &prepared.required,
+        options.allow_observe,
+        options.interactive,
+        input,
+        err,
+    ) {
+        Ok(approvals) => approvals,
+        Err(error) => {
+            writeln!(err, "task observation approval failed: {error}")?;
+            return Ok(1);
+        }
+    };
+    let mut recovery_output = Ok(());
+    let preparation =
+        task_backend::recover_and_plan_task_apply(request, locked, prepared, &approvals, |id| {
+            recovery_output = writeln!(out, "prior operation recovery: {id}");
+        });
+    recovery_output?;
+    let (locked, resolved, plan) = match preparation {
+        Ok(planned) => planned,
+        Err(error) => return render_task_preparation_error(err, error),
+    };
+    if !plan.is_executable() {
+        return render::planned(out, err, &plan);
+    }
+    let mut confirmation_error = None;
+    let mut process_output_error = None;
+    let output = std::cell::RefCell::new(out);
+    let outcome = task_backend::execute_locked_mixed_plan(
+        &request.context,
+        locked,
+        &resolved,
+        &plan,
+        approvals,
+        || {
+            let result = (|| -> io::Result<bool> {
+                let out = &mut **output.borrow_mut();
+                writeln!(out, "executable plan")?;
+                for facts in resolved.desired().orchestration().resources() {
+                    writeln!(out, "Desired resource: {}", facts.resource_id())?;
+                    render::render_orchestration(out, facts)?;
+                }
+                render::planned(out, err, &plan)?;
+                writeln!(
+                    out,
+                    "Task authors are responsible for external effects. Loadout cannot isolate them or detect secrets."
+                )?;
+                if options.show_task_output {
+                    writeln!(out, "Task output may contain secrets.")?;
+                }
+                out.flush()?;
+                if options.yes {
+                    return Ok(true);
+                }
+                if !options.interactive {
+                    writeln!(
+                        err,
+                        "confirmation unavailable: non-interactive apply requires --yes"
+                    )?;
+                    return Ok(false);
+                }
+                write!(err, "Apply this plan? [y/N] ")?;
+                err.flush()?;
+                let mut response = String::new();
+                input.read_line(&mut response)?;
+                Ok(matches!(
+                    response.trim().to_ascii_lowercase().as_str(),
+                    "y" | "yes"
+                ))
+            })();
+            match result {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    confirmation_error = Some(error);
+                    false
+                }
+            }
+        },
+        |resource, outcome| {
+            if let Err(error) = render_task_process(
+                &mut **output.borrow_mut(),
+                resource,
+                outcome,
+                options.show_task_output,
+            ) {
+                process_output_error = Some(error);
+            }
+        },
+    );
+    let out = output.into_inner();
+    if let Some(error) = confirmation_error.or(process_output_error) {
+        return Err(error);
+    }
+    match outcome {
+        Ok(MixedApplyOutcome::Applied(committed)) => {
+            writeln!(
+                out,
+                "apply completed: {} committed actions",
+                committed.len()
+            )?;
+            Ok(0)
+        }
+        Ok(MixedApplyOutcome::Declined) => {
+            writeln!(err, "apply cancelled: confirmation not granted")?;
+            Ok(2)
+        }
+        Ok(MixedApplyOutcome::Failed(committed) | MixedApplyOutcome::Uncertain(committed)) => {
+            writeln!(
+                err,
+                "apply failed after committing: {}",
+                committed.join(", ")
+            )?;
+            if let Ok(state) = crate::state::task_document::TaskStateDocument::load(
+                request.context.state_directory(),
+            ) && let Some(operation) = state.operation()
+            {
+                writeln!(err, "active operation: {}", operation.id())?;
+            }
+            Ok(1)
+        }
+        Err(error) => {
+            writeln!(err, "apply failed: {error:?}")?;
+            Ok(match error {
+                MixedApplyError::Blocked
+                | MixedApplyError::Preflight(_)
+                | MixedApplyError::Build(_) => 2,
+                _ => 1,
+            })
+        }
+    }
+}
+
+fn render_task_process(
+    out: &mut impl Write,
+    resource: &str,
+    outcome: &crate::executor::task::TaskRunOutcome,
+    show_output: bool,
+) -> io::Result<()> {
+    use crate::executor::task::TaskRunOutcome;
+    let (status, exit, output) = match outcome {
+        TaskRunOutcome::Success { output, .. } => ("success", Some(0), output),
+        TaskRunOutcome::Nonzero { exit_code, output } => ("nonzero", *exit_code, output),
+        TaskRunOutcome::Timeout { output } => ("timeout", None, output),
+        TaskRunOutcome::Unavailable { output } => ("unavailable", None, output),
+        TaskRunOutcome::InvalidCapture { output, .. } => ("invalid capture", Some(0), output),
+    };
+    writeln!(
+        out,
+        "task execution {resource}: {status}, exit: {exit:?}, stdout truncated: {}, stderr truncated: {}",
+        output.stdout.truncated, output.stderr.truncated
+    )?;
+    if show_output {
+        writeln!(
+            out,
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout.bytes)
+        )?;
+        writeln!(
+            out,
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr.bytes)
+        )?;
+    }
+    Ok(())
+}
+
+fn render_task_preparation_error(
+    err: &mut impl Write,
+    error: crate::application::task_backend::TaskApplyPreparationError,
+) -> io::Result<u8> {
+    use crate::application::task_backend::TaskApplyPreparationError;
+    match error {
+        TaskApplyPreparationError::Unapproved => {
+            writeln!(
+                err,
+                "apply blocked: required task observations are unapproved"
+            )?;
+            Ok(2)
+        }
+        TaskApplyPreparationError::Unresolved(id) => {
+            writeln!(err, "apply blocked: unresolved operation {id}")?;
+            Ok(2)
+        }
+        TaskApplyPreparationError::Query(error) => super::render_result(Err(error), err),
+        TaskApplyPreparationError::Lock(error) => {
+            writeln!(err, "apply could not acquire state lock: {error}")?;
+            Ok(1)
+        }
+        TaskApplyPreparationError::Recovery(error) => {
+            writeln!(err, "prior operation recovery failed: {error:?}")?;
+            Ok(1)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

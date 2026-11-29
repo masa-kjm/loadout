@@ -37,6 +37,7 @@ pub(super) enum Command {
         root: Option<String>,
         allow_observe: bool,
     },
+    Resolve(ResolveCommand),
     Profile(ProfileCommand),
     Resource(ResourceCommand),
 }
@@ -74,6 +75,8 @@ enum ParsedCommand {
     Diff(ObserveArgs),
     #[command(about = "Report Desired, Known, and observed target facts without planning.")]
     Status(ProfileArgs),
+    #[command(about = "Preview or manually resolve one uncertain task action.")]
+    Resolve(ResolveArgs),
     #[command(about = "Inspect discovered portable profile declarations.")]
     Profile {
         #[command(subcommand)]
@@ -113,6 +116,40 @@ struct ProfileArgs {
 struct ObserveArgs {
     #[arg(long, help = "Allow task observations for this invocation only.")]
     allow_observe: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub(super) enum ResolutionChoice {
+    Applied,
+    Removed,
+    ForgetKnown,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct ResolveCommand {
+    pub(super) operation_id: String,
+    pub(super) action_id: String,
+    pub(super) choice: Option<ResolutionChoice>,
+    pub(super) allow_observe: bool,
+    pub(super) yes: bool,
+}
+
+#[derive(Args)]
+struct ResolveArgs {
+    #[arg(value_name = "OPERATION-ID")]
+    operation_id: String,
+    #[arg(value_name = "ACTION-ID")]
+    action_id: String,
+    #[arg(long = "as", value_enum, value_name = "CHOICE")]
+    choice: Option<ResolutionChoice>,
+    #[arg(long, help = "Allow task observation for this invocation only.")]
+    allow_observe: bool,
+    #[arg(
+        long,
+        requires = "choice",
+        help = "Proceed without an interactive confirmation prompt."
+    )]
+    yes: bool,
 }
 
 #[derive(Args)]
@@ -384,6 +421,13 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             root: args.root,
             allow_observe: args.allow_observe,
         },
+        ParsedCommand::Resolve(args) => Command::Resolve(ResolveCommand {
+            operation_id: args.operation_id,
+            action_id: args.action_id,
+            choice: args.choice,
+            allow_observe: args.allow_observe,
+            yes: args.yes,
+        }),
         ParsedCommand::Profile { command } => Command::Profile(match command {
             ParsedProfileCommand::List(args) => ProfileCommand::List {
                 config: args.config,
@@ -470,6 +514,7 @@ impl Command {
             Self::Resource(ResourceCommand::DesiredList { config, .. })
             | Self::Resource(ResourceCommand::DesiredShow { config, .. }) => config.as_ref(),
             Self::Init { .. }
+            | Self::Resolve(_)
             | Self::Diff { .. }
             | Self::Resource(ResourceCommand::KnownList)
             | Self::Resource(ResourceCommand::KnownShow { .. }) => None,
@@ -581,6 +626,35 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_strings(&["resolve", "op-1", "action-2"]).unwrap(),
+            Command::Resolve(ResolveCommand {
+                operation_id: "op-1".into(),
+                action_id: "action-2".into(),
+                choice: None,
+                allow_observe: false,
+                yes: false,
+            })
+        );
+        assert_eq!(
+            parse_strings(&[
+                "resolve",
+                "op-1",
+                "action-2",
+                "--as",
+                "forget-known",
+                "--allow-observe",
+                "--yes",
+            ])
+            .unwrap(),
+            Command::Resolve(ResolveCommand {
+                operation_id: "op-1".into(),
+                action_id: "action-2".into(),
+                choice: Some(ResolutionChoice::ForgetKnown),
+                allow_observe: true,
+                yes: true,
+            })
+        );
+        assert_eq!(
             parse_strings(&["profile", "show", "--config", "config.yaml", "base"]).unwrap(),
             Command::Profile(ProfileCommand::Show {
                 config: Some(OsString::from("config.yaml")),
@@ -639,6 +713,9 @@ mod tests {
             vec!["validate", "--config", ""],
             vec!["plan", "first", "second"],
             vec!["apply", "--yes", "--yes"],
+            vec!["resolve", "op-1", "action-2", "--yes"],
+            vec!["resolve", "op-1", "action-2", "--as", "invalid"],
+            vec!["resolve", "op-1"],
             vec!["migrate", "state", "--config", "config.yaml"],
             vec!["migrate", "profiles", "--config", "config.yaml"],
             vec!["migrate", "--config", "config.yaml", "--to-schema", "3"],

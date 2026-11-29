@@ -47,6 +47,24 @@ pub(crate) fn build_task_action(
     state_directory: &Path,
     source_proofs: &[TaskSourceProof],
 ) -> Result<TaskActionRecord, TaskBuildError> {
+    build_task_action_with_run_root(
+        action,
+        old_known,
+        environment_config,
+        state_directory,
+        state_directory,
+        source_proofs,
+    )
+}
+
+pub(crate) fn build_task_action_with_run_root(
+    action: &PlannedTaskAction,
+    old_known: Option<&TaskKnownMember>,
+    environment_config: &str,
+    state_directory: &Path,
+    run_root: &Path,
+    source_proofs: &[TaskSourceProof],
+) -> Result<TaskActionRecord, TaskBuildError> {
     let (
         kind,
         resource_id,
@@ -68,9 +86,9 @@ pub(crate) fn build_task_action(
                 return Err(TaskBuildError::InvalidPrecondition);
             }
             verify_old(previous.as_ref(), old_known)?;
-            let artifact = publish_task_artifact(state_directory, desired, source_proofs)
+            let artifact = publish_task_artifact(run_root, desired, source_proofs)
                 .map_err(|error| TaskBuildError::Artifact(error.to_string()))?;
-            let manifest = manifest_for(state_directory, desired.resource_id(), &artifact)?;
+            let manifest = manifest_for(run_root, desired.resource_id(), &artifact)?;
             let final_effect = TaskEffectTemplate {
                 kind: TaskEffectKind::Task,
                 environment_config: environment_config.to_owned(),
@@ -194,7 +212,12 @@ pub(crate) fn build_task_action(
     };
     let id = crate::domain::ids::FullyQualifiedResourceId::parse(&record.resource_id)
         .map_err(|_| TaskBuildError::InvalidRecord("invalid task ID".into()))?;
-    let manifest = manifest_for(state_directory, &id, &artifact)?;
+    let artifact_root = if kind == TaskActionKindRecord::Run {
+        run_root
+    } else {
+        state_directory
+    };
+    let manifest = manifest_for(artifact_root, &id, &artifact)?;
     record.validate(&manifest).map_err(|error| {
         TaskBuildError::InvalidRecord(format!("invalid built task record: {error:?}"))
     })?;

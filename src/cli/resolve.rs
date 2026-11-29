@@ -1,0 +1,439 @@
+//! Manual task resolution presentation and confirmation.
+
+use std::fs;
+use std::io::{self, BufRead, Write};
+
+use crate::application::task::{
+    TaskObserveError, observe_recorded_task, recorded_observe_approval,
+};
+use crate::declaration::runtime_config::RuntimeConfig;
+use crate::inspection::task_approval::{ApprovalChoice, ApprovalSet};
+use crate::loader::MachinePaths;
+use crate::state::task_document::{
+    ResolutionChoice, ResolutionInspectionError, ResolutionObservation, TaskDocumentError,
+    TaskLockedDocument, TaskStateDocument,
+};
+use crate::state::task_record::{
+    TaskActionKindRecord, TaskActionRecord, TaskActionStatusRecord, TaskObservationResultRecord,
+    TaskObservationSourceRecord,
+};
+
+use super::args::{ResolutionChoice as CliChoice, ResolveCommand};
+
+pub(super) fn run(
+    command: &ResolveCommand,
+    machine: &MachinePaths,
+    input: &mut impl BufRead,
+    interactive: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    let state_directory = &machine.state_directory;
+    let document = match TaskStateDocument::read_for_resolution(
+        state_directory,
+        &command.operation_id,
+        &command.action_id,
+    ) {
+        Ok(document) => document,
+        Err(error) => {
+            writeln!(err, "invalid resolution target: {error}")?;
+            return Ok(error_exit_code(&error));
+        }
+    };
+    let Some(action) = document
+        .operation()
+        .filter(|operation| operation.id() == command.operation_id)
+        .and_then(|operation| operation.task_action(&command.action_id))
+    else {
+        writeln!(err, "invalid resolution target: action is absent")?;
+        return Ok(2);
+    };
+    if !matches!(
+        action.status,
+        TaskActionStatusRecord::Running | TaskActionStatusRecord::Uncertain
+    ) {
+        writeln!(err, "invalid resolution target: action is not unresolved")?;
+        return Ok(2);
+    }
+    let snapshot = match document.snapshot_bytes() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            writeln!(err, "invalid resolution state: {error}")?;
+            return Ok(2);
+        }
+    };
+    let runtime_path = machine.runtime_directory.as_path().join("loadout.yaml");
+    let mut approvals = match saved_approvals(&runtime_path) {
+        Ok(approvals) => approvals,
+        Err(error) => {
+            writeln!(err, "invalid runtime approval file: {error}")?;
+            return Ok(2);
+        }
+    };
+    let unavailable = document.observation_unavailable_reason(state_directory, &command.action_id);
+    let initial_artifact_states =
+        match artifact_states(&document, state_directory, &command.action_id) {
+            Ok(states) => states,
+            Err(error) => {
+                writeln!(err, "invalid resolution artifact: {error}")?;
+                return Ok(error_exit_code(&error));
+            }
+        };
+    if unavailable.is_none() {
+        authorize_once(
+            action,
+            command.allow_observe,
+            interactive,
+            input,
+            err,
+            &mut approvals,
+        )?;
+    }
+    let observation = observe(state_directory.as_path(), action, unavailable, &approvals);
+    present(
+        out,
+        &command.operation_id,
+        &command.action_id,
+        action,
+        &observation,
+        initial_artifact_states,
+        command.choice,
+    )?;
+    out.flush()?;
+    let Some(choice) = command.choice else {
+        return Ok(0);
+    };
+    let choice = match choice {
+        CliChoice::Applied => ResolutionChoice::Applied,
+        CliChoice::Removed => ResolutionChoice::Removed,
+        CliChoice::ForgetKnown => ResolutionChoice::ForgetKnown,
+    };
+    let mut locked = match TaskLockedDocument::open_for_resolution(
+        state_directory.clone(),
+        &command.operation_id,
+        &command.action_id,
+    ) {
+        Ok(locked) => locked,
+        Err(error) => {
+            writeln!(err, "resolution state changed or cannot be locked: {error}")?;
+            return Ok(error_exit_code(&error));
+        }
+    };
+    let rechecked_snapshot = match locked.document().snapshot_bytes() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            writeln!(err, "resolution state cannot be rechecked: {error}")?;
+            return Ok(error_exit_code(&error));
+        }
+    };
+    if rechecked_snapshot != snapshot {
+        writeln!(err, "resolution state changed; review the action again")?;
+        return Ok(2);
+    }
+    let rechecked_artifact_states =
+        match artifact_states(locked.document(), state_directory, &command.action_id) {
+            Ok(states) => states,
+            Err(error) => {
+                writeln!(err, "resolution artifact cannot be rechecked: {error}")?;
+                return Ok(error_exit_code(&error));
+            }
+        };
+    if rechecked_artifact_states != initial_artifact_states {
+        writeln!(err, "resolution artifact changed; review the action again")?;
+        return Ok(2);
+    }
+    let Some(rechecked_action) = locked
+        .document()
+        .operation()
+        .filter(|operation| operation.id() == command.operation_id)
+        .and_then(|operation| operation.task_action(&command.action_id))
+    else {
+        writeln!(err, "resolution target changed")?;
+        return Ok(2);
+    };
+    let rechecked_unavailable = locked
+        .document()
+        .observation_unavailable_reason(state_directory, &command.action_id);
+    let rechecked_observation = observe(
+        state_directory.as_path(),
+        rechecked_action,
+        rechecked_unavailable,
+        &approvals,
+    );
+    if observation != rechecked_observation {
+        writeln!(
+            err,
+            "resolution observation changed; review the action again"
+        )?;
+        return Ok(2);
+    }
+    let audit_preview = match locked.document().preview_resolution(
+        &command.operation_id,
+        &command.action_id,
+        choice,
+        rechecked_observation,
+    ) {
+        Ok(preview) => preview,
+        Err(error) => {
+            writeln!(err, "invalid resolution choice or state: {error}")?;
+            return Ok(2);
+        }
+    };
+    writeln!(out, "planned state delta: {}", audit_preview["known_delta"])?;
+    writeln!(
+        out,
+        "planned topology delta: {}",
+        audit_preview["topology_delta"]
+    )?;
+    out.flush()?;
+    if !command.yes {
+        if !interactive {
+            writeln!(
+                err,
+                "confirmation unavailable: non-interactive resolve requires --yes"
+            )?;
+            return Ok(2);
+        }
+        write!(err, "Apply this manual resolution? [y/N] ")?;
+        err.flush()?;
+        let mut response = String::new();
+        input.read_line(&mut response)?;
+        if !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            writeln!(err, "resolution cancelled: confirmation not granted")?;
+            return Ok(2);
+        }
+    }
+    let final_unavailable = locked
+        .document()
+        .observation_unavailable_reason(state_directory, &command.action_id);
+    let final_observation = observe(
+        state_directory.as_path(),
+        rechecked_action,
+        final_unavailable,
+        &approvals,
+    );
+    if final_observation != rechecked_observation {
+        writeln!(
+            err,
+            "resolution observation changed; review the action again"
+        )?;
+        return Ok(2);
+    }
+    match locked.resolve(
+        &command.operation_id,
+        &command.action_id,
+        choice,
+        final_observation,
+        &snapshot,
+        rechecked_artifact_states,
+    ) {
+        Ok(()) => {
+            writeln!(
+                out,
+                "resolved {} in {}",
+                command.action_id, command.operation_id
+            )?;
+            Ok(0)
+        }
+        Err(error) => {
+            writeln!(err, "resolution failed: {error}")?;
+            Ok(error_exit_code(&error))
+        }
+    }
+}
+
+fn artifact_states(
+    document: &TaskStateDocument,
+    state_directory: &crate::domain::paths::ResolvedPath,
+    action_id: &str,
+) -> Result<(&'static str, &'static str), TaskDocumentError> {
+    Ok((
+        document.artifact_state_for_resolution(state_directory, action_id, true)?,
+        document.artifact_state_for_resolution(state_directory, action_id, false)?,
+    ))
+}
+
+fn error_exit_code(error: &TaskDocumentError) -> u8 {
+    if matches!(error, TaskDocumentError::Repository(_)) {
+        1
+    } else {
+        2
+    }
+}
+
+fn saved_approvals(path: &std::path::Path) -> io::Result<ApprovalSet> {
+    let saved = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            let document = fs::read_to_string(path)?;
+            RuntimeConfig::parse(&document)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+                .approvals()
+                .to_vec()
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid runtime file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    Ok(ApprovalSet::new(&saved))
+}
+
+fn authorize_once(
+    action: &TaskActionRecord,
+    allow_observe: bool,
+    interactive: bool,
+    input: &mut impl BufRead,
+    prompt: &mut impl Write,
+    approvals: &mut ApprovalSet,
+) -> io::Result<()> {
+    let source = observation_source(action);
+    let Ok(approval) = recorded_observe_approval(action, source) else {
+        return Ok(());
+    };
+    if approvals.is_allowed(&approval) {
+        return Ok(());
+    }
+    if !allow_observe && !interactive {
+        return Ok(());
+    }
+    let execution = match source {
+        TaskObservationSourceRecord::Old => action
+            .old_effect
+            .as_ref()
+            .and_then(|effect| effect.observe.as_ref()),
+        TaskObservationSourceRecord::Desired => {
+            action.final_effect.as_ref().map(|effect| &effect.observe)
+        }
+    };
+    writeln!(prompt, "Task observation requesting one-time permission:")?;
+    writeln!(
+        prompt,
+        "  {} | {} | {} | {}",
+        approval.resource_id(),
+        approval.environment_config(),
+        approval.observe_hash(),
+        execution
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(io::Error::other)?
+            .unwrap_or_else(|| "unavailable".into())
+    )?;
+    writeln!(
+        prompt,
+        "The author must make observe side-effect-free and accurate; Loadout cannot isolate external effects or detect secrets."
+    )?;
+    if allow_observe {
+        approvals.grant(&[approval], ApprovalChoice::Once);
+        return Ok(());
+    }
+    write!(prompt, "Allow this observation once? [y/N] ")?;
+    prompt.flush()?;
+    let mut response = String::new();
+    input.read_line(&mut response)?;
+    if matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        approvals.grant(&[approval], ApprovalChoice::Once);
+    }
+    Ok(())
+}
+
+fn observation_source(action: &TaskActionRecord) -> TaskObservationSourceRecord {
+    match action.kind {
+        TaskActionKindRecord::Run => TaskObservationSourceRecord::Desired,
+        TaskActionKindRecord::Remove | TaskActionKindRecord::Release => {
+            TaskObservationSourceRecord::Old
+        }
+    }
+}
+
+fn observe(
+    state_directory: &std::path::Path,
+    action: &TaskActionRecord,
+    unavailable: Option<crate::state::task_document::ResolutionUnavailableReason>,
+    approvals: &ApprovalSet,
+) -> ResolutionObservation {
+    if let Some(reason) = unavailable {
+        return ResolutionObservation::Unavailable { reason };
+    }
+    match observe_recorded_task(
+        state_directory,
+        action,
+        observation_source(action),
+        approvals,
+    ) {
+        Ok(TaskObservationResultRecord::Satisfied) => ResolutionObservation::Satisfied,
+        Ok(TaskObservationResultRecord::Unsatisfied) => ResolutionObservation::Unsatisfied,
+        Err(TaskObserveError::Unapproved) => ResolutionObservation::Unobserved,
+        Err(error) => ResolutionObservation::InspectionError {
+            reason: match error {
+                TaskObserveError::CommandError => ResolutionInspectionError::CommandError,
+                TaskObserveError::Timeout => ResolutionInspectionError::Timeout,
+                TaskObserveError::Conflict => ResolutionInspectionError::Conflict,
+                TaskObserveError::Unavailable | TaskObserveError::Unapproved => {
+                    ResolutionInspectionError::Unavailable
+                }
+            },
+        },
+    }
+}
+
+fn present(
+    out: &mut impl Write,
+    operation_id: &str,
+    action_id: &str,
+    action: &TaskActionRecord,
+    observation: &ResolutionObservation,
+    artifact_states: (&str, &str),
+    choice: Option<CliChoice>,
+) -> io::Result<()> {
+    writeln!(out, "manual resolution: {operation_id}/{action_id}")?;
+    writeln!(out, "  resource: {}", action.resource_id)?;
+    writeln!(
+        out,
+        "  action: {:?}, status: {:?}",
+        action.kind, action.status
+    )?;
+    writeln!(out, "  precondition: {:?}", action.precondition)?;
+    writeln!(out, "  postcondition: {:?}", action.postcondition)?;
+    if let Some(old) = &action.old_effect {
+        writeln!(
+            out,
+            "  old Known: definition {}, observe {}, removal {:?}, managed fields {:?}",
+            action
+                .old_definition_hash
+                .as_deref()
+                .unwrap_or("unavailable"),
+            old.observe_hash,
+            old.removal,
+            old.managed_data.keys().collect::<Vec<_>>()
+        )?;
+        writeln!(
+            out,
+            "  old artifact: {} ({})",
+            old.artifact.path, artifact_states.0
+        )?;
+    } else {
+        writeln!(out, "  old Known: absent")?;
+    }
+    if let Some(final_effect) = &action.final_effect {
+        writeln!(
+            out,
+            "  final artifact: {} ({})",
+            final_effect.artifact.path, artifact_states.1
+        )?;
+    } else {
+        writeln!(out, "  final artifact: not-recorded")?;
+    }
+    writeln!(out, "  observation: {observation:?}")?;
+    if let Some(choice) = choice {
+        writeln!(out, "  choice: {choice:?}")?;
+        writeln!(
+            out,
+            "The choice records your judgment. Loadout cannot verify or roll back external task effects."
+        )?;
+    }
+    Ok(())
+}

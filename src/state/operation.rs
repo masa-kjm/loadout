@@ -3197,7 +3197,7 @@ impl OperationRecord {
     }
 }
 
-fn topology_belongs_to_node(
+pub(super) fn topology_belongs_to_node(
     node: &GraphAction,
     stale: &crate::domain::known::StaleTopologySnapshot,
 ) -> bool {
@@ -3414,7 +3414,7 @@ fn topology_belongs_to_node(
             .all(|replacement| stale_barriers.contains(&&replacement.before))
 }
 
-fn apply_projected_facts(
+pub(super) fn apply_projected_facts(
     projected: &mut crate::domain::known::StaleTopologySnapshot,
     delta: &crate::domain::known::TopologyDelta,
 ) {
@@ -3474,19 +3474,22 @@ fn apply_projected_facts(
     );
 }
 
-fn is_current_role(role: ActionRole) -> bool {
+pub(super) fn is_current_role(role: ActionRole) -> bool {
     matches!(
         role,
         ActionRole::CurrentCreate | ActionRole::CurrentChange | ActionRole::CurrentHandoff
     )
 }
 
-fn role_matches(role: ActionRole, kind: ActionKind) -> bool {
+pub(super) fn role_matches(role: ActionRole, kind: ActionKind) -> bool {
     matches!(
         (role, kind),
         (
             ActionRole::CurrentCreate,
-            ActionKind::CreateLink | ActionKind::CreateCopy | ActionKind::CreateDirectoryLink
+            ActionKind::CreateLink
+                | ActionKind::CreateCopy
+                | ActionKind::CreateDirectoryLink
+                | ActionKind::RunTask
         ) | (
             ActionRole::CurrentChange,
             ActionKind::ReplaceLink
@@ -3495,17 +3498,22 @@ fn role_matches(role: ActionRole, kind: ActionKind) -> bool {
                 | ActionKind::RelocateCopy
                 | ActionKind::ReplaceDirectoryLink
                 | ActionKind::RelocateDirectoryLink
+                | ActionKind::RunTask
         ) | (
             ActionRole::CurrentHandoff,
             ActionKind::ReplaceOwnership | ActionKind::ReplaceEffect
         ) | (
             ActionRole::StaleRemove,
-            ActionKind::RemoveLink | ActionKind::RemoveCopy | ActionKind::RemoveDirectoryLink
+            ActionKind::RemoveLink
+                | ActionKind::RemoveCopy
+                | ActionKind::RemoveDirectoryLink
+                | ActionKind::RemoveTask
+                | ActionKind::ReleaseTask
         ) | (ActionRole::ForgetMissing, ActionKind::ForgetMissing)
     )
 }
 
-fn role_for_kind(kind: ActionKind) -> Option<ActionRole> {
+pub(super) fn role_for_kind(kind: ActionKind) -> Option<ActionRole> {
     Some(match kind {
         ActionKind::CreateLink | ActionKind::CreateCopy | ActionKind::CreateDirectoryLink => {
             ActionRole::CurrentCreate
@@ -3528,23 +3536,23 @@ fn role_for_kind(kind: ActionKind) -> Option<ActionRole> {
     })
 }
 
-fn is_sorted_unique(values: &[String]) -> bool {
+pub(super) fn is_sorted_unique(values: &[String]) -> bool {
     values.windows(2).all(|pair| pair[0] < pair[1])
 }
 
-fn stage_id_is_canonical(id: &str) -> bool {
+pub(super) fn stage_id_is_canonical(id: &str) -> bool {
     id.strip_prefix("stage/").is_some_and(|suffix| {
         suffix.split('/').count() == 2 && FullyQualifiedResourceId::parse(suffix).is_ok()
     })
 }
 
-fn stage_root(id: &str) -> Option<&str> {
+pub(super) fn stage_root(id: &str) -> Option<&str> {
     let suffix = id.strip_prefix("stage/")?;
     let (root, phase) = suffix.split_once('/')?;
     (!root.is_empty() && !phase.is_empty() && !phase.contains('/')).then_some(root)
 }
 
-fn collect_barrier_ancestors<'a>(
+pub(super) fn collect_barrier_ancestors<'a>(
     id: &'a str,
     barriers: &BTreeMap<&'a str, &'a GraphBarrier>,
     visiting: &mut BTreeSet<&'a str>,
@@ -3571,7 +3579,7 @@ fn collect_barrier_ancestors<'a>(
     Some(ancestors)
 }
 
-fn graph_cycle<'a>(start: &'a str, outgoing: &BTreeMap<&'a str, Vec<&'a str>>) -> bool {
+pub(super) fn graph_cycle<'a>(start: &'a str, outgoing: &BTreeMap<&'a str, Vec<&'a str>>) -> bool {
     fn visit<'a>(
         node: &'a str,
         outgoing: &BTreeMap<&'a str, Vec<&'a str>>,
@@ -3707,6 +3715,25 @@ impl std::error::Error for OperationRecordError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_graph_roles_match_the_recorded_action_kind() {
+        assert!(role_matches(ActionRole::CurrentCreate, ActionKind::RunTask));
+        assert!(role_matches(ActionRole::CurrentChange, ActionKind::RunTask));
+        assert!(role_matches(
+            ActionRole::StaleRemove,
+            ActionKind::RemoveTask
+        ));
+        assert!(role_matches(
+            ActionRole::StaleRemove,
+            ActionKind::ReleaseTask
+        ));
+        assert!(!role_matches(
+            ActionRole::CurrentCreate,
+            ActionKind::RemoveTask
+        ));
+        assert!(!role_matches(ActionRole::StaleRemove, ActionKind::RunTask));
+    }
 
     fn directory_known(id: &str, source: &str, target: &str) -> KnownDirectoryLink {
         let root = std::env::temp_dir().join("loadout-directory-operation-test");

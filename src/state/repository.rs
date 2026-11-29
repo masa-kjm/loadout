@@ -78,9 +78,13 @@ fn migration_publication_boundary(point: MigrationPublicationFault) -> io::Resul
 }
 
 /// A complete in-memory state snapshot validated against the v0.2.0 state schema.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PersistedState {
     known: KnownState,
+    task_known: std::collections::BTreeMap<
+        crate::domain::ids::FullyQualifiedResourceId,
+        crate::state::task_record::TaskKnownMember,
+    >,
     active_operation: Option<OperationRecord>,
 }
 
@@ -90,9 +94,21 @@ impl PersistedState {
         known: KnownState,
         active_operation: Option<OperationRecord>,
     ) -> Result<Self, StateDecodeError> {
+        Self::from_parts_with_tasks(known, std::collections::BTreeMap::new(), active_operation)
+    }
+
+    pub(super) fn from_parts_with_tasks(
+        known: KnownState,
+        task_known: std::collections::BTreeMap<
+            crate::domain::ids::FullyQualifiedResourceId,
+            crate::state::task_record::TaskKnownMember,
+        >,
+        active_operation: Option<OperationRecord>,
+    ) -> Result<Self, StateDecodeError> {
         let resource_ids = known
             .resources()
             .map(|resource| resource.resource_id())
+            .chain(task_known.keys())
             .collect::<BTreeSet<_>>();
         let topology = known.topology();
         if topology
@@ -136,6 +152,7 @@ impl PersistedState {
         }
         Ok(Self {
             known,
+            task_known,
             active_operation,
         })
     }
@@ -147,6 +164,15 @@ impl PersistedState {
     /// Verified historical facts supplied to the planner.
     pub(crate) fn known(&self) -> &KnownState {
         &self.known
+    }
+
+    pub(crate) fn task_known(
+        &self,
+    ) -> &std::collections::BTreeMap<
+        crate::domain::ids::FullyQualifiedResourceId,
+        crate::state::task_record::TaskKnownMember,
+    > {
+        &self.task_known
     }
 
     /// A started operation whose result may need recovery, if any.
@@ -259,6 +285,13 @@ impl StateRepository {
         })
     }
 
+    /// Acquires the lock without the temporary normal-command task gate for the internal task codec.
+    pub(crate) fn acquire_exclusive_for_task(
+        &self,
+    ) -> Result<MigrationLockedStateRepository, StateRepositoryError> {
+        self.acquire_exclusive_for_migration()
+    }
+
     fn state_file_path(&self) -> PathBuf {
         self.state_directory.as_ref().join(STATE_FILE_NAME)
     }
@@ -309,6 +342,235 @@ pub(crate) struct MigrationLockedStateRepository {
 }
 
 impl MigrationLockedStateRepository {
+    /// Returns an absent state as `None` for the first internal task operation.
+    pub(crate) fn read_task_source(&self) -> Result<Option<Vec<u8>>, StateRepositoryError> {
+        let path = self.repository.state_file_path();
+        let named = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(StateRepositoryError::StateRead { path, source }),
+        };
+        if !named.is_file() || crate::filesystem::is_link_or_reparse_point(&named) {
+            return Err(StateRepositoryError::StateRead {
+                path,
+                source: io::Error::other("task state is not a plain file"),
+            });
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|source| StateRepositoryError::StateRead {
+                path: path.clone(),
+                source,
+            })?;
+        let opened = file
+            .metadata()
+            .map_err(|source| StateRepositoryError::StateRead {
+                path: path.clone(),
+                source,
+            })?;
+        if !same_task_state_file(&named, &opened) {
+            return Err(StateRepositoryError::StateRead {
+                path,
+                source: io::Error::other("task state file identity changed"),
+            });
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|source| {
+            StateRepositoryError::StateRead {
+                path: path.clone(),
+                source,
+            }
+        })?;
+        let after =
+            fs::symlink_metadata(&path).map_err(|source| StateRepositoryError::StateRead {
+                path: path.clone(),
+                source,
+            })?;
+        if crate::filesystem::is_link_or_reparse_point(&after)
+            || !same_task_state_file(&opened, &after)
+        {
+            return Err(StateRepositoryError::StateRead {
+                path,
+                source: io::Error::other("task state file identity changed during read"),
+            });
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Proves the state channel is writable before a task operation is recorded.
+    pub(crate) fn preflight_task_writable(&self) -> Result<(), StateRepositoryError> {
+        self._lock
+            .file
+            .sync_all()
+            .map_err(|source| StateRepositoryError::StateWritePreflight {
+                state_directory: self.repository.state_directory.as_ref().to_path_buf(),
+                source,
+            })?;
+        let directory = self.repository.state_directory.as_ref();
+        let metadata = fs::metadata(directory).map_err(|source| {
+            StateRepositoryError::StateWritePreflight {
+                state_directory: directory.to_path_buf(),
+                source,
+            }
+        })?;
+        if metadata.permissions().readonly() {
+            return Err(StateRepositoryError::StateWritePreflight {
+                state_directory: directory.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "state directory is read-only",
+                ),
+            });
+        }
+        match OpenOptions::new()
+            .write(true)
+            .open(self.repository.state_file_path())
+        {
+            Ok(file) => {
+                file.sync_all()
+                    .map_err(|source| StateRepositoryError::StateWritePreflight {
+                        state_directory: directory.to_path_buf(),
+                        source,
+                    })
+            }
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(StateRepositoryError::StateWritePreflight {
+                state_directory: directory.to_path_buf(),
+                source,
+            }),
+        }
+    }
+
+    /// Atomically publishes a fully validated task state generation under the held lock.
+    pub(crate) fn publish_task_candidate(
+        &self,
+        expected_source: Option<&[u8]>,
+        candidate: &[u8],
+        validate: impl Fn(&[u8]) -> Result<(), String>,
+    ) -> Result<(), StateRepositoryError> {
+        let state_path = self.repository.state_file_path();
+        let check_source = || -> Result<(), StateRepositoryError> {
+            let actual = self.read_task_source()?;
+            if actual.as_deref() != expected_source {
+                return Err(StateRepositoryError::Commit(CommitError::MigrationCheck {
+                    path: state_path.clone(),
+                    source: io::Error::other("task state changed under the lock"),
+                }));
+            }
+            if actual.is_some() {
+                let metadata = fs::symlink_metadata(&state_path).map_err(|source| {
+                    StateRepositoryError::StateRead {
+                        path: state_path.clone(),
+                        source,
+                    }
+                })?;
+                if !metadata.is_file() || crate::filesystem::is_link_or_reparse_point(&metadata) {
+                    return Err(StateRepositoryError::Commit(CommitError::MigrationCheck {
+                        path: state_path.clone(),
+                        source: io::Error::other("task state is not a plain file"),
+                    }));
+                }
+            }
+            Ok(())
+        };
+        validate(candidate).map_err(|message| {
+            StateRepositoryError::Commit(CommitError::MigrationCheck {
+                path: state_path.clone(),
+                source: io::Error::other(message),
+            })
+        })?;
+        check_source()?;
+        let temporary_path = migration_temporary_path(&self.repository)?;
+        let result = (|| {
+            let mut temporary = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary_path)
+                .map_err(|source| CommitError::TemporaryCreate {
+                    path: temporary_path.clone(),
+                    source,
+                })?;
+            temporary
+                .write_all(candidate)
+                .map_err(|source| CommitError::TemporaryWrite {
+                    path: temporary_path.clone(),
+                    source,
+                })?;
+            temporary
+                .sync_all()
+                .map_err(|source| CommitError::TemporaryFlush {
+                    path: temporary_path.clone(),
+                    source,
+                })?;
+            drop(temporary);
+            let reopened = read_task_plain_file(&temporary_path).map_err(|source| {
+                CommitError::MigrationCheck {
+                    path: temporary_path.clone(),
+                    source,
+                }
+            })?;
+            if reopened != candidate {
+                return Err(CommitError::MigrationCheck {
+                    path: temporary_path.clone(),
+                    source: io::Error::other("task temporary state bytes changed"),
+                });
+            }
+            validate(&reopened).map_err(|message| CommitError::MigrationCheck {
+                path: temporary_path.clone(),
+                source: io::Error::other(message),
+            })?;
+            check_source().map_err(|error| CommitError::MigrationCheck {
+                path: state_path.clone(),
+                source: io::Error::other(error.to_string()),
+            })?;
+            #[cfg(test)]
+            migration_publication_boundary(MigrationPublicationFault::Replace).map_err(
+                |source| CommitError::StateReplacement {
+                    temporary_path: temporary_path.clone(),
+                    state_path: state_path.clone(),
+                    source,
+                },
+            )?;
+            replace_migration_file(&temporary_path, &state_path).map_err(|source| {
+                CommitError::StateReplacement {
+                    temporary_path: temporary_path.clone(),
+                    state_path: state_path.clone(),
+                    source,
+                }
+            })?;
+            flush_state_directory(self.repository.state_directory.as_ref()).map_err(|source| {
+                CommitError::DirectoryFlushAfterReplacement {
+                    state_directory: self.repository.state_directory.as_ref().to_path_buf(),
+                    source,
+                }
+            })?;
+            #[cfg(test)]
+            migration_publication_boundary(MigrationPublicationFault::PostPublicationValidation)
+                .map_err(|source| CommitError::MigrationPostPublication {
+                    path: state_path.clone(),
+                    source,
+                })?;
+            Ok(())
+        })();
+        if result.is_err() && fs::symlink_metadata(&temporary_path).is_ok() {
+            let _ = fs::remove_file(&temporary_path);
+        }
+        result.map_err(StateRepositoryError::Commit)
+    }
+
     /// Reads opaque legacy bytes while holding the exclusive state lock.
     pub(crate) fn read_source(&self) -> Result<Vec<u8>, StateRepositoryError> {
         self.repository.read_source_for_migration()
@@ -494,6 +756,63 @@ impl MigrationLockedStateRepository {
         })();
         result.map_err(StateRepositoryError::Commit)
     }
+}
+
+fn read_task_plain_file(path: &Path) -> io::Result<Vec<u8>> {
+    let named = fs::symlink_metadata(path)?;
+    if !named.is_file() || crate::filesystem::is_link_or_reparse_point(&named) {
+        return Err(io::Error::other("task state entry is not a plain file"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    let opened = file.metadata()?;
+    if crate::filesystem::is_link_or_reparse_point(&opened)
+        || !same_task_state_file(&named, &opened)
+    {
+        return Err(io::Error::other(
+            "task state entry identity changed before read",
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    let after = fs::symlink_metadata(path)?;
+    if crate::filesystem::is_link_or_reparse_point(&after) || !same_task_state_file(&opened, &after)
+    {
+        return Err(io::Error::other(
+            "task state entry identity changed during read",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn same_task_state_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(windows)]
+fn same_task_state_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    left.volume_serial_number() == right.volume_serial_number()
+        && left.file_index() == right.file_index()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_task_state_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -1356,7 +1675,7 @@ fn new_operation_id() -> OperationId {
         .expect("generated operation IDs are always non-empty")
 }
 
-fn validate_succeeded_actions(
+pub(super) fn validate_succeeded_actions(
     known: &KnownState,
     operation: &OperationRecord,
 ) -> Result<(), StateDecodeError> {
@@ -1436,7 +1755,7 @@ fn validate_succeeded_actions(
 }
 
 /// A pending, running, failed, skipped, or uncertain stale action must retain the exact Known fact it was authorized to remove. Otherwise a corrupted record could be completed against a different historical resource.
-fn validate_unfinished_stale_action_known_state(
+pub(super) fn validate_unfinished_stale_action_known_state(
     known: &KnownState,
     operation: &OperationRecord,
 ) -> Result<(), StateDecodeError> {

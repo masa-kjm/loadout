@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -759,23 +760,122 @@ fn six_to_seven_rejects_active_operation_before_any_publication() {
 }
 
 #[test]
-fn schema_seven_task_action_and_manual_audit_stay_outside_normal_commands() {
-    for task_field in ["action", "manual_resolution"] {
+fn schema_seven_task_state_stays_outside_normal_commands() {
+    for task_field in ["known", "action", "manual_resolution"] {
         let fixture = Fixture::new();
         fixture.state(7);
         fixture.profile("base", 7);
         let state_path = fixture.root.join("state/loadout/state.json");
         let mut state: serde_json::Value =
             serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-        if task_field == "action" {
-            state["active_operation"] = serde_json::json!({
-                "id": "unfinished",
-                "desired_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-                "actions": {"a1": {"kind": "run_task", "resource_id": "base/job"}},
-                "schedule": ["a1"],
-                "skip_reasons": {},
-                "graph": {}
+        if task_field == "known" || task_field == "action" {
+            let working_directory = fixture.root.to_str().unwrap();
+            let observe = serde_json::json!({
+                "run": {"process": {"executable": fixture.root.join("unused-observe").to_str().unwrap(), "arguments": []}},
+                "working_directory": working_directory,
+                "inherit_env": [], "stdin": "closed", "timeout_seconds": 15
             });
+            let apply = serde_json::json!({
+                "execution": {
+                    "run": {"process": {"executable": fixture.root.join("unused-apply").to_str().unwrap(), "arguments": []}},
+                    "working_directory": working_directory,
+                    "inherit_env": [], "stdin": "closed"
+                }
+            });
+            let removal = serde_json::json!({"kind": "persistent"});
+            let manifest = serde_json::json!({
+                "format": "loadout.task-artifact.v1",
+                "observe": observe,
+                "apply": apply,
+                "removal": removal,
+                "files": []
+            });
+            let canonical = serde_json_canonicalizer::to_vec(&manifest).unwrap();
+            let artifact_digest = format!("{:x}", Sha256::digest(&canonical));
+            let artifact_path = format!("resources/base/job/sha256-{artifact_digest}");
+            let artifact_root = fixture.root.join("state/loadout").join(&artifact_path);
+            fs::create_dir_all(artifact_root.join("files")).unwrap();
+            fs::write(artifact_root.join("manifest.json"), canonical).unwrap();
+            let definition = serde_json::json!({
+                "format": "loadout.resolved-task.v1",
+                "type": "task",
+                "observe": manifest["observe"],
+                "apply": manifest["apply"],
+                "removal": manifest["removal"]
+            });
+            let definition_hash = format!(
+                "sha256:{:x}",
+                Sha256::digest(serde_json_canonicalizer::to_vec(&definition).unwrap())
+            );
+            let observe_hash = format!(
+                "sha256:{:x}",
+                Sha256::digest(
+                    serde_json_canonicalizer::to_vec(&serde_json::json!({
+                        "format": "loadout.task-observe.v1", "observe": manifest["observe"]
+                    }))
+                    .unwrap()
+                )
+            );
+            let artifact = serde_json::json!({"hash": format!("sha256:{artifact_digest}"), "path": artifact_path});
+            if task_field == "known" {
+                state["resources"]["base/job"] = serde_json::json!({
+                    "definition_hash": definition_hash,
+                    "effect": {
+                        "kind": "task",
+                        "environment_config": fixture.root.join("portable/config.yaml").to_str().unwrap(),
+                        "observe_hash": observe_hash,
+                        "observe": manifest["observe"],
+                        "artifact": artifact,
+                        "removal": {"kind": "persistent"},
+                        "managed_data": {},
+                        "origin": "execution"
+                    }
+                });
+            } else {
+                let empty_delta = serde_json::json!({
+                    "add_current_direct": [], "remove_current_direct": [],
+                    "add_historical_direct": [], "remove_historical_direct": [],
+                    "add_current_barriers": [], "remove_current_barriers": [],
+                    "add_historical_barriers": [], "remove_historical_barriers": [],
+                    "advance_current_barriers": [], "advance_historical_barriers": [],
+                    "replace_current_barriers": [], "replace_historical_barriers": []
+                });
+                let environment_config = fixture
+                    .root
+                    .join("portable/config.yaml")
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                state["active_operation"] = serde_json::json!({
+                    "id": "unfinished",
+                    "desired_hash": format!("sha256:{}", "0".repeat(64)),
+                    "actions": {"base/job": {
+                        "kind": "run_task", "resource_id": "base/job",
+                        "environment_config": environment_config,
+                        "definition_hash": definition_hash,
+                        "final_effect": {
+                            "kind": "task", "environment_config": environment_config,
+                            "observe_hash": observe_hash, "observe": manifest["observe"],
+                            "artifact": artifact, "removal": {"kind": "persistent"}
+                        },
+                        "artifact": artifact,
+                        "execution": manifest["apply"]["execution"],
+                        "precondition": {"kind": "task_observation", "source": "desired", "result": "unsatisfied"},
+                        "postcondition": {"kind": "task_observation", "source": "desired", "result": "satisfied"},
+                        "launch_attempted": false, "verified_outcome": null, "status": "pending"
+                    }},
+                    "schedule": ["base/job"], "skip_reasons": {},
+                    "graph": {
+                        "actions": [{
+                            "id": "base/job", "resource_id": "base/job", "role": "current_create",
+                            "topology_authority": {"current": [], "historical": []},
+                            "topology_delta": empty_delta
+                        }],
+                        "direct_edges": [], "barriers": [], "schedule": ["base/job"],
+                        "stale_topology_snapshot": {"current": [], "historical": []}
+                    }
+                });
+            }
         } else {
             state["manual_resolutions"] = serde_json::json!([{"id": "resolution-1"}]);
         }

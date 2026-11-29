@@ -39,7 +39,7 @@ use crate::state::repository::{CommitError, PersistedState};
 #[serde(deny_unknown_fields)]
 pub(super) struct StateDocument {
     schema_version: u32,
-    resources: BTreeMap<String, PersistedKnownResource>,
+    resources: BTreeMap<String, PersistedKnownMember>,
     applied_lifecycle_topology: PersistedTopology,
     active_operation: Option<PersistedOperationRecord>,
     manual_resolutions: Vec<serde_json::Value>,
@@ -53,10 +53,17 @@ impl StateDocument {
             .map(|resource| {
                 Ok((
                     resource.resource_id().as_str().to_owned(),
-                    PersistedKnownResource::from_known(resource)?,
+                    PersistedKnownMember::File(PersistedKnownResource::from_known(resource)?),
                 ))
             })
             .collect::<Result<BTreeMap<_, _>, CommitError>>()?;
+        let mut resources = resources;
+        for (id, task) in state.task_known() {
+            resources.insert(
+                id.as_str().to_owned(),
+                PersistedKnownMember::Task(Box::new(task.clone())),
+            );
+        }
         let active_operation = state
             .active_operation()
             .map(PersistedOperationRecord::from_operation)
@@ -84,7 +91,12 @@ impl StateDocument {
         let resources = self
             .resources
             .into_iter()
-            .map(|(resource_id, resource)| resource.into_known(resource_id))
+            .map(|(resource_id, resource)| match resource {
+                PersistedKnownMember::File(resource) => resource.into_known(resource_id),
+                PersistedKnownMember::Task(_) => Err(StateDecodeError::InvalidTopology(
+                    "task Known is not enabled in normal commands",
+                )),
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let known = KnownState::new(resources)
             .map_err(StateDecodeError::InvalidKnownState)?
@@ -101,21 +113,21 @@ impl StateDocument {
 ///
 /// Topology is state, not a reconstruction hint: all collections are canonical
 /// and source-array identity is preserved while decoding.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PersistedTopology {
+pub(super) struct PersistedTopology {
     current: Vec<PersistedTopologyFact>,
     historical: Vec<PersistedTopologyFact>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 enum PersistedTopologyFact {
     Direct(PersistedDirectEdge),
     Barrier(PersistedBarrier),
 }
 
-#[derive(Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(deny_unknown_fields)]
 struct PersistedDirectEdge {
     from: String,
@@ -123,7 +135,7 @@ struct PersistedDirectEdge {
     origin: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(deny_unknown_fields)]
 struct PersistedBarrier {
     id: String,
@@ -133,7 +145,7 @@ struct PersistedBarrier {
 }
 
 impl PersistedTopology {
-    fn from_topology(topology: &AppliedLifecycleTopology) -> Self {
+    pub(super) fn from_topology(topology: &AppliedLifecycleTopology) -> Self {
         Self {
             current: topology
                 .current_direct()
@@ -160,7 +172,7 @@ impl PersistedTopology {
         }
     }
 
-    fn into_topology(self) -> Result<AppliedLifecycleTopology, StateDecodeError> {
+    pub(super) fn into_topology(self) -> Result<AppliedLifecycleTopology, StateDecodeError> {
         let authority = self.into_authority()?;
         AppliedLifecycleTopology::try_new(
             authority.current_direct,
@@ -325,13 +337,20 @@ pub(crate) fn validate_current_state_bytes(bytes: &[u8]) -> Result<(), StateDeco
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum PersistedKnownMember {
+    File(PersistedKnownResource),
+    Task(Box<crate::state::task_record::TaskKnownMember>),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PersistedKnownResource {
+pub(super) struct PersistedKnownResource {
     definition_hash: String,
     effect: PersistedKnownEffect,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum PersistedKnownEffect {
     FileLink {
@@ -352,7 +371,7 @@ enum PersistedKnownEffect {
 }
 
 impl PersistedKnownResource {
-    fn from_known(resource: &KnownResource) -> Result<Self, CommitError> {
+    pub(super) fn from_known(resource: &KnownResource) -> Result<Self, CommitError> {
         match resource {
             KnownResource::FileLink(resource) => Ok(Self {
                 definition_hash: definition_hash_for_known(resource)
@@ -390,7 +409,10 @@ impl PersistedKnownResource {
         }
     }
 
-    fn into_known(self, raw_resource_id: String) -> Result<KnownResource, StateDecodeError> {
+    pub(super) fn into_known(
+        self,
+        raw_resource_id: String,
+    ) -> Result<KnownResource, StateDecodeError> {
         let resource_id = FullyQualifiedResourceId::parse(&raw_resource_id).map_err(|source| {
             StateDecodeError::InvalidResourceId {
                 value: raw_resource_id,
@@ -532,16 +554,16 @@ struct PersistedOperationRecord {
     graph: PersistedOperationGraph,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PersistedOperationGraph {
+pub(super) struct PersistedOperationGraph {
     actions: Vec<PersistedGraphAction>,
     direct_edges: Vec<PersistedGraphDirectEdge>,
     barriers: Vec<PersistedGraphBarrier>,
     schedule: Vec<String>,
     stale_topology_snapshot: PersistedTopology,
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedGraphAction {
     id: String,
@@ -550,14 +572,14 @@ struct PersistedGraphAction {
     topology_authority: PersistedTopology,
     topology_delta: PersistedTopologyDelta,
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedGraphDirectEdge {
     from: String,
     to: String,
     origin: String,
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedGraphBarrier {
     id: String,
@@ -566,13 +588,13 @@ struct PersistedGraphBarrier {
     output: Vec<String>,
     provenance: Vec<String>,
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedBarrierReplacement {
     before: PersistedBarrier,
     after: PersistedBarrier,
 }
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedTopologyDelta {
     add_current_direct: Vec<PersistedDirectEdge>,
@@ -695,7 +717,7 @@ impl PersistedOperationRecord {
 }
 
 impl PersistedOperationGraph {
-    fn from_graph(graph: &PlannedActionGraph) -> Self {
+    pub(super) fn from_graph(graph: &PlannedActionGraph) -> Self {
         Self {
             actions: graph
                 .actions
@@ -731,7 +753,7 @@ impl PersistedOperationGraph {
             )),
         }
     }
-    fn into_graph(self) -> Result<PlannedActionGraph, StateDecodeError> {
+    pub(super) fn into_graph(self) -> Result<PlannedActionGraph, StateDecodeError> {
         let topology = self.stale_topology_snapshot.into_authority()?;
         let actions = self
             .actions
@@ -962,9 +984,9 @@ fn persisted_to_delta(delta: PersistedTopologyDelta) -> Result<TopologyDelta, St
     })
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PersistedRecordedAction {
+pub(crate) struct PersistedRecordedAction {
     kind: PersistedActionKind,
     resource_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -998,14 +1020,14 @@ struct PersistedRecordedAction {
     status: PersistedActionStatus,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 enum PersistedActionCondition {
     Legacy(PersistedTargetCondition),
     Directory(PersistedDirectoryCondition),
 }
 
-#[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(untagged)]
 enum PersistedDirectoryCondition {
     Single(PersistedDirectoryPredicate),
@@ -1013,28 +1035,28 @@ enum PersistedDirectoryCondition {
     Final(PersistedDirectoryFinalCondition),
 }
 
-#[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PersistedDirectoryRelocateCondition {
     old: PersistedDirectoryPredicate,
     new: PersistedDirectoryPredicate,
 }
 
-#[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PersistedDirectoryFinalCondition {
     target: PersistedDirectoryPredicate,
     temporary: PersistedDirectoryPredicate,
 }
 
-#[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PersistedDirectoryTemporary {
     path: String,
     predicate: PersistedDirectoryPredicate,
 }
 
-#[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PersistedDirectoryPredicate {
     kind: PersistedDirectoryPredicateKind,
@@ -1043,7 +1065,7 @@ struct PersistedDirectoryPredicate {
     link_target: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum PersistedDirectoryPredicateKind {
     Missing,
@@ -1226,7 +1248,7 @@ impl PersistedRecordedAction {
         })
     }
 
-    fn from_action(action: &RecordedAction) -> Result<Self, CommitError> {
+    pub(super) fn from_action(action: &RecordedAction) -> Result<Self, CommitError> {
         let kind = match action.kind() {
             ActionKind::CreateLink => PersistedActionKind::CreateLink,
             ActionKind::ReplaceLink => PersistedActionKind::ReplaceLink,
@@ -1367,7 +1389,7 @@ impl PersistedRecordedAction {
         })
     }
 
-    fn into_action(self) -> Result<RecordedAction, StateDecodeError> {
+    pub(super) fn into_action(self) -> Result<RecordedAction, StateDecodeError> {
         let resource_id = FullyQualifiedResourceId::parse(&self.resource_id).map_err(|source| {
             StateDecodeError::InvalidResourceId {
                 value: self.resource_id.clone(),
@@ -1744,7 +1766,7 @@ fn directory_simple_conditions(
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum PersistedActionKind {
     CreateLink,
@@ -1764,7 +1786,7 @@ enum PersistedActionKind {
     RemoveDirectoryLink,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum PersistedActionStatus {
     Pending,
@@ -1799,7 +1821,7 @@ impl PersistedActionStatus {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedTargetCondition {
     target: PersistedTargetKind,
@@ -1879,7 +1901,7 @@ impl PersistedTargetCondition {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum PersistedTargetKind {
     Missing,
@@ -2114,6 +2136,21 @@ impl std::error::Error for StateDecodeError {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn file_action_adapter_round_trips_inside_a_mixed_operation_map() {
+        let fixture = document_fixture("create_link", "pending");
+        let wire = fixture["active_operation"]["actions"]["a1"].clone();
+        let persisted: PersistedRecordedAction = serde_json::from_value(wire.clone()).unwrap();
+        let recorded = persisted.clone().into_action().unwrap();
+        assert_eq!(recorded.kind(), ActionKind::CreateLink);
+        assert_eq!(recorded.resource_id().as_str(), "base/config");
+        let encoded = PersistedRecordedAction::from_action(&recorded).unwrap();
+        assert_eq!(serde_json::to_value(encoded).unwrap(), wire);
+        let mut malformed = wire;
+        malformed["launch_attempted"] = json!(false);
+        assert!(serde_json::from_value::<PersistedRecordedAction>(malformed).is_err());
+    }
 
     #[test]
     fn topology_decoder_rejects_direct_facts_after_barriers() {

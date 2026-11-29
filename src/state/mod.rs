@@ -6,3 +6,6 @@ mod codec;
 pub(crate) use codec::validate_current_state_bytes;
 pub(crate) mod operation;
 pub(crate) mod repository;
+pub(crate) mod task_artifact;
+pub(crate) mod task_document;
+pub(crate) mod task_record;

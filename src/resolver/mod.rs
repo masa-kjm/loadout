@@ -33,7 +33,8 @@ use crate::inspection::source::{
 };
 
 mod task;
-use task::{ResolvedTaskInput, TaskSourceProof};
+use task::ResolvedTaskInput;
+pub(crate) use task::{TaskSourceProof, TaskSourceRole};
 
 /// Canonical Desired state and the source proofs needed to execute it safely.
 ///

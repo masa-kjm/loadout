@@ -457,41 +457,7 @@ pub(super) fn status(out: &mut impl Write, report: &StatusReport) -> io::Result<
                     "{}: desired-to-known: {relationship}",
                     resource.resource_id
                 )?;
-                match &resource.actual {
-                    StatusActual::Available(actual) => {
-                        let (comparison, category) = match resource.relationship() {
-                            StatusRelationship::DesiredOnly => {
-                                ("desired-to-actual", "desired_target_observation")
-                            }
-                            StatusRelationship::DefinitionsMatch
-                                if expected_category(actual).is_some() =>
-                            {
-                                ("known-to-actual", "recorded_and_expected")
-                            }
-                            _ => match expected_category(actual) {
-                                Some(category) => ("known-to-actual", category),
-                                None => ("known-to-actual", "drifted"),
-                            },
-                        };
-                        writeln!(
-                            out,
-                            "  {comparison}: {category}: {}: {}",
-                            actual.target_path(),
-                            observation(actual)
-                        )?;
-                    }
-                    StatusActual::Unavailable(StatusUnavailable::InspectorInitialization) => {
-                        let (comparison, category) = unavailable_status_category(resource);
-                        writeln!(
-                            out,
-                            "  {comparison}: {category}: unavailable: inspector initialization failed"
-                        )?;
-                    }
-                    StatusActual::Unavailable(StatusUnavailable::Observation(error)) => {
-                        let (comparison, category) = unavailable_status_category(resource);
-                        writeln!(out, "  {comparison}: {category}: unavailable: {error}")?;
-                    }
-                }
+                render_file_status_actual(out, resource, "")?;
             }
         }
         StatusDesired::Unavailable(error) => {
@@ -526,7 +492,50 @@ pub(super) fn status(out: &mut impl Write, report: &StatusReport) -> io::Result<
 }
 
 /// Renders independently observed file and task facts from a read-only query.
-#[allow(dead_code)]
+fn render_file_status_actual(
+    out: &mut impl Write,
+    resource: &crate::application::queries::StatusResource,
+    prefix: &str,
+) -> io::Result<()> {
+    match &resource.actual {
+        StatusActual::Available(actual) => {
+            let (comparison, category) = match resource.relationship() {
+                StatusRelationship::DesiredOnly => {
+                    ("desired-to-actual", "desired_target_observation")
+                }
+                StatusRelationship::DefinitionsMatch if expected_category(actual).is_some() => {
+                    ("known-to-actual", "recorded_and_expected")
+                }
+                _ => match expected_category(actual) {
+                    Some(category) => ("known-to-actual", category),
+                    None => ("known-to-actual", "drifted"),
+                },
+            };
+            writeln!(
+                out,
+                "  {prefix}{comparison}: {category}: {}: {}",
+                actual.target_path(),
+                observation(actual)
+            )?;
+        }
+        StatusActual::Unavailable(StatusUnavailable::InspectorInitialization) => {
+            let (comparison, category) = unavailable_status_category(resource);
+            writeln!(
+                out,
+                "  {prefix}{comparison}: {category}: unavailable: inspector initialization failed"
+            )?;
+        }
+        StatusActual::Unavailable(StatusUnavailable::Observation(error)) => {
+            let (comparison, category) = unavailable_status_category(resource);
+            writeln!(
+                out,
+                "  {prefix}{comparison}: {category}: unavailable: {error}"
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn task_inspection(
     out: &mut impl Write,
     report: &TaskInspectionReport,
@@ -584,21 +593,20 @@ pub(super) fn task_inspection(
             writeln!(out, "{id}: desired-to-known: {relationship}")?;
         }
         if let Some(file) = file {
-            let comparison = if file.desired.is_some() && file.known.is_none() {
-                "desired-to-actual"
-            } else {
-                "known-to-actual"
-            };
-            match &file.actual {
-                StatusActual::Available(actual) => writeln!(
-                    out,
-                    "  file {comparison}: {}: {}",
-                    actual.target_path(),
-                    observation(actual)
-                )?,
-                StatusActual::Unavailable(reason) => {
-                    writeln!(out, "  file {comparison}: unavailable: {reason:?}")?;
+            if diff {
+                match &file.actual {
+                    StatusActual::Available(actual) => writeln!(
+                        out,
+                        "  file known-to-actual: {}: {}",
+                        actual.target_path(),
+                        observation(actual)
+                    )?,
+                    StatusActual::Unavailable(reason) => {
+                        writeln!(out, "  file known-to-actual: unavailable: {reason:?}")?;
+                    }
                 }
+            } else {
+                render_file_status_actual(out, file, "file ")?;
             }
         }
         if let Some(task) = task {

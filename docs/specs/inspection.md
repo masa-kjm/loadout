@@ -11,7 +11,7 @@ The [CLI](cli.md) specification owns shared help, configuration-selection, outpu
 
 ## Read-Only Invariants
 
-Inspection commands themselves MUST leave the target tree, source store, portable configuration, state directory, and operation record unchanged. `status` may update only machine-local runtime configuration when the user explicitly chooses permanent task-observe approval; all other inspection commands leave it unchanged. An approved task observe is an author-defined process whose external effects Loadout cannot guarantee absent.
+Inspection commands themselves MUST leave the target tree, source store, portable configuration, state directory, and operation record unchanged. `status` and `diff` may update only machine-local runtime configuration when the user explicitly chooses permanent task-observe approval; all other inspection commands leave it unchanged. An approved task observe is an author-defined process whose external effects Loadout cannot guarantee absent.
 It MUST NOT:
 
 - acquire the exclusive apply lock;

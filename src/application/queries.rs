@@ -15,7 +15,7 @@ use crate::domain::task::{
     KnownTask, TaskActual, TaskActualState, TaskInspectionError, TaskObservationSource, TaskRemoval,
 };
 use crate::inspection::file_link::{FileLinkInspector, TargetInspectionError};
-use crate::inspection::task as task_inspection;
+use crate::inspection::task::{self as task_inspection, ObservationReporter, TaskObservation};
 use crate::inspection::task_approval::ApprovalSet;
 use crate::resolver::{self, ResolvedApplyInput, ResolverContext, ResolverError};
 use crate::state::operation::OperationRecord;
@@ -336,6 +336,7 @@ pub(crate) fn prepare_task_apply(
 pub(crate) fn plan_task_request(
     request: &DeclarationRequest,
     approvals: &ApprovalSet,
+    report_observation: &mut ObservationReporter<'_>,
 ) -> Result<PlanReport, QueryError> {
     let environment = load_environment(&request.context)?;
     let resolved =
@@ -343,7 +344,13 @@ pub(crate) fn plan_task_request(
             .map_err(QueryError::Resolution)?;
     let state = TaskStateDocument::load(request.context.state_directory())
         .map_err(QueryError::TaskState)?;
-    let plan = plan_task_with_state(&resolved, &state, &request.context, approvals)?;
+    let plan = plan_task_with_state(
+        &resolved,
+        &state,
+        &request.context,
+        approvals,
+        report_observation,
+    )?;
     let desired = resolved.desired();
     Ok(PlanReport {
         profile: desired.root_profile().clone(),
@@ -359,6 +366,7 @@ pub(crate) fn plan_task_with_state(
     state: &TaskStateDocument,
     context: &ResolverContext,
     approvals: &ApprovalSet,
+    report_observation: &mut ObservationReporter<'_>,
 ) -> Result<Plan, QueryError> {
     if let Some(operation) = state.operation() {
         return Err(QueryError::TaskOperationActive(operation.id().to_owned()));
@@ -380,6 +388,7 @@ pub(crate) fn plan_task_with_state(
                 context.environment_config_path().as_path(),
                 context.state_directory().as_path(),
                 approvals,
+                report_observation,
             )
         },
     )
@@ -424,22 +433,26 @@ fn observe_desired_task(
     resolved: Option<&ResolvedApplyInput>,
     allowed: bool,
     known: &KnownState,
-) -> TaskActual {
+) -> TaskObservation {
     use crate::domain::task::TaskRun;
     use crate::state::task_artifact::{DisposableTaskArtifacts, build_disposable_observe_artifact};
 
     if !allowed {
-        return TaskActual::Unobserved;
+        return TaskObservation::simple(TaskActual::Unobserved);
     }
     if !matches!(task.observe().run, TaskRun::Script(_)) {
-        return task_inspection::observe(task.observe(), true, None).actual;
+        return task_inspection::observe(task.observe(), true, None);
     }
-    let unavailable = TaskActual::InspectionError(TaskInspectionError::Unavailable);
+    let unavailable = || {
+        TaskObservation::simple(TaskActual::InspectionError(
+            TaskInspectionError::Unavailable,
+        ))
+    };
     let Some(resolved) = resolved else {
-        return unavailable;
+        return unavailable();
     };
     let Some(proofs) = resolved.verified_task_sources().get(task.resource_id()) else {
-        return unavailable;
+        return unavailable();
     };
     let excluded = resolved.task_artifact_exclusions().chain(
         known
@@ -447,13 +460,13 @@ fn observe_desired_task(
             .map(|resource| resource.target_path().as_path()),
     );
     let Ok(disposable) = DisposableTaskArtifacts::new(excluded) else {
-        return unavailable;
+        return unavailable();
     };
     let Ok(artifact) = build_disposable_observe_artifact(disposable.path(), task, proofs) else {
-        return unavailable;
+        return unavailable();
     };
     let root = artifact.root().join("files").join("observe");
-    task_inspection::observe(task.observe(), true, Some(&root)).actual
+    task_inspection::observe(task.observe(), true, Some(&root))
 }
 
 fn observe_task_actual(
@@ -463,6 +476,7 @@ fn observe_task_actual(
     environment_config: &std::path::Path,
     state_directory: &std::path::Path,
     approvals: &ApprovalSet,
+    report_observation: &mut ObservationReporter<'_>,
 ) -> Result<TaskActualState, QueryError> {
     let environment_config =
         environment_config
@@ -490,11 +504,17 @@ fn observe_task_actual(
             approvals.is_allowed(&approval),
             &known,
         );
+        let observed = observation.actual;
+        report_observation(
+            task.resource_id().as_str(),
+            TaskObservationSource::Desired,
+            observation,
+        );
         actual
             .insert(
                 task.resource_id().clone(),
                 TaskObservationSource::Desired,
-                observation,
+                observed,
             )
             .expect("Desired task identities are unique");
     }
@@ -530,8 +550,10 @@ fn observe_task_actual(
             approvals.is_allowed(&approval),
             Some(&root),
         );
+        let observed = observation.actual;
+        report_observation(id.as_str(), TaskObservationSource::Old, observation);
         actual
-            .insert(id, TaskObservationSource::Old, observation.actual)
+            .insert(id, TaskObservationSource::Old, observed)
             .expect("Known task identities are unique");
     }
     Ok(actual)
@@ -718,6 +740,7 @@ pub(crate) fn status(
 pub(crate) fn task_status(
     request: &DeclarationRequest,
     approvals: &ApprovalSet,
+    report_observation: &mut ObservationReporter<'_>,
 ) -> Result<TaskInspectionReport, QueryError> {
     let state = TaskStateDocument::load(request.context.state_directory())
         .map_err(QueryError::TaskState)?;
@@ -760,6 +783,7 @@ pub(crate) fn task_status(
         environment_config,
         request.context.state_directory().as_path(),
         approvals,
+        report_observation,
     );
     unavailable |= task_resources.iter().any(|resource| {
         [resource.desired_actual, resource.known_actual]
@@ -810,6 +834,7 @@ pub(crate) fn task_diff(
     home: &crate::domain::paths::ResolvedPath,
     state_directory: &crate::domain::paths::ResolvedPath,
     approvals: &ApprovalSet,
+    report_observation: &mut ObservationReporter<'_>,
 ) -> Result<TaskInspectionReport, QueryError> {
     let state = TaskStateDocument::load(state_directory).map_err(QueryError::TaskState)?;
     let known = state.file_known().map_err(QueryError::TaskState)?;
@@ -823,6 +848,7 @@ pub(crate) fn task_diff(
         "",
         state_directory.as_path(),
         approvals,
+        report_observation,
     );
     unavailable |= task_resources.iter().any(|resource| {
         resource.known_actual.is_some_and(|actual| {
@@ -948,6 +974,7 @@ fn task_file_status_resources(
     (resources, unavailable)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn task_status_resources(
     desired: Option<&ResolvedDesired>,
     state: &TaskStateDocument,
@@ -956,6 +983,7 @@ fn task_status_resources(
     environment_config: &str,
     state_directory: &std::path::Path,
     approvals: &ApprovalSet,
+    report_observation: &mut ObservationReporter<'_>,
 ) -> Vec<TaskStatusResource> {
     let desired_tasks = desired
         .into_iter()
@@ -992,7 +1020,14 @@ fn task_status_resources(
                 let allowed = approval
                     .as_ref()
                     .is_ok_and(|approval| approvals.is_allowed(approval));
-                observe_desired_task(task, resolved, allowed, known)
+                let observation = observe_desired_task(task, resolved, allowed, known);
+                let actual = observation.actual;
+                report_observation(
+                    resource_id.as_str(),
+                    TaskObservationSource::Desired,
+                    observation,
+                );
+                actual
             });
             let known_actual = known_task.map(|known| {
                 let approval = TaskObserveApproval::new(
@@ -1006,12 +1041,18 @@ fn task_status_resources(
                 match (approval, observe, artifact) {
                     (Ok(approval), Some(observe), Ok(artifact)) => {
                         let root = artifact.root().join("files").join("observe");
-                        task_inspection::observe(
+                        let observation = task_inspection::observe(
                             &crate::application::task::domain_execution(observe),
                             approvals.is_allowed(&approval),
                             Some(&root),
-                        )
-                        .actual
+                        );
+                        let actual = observation.actual;
+                        report_observation(
+                            resource_id.as_str(),
+                            TaskObservationSource::Old,
+                            observation,
+                        );
+                        actual
                     }
                     _ => TaskActual::InspectionError(TaskInspectionError::Unavailable),
                 }
@@ -1504,7 +1545,7 @@ mod tests {
             root: None,
         };
         let _read_only = crate::test_support::forbid_mutation();
-        let report = task_status(&request, &ApprovalSet::new(&[])).unwrap();
+        let report = task_status(&request, &ApprovalSet::new(&[]), &mut |_, _, _| {}).unwrap();
         assert_eq!(report.file_resources.len(), 1);
         assert!(matches!(
             report.file_resources[0].actual,
@@ -1527,13 +1568,14 @@ mod tests {
             TaskRemoval, TaskRun, TaskStdin,
         };
 
+        let workspace = Workspace::new();
         let id = FullyQualifiedResourceId::parse("base/job").unwrap();
         let execution = TaskExecution {
             run: TaskRun::Process(TaskProcess {
                 executable: "/bin/true".into(),
                 arguments: Vec::new(),
             }),
-            working_directory: std::env::temp_dir().to_string_lossy().into_owned(),
+            working_directory: workspace.root.join("home").to_string_lossy().into_owned(),
             inherit_env: Vec::new(),
             stdin: TaskStdin::Closed,
             timeout_seconds: Some(15),
@@ -1554,11 +1596,12 @@ mod tests {
         .unwrap();
         let state = TaskStateDocument::decode(
             br#"{"schema_version":7,"resources":{},"applied_lifecycle_topology":{"current":[],"historical":[]},"active_operation":null,"manual_resolutions":[]}"#,
-            &std::env::temp_dir(),
+            &workspace.root.join("state"),
         )
         .unwrap();
+        let config = workspace.root.join("portable").join("config.yaml");
         let requests =
-            required_task_observes(Some(&desired), &state, "/portable/config.yaml").unwrap();
+            required_task_observes(Some(&desired), &state, config.to_str().unwrap()).unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].approval.resource_id(), "base/job");
         assert!(requests[0].execution_json.contains("/bin/true"));
@@ -1567,7 +1610,7 @@ mod tests {
             &desired,
             &KnownState::empty(),
             &[],
-            &std::env::temp_dir(),
+            &workspace.root.join("home"),
             || {
                 let mut actual = TaskActualState::default();
                 actual

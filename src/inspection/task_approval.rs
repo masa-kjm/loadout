@@ -72,10 +72,14 @@ mod tests {
 
     #[test]
     fn matching_is_exact_across_desired_known_and_active_observes() {
-        let desired = grant("/config.yaml", "base/job", 'a');
-        let old = grant("/config.yaml", "base/job", 'b');
-        let active = grant("/old/config.yaml", "base/job", 'b');
-        let other_id = grant("/config.yaml", "base/other", 'a');
+        let root = std::env::current_dir().unwrap();
+        let configuration = root.join("config.yaml");
+        let configuration = configuration.to_str().unwrap();
+        let old_configuration = root.join("old").join("config.yaml");
+        let desired = grant(configuration, "base/job", 'a');
+        let old = grant(configuration, "base/job", 'b');
+        let active = grant(old_configuration.to_str().unwrap(), "base/job", 'b');
+        let other_id = grant(configuration, "base/other", 'a');
         let mut set = ApprovalSet::new(std::slice::from_ref(&desired));
         assert!(set.is_allowed(&desired));
         assert_eq!(

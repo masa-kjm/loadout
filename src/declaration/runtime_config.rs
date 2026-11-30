@@ -181,8 +181,10 @@ mod tests {
 
     #[test]
     fn approval_decoder_rejects_invalid_and_duplicate_triples() {
+        let configuration = std::env::current_dir().unwrap().join("config.yaml");
+        let configuration = configuration.to_str().unwrap();
         let entry = format!(
-            "environment_config: /config.yaml\n    resource_id: base/item\n    observe_hash: {HASH}"
+            "environment_config: {configuration}\n    resource_id: base/item\n    observe_hash: {HASH}"
         );
         let valid = format!("schema_version: 2\ntask_observe_approvals:\n  - {entry}\n");
         assert_eq!(RuntimeConfig::parse(&valid).unwrap().approvals().len(), 1);
@@ -190,7 +192,7 @@ mod tests {
             "schema_version: 1\ntask_observe_approvals: []\n".to_owned(),
             "schema_version: 2\ntask_observe_approvals: null\n".to_owned(),
             format!("schema_version: 2\ntask_observe_approvals:\n  - {entry}\n  - {entry}\n"),
-            valid.replace("/config.yaml", "relative/config.yaml"),
+            valid.replace(configuration, "relative/config.yaml"),
             valid.replace("base/item", "item"),
             valid.replace(HASH, "sha256:BAD"),
             valid.replace("observe_hash:", "extra: value\n    observe_hash:"),

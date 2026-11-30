@@ -10,7 +10,8 @@ use crate::{
     application::queries::TaskObserveRequest,
     authoring::config_use,
     declaration::runtime_config::{RuntimeConfig, TaskObserveApproval},
-    inspection::task::TaskObservation,
+    domain::task::TaskObservationSource,
+    inspection::task::{ObservationReporter, TaskObservation},
     inspection::task_approval::{ApprovalChoice, ApprovalSet},
 };
 
@@ -44,12 +45,18 @@ impl RequiredObserve {
 /// Shows only retained prefixes after an explicit output request.
 pub(crate) fn render_output(
     out: &mut impl Write,
+    resource_id: &str,
+    source: TaskObservationSource,
     observation: &TaskObservation,
     show_task_output: bool,
 ) -> io::Result<()> {
+    let comparison = match source {
+        TaskObservationSource::Desired => "desired-to-actual",
+        TaskObservationSource::Old => "known-to-actual",
+    };
     writeln!(
         out,
-        "task observe: {:?}, exit: {:?}, stdout truncated: {}, stderr truncated: {}",
+        "task observe {resource_id} ({comparison}): {:?}, exit: {:?}, stdout truncated: {}, stderr truncated: {}",
         observation.actual,
         observation.exit_code,
         observation.stdout.truncated,
@@ -68,6 +75,24 @@ pub(crate) fn render_output(
         )?;
     }
     Ok(())
+}
+
+pub(super) fn warn_raw_output(out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "Task output may contain secrets.")
+}
+
+pub(super) fn with_observation_output<T>(
+    out: &mut impl Write,
+    show_task_output: bool,
+    run: impl FnOnce(&mut ObservationReporter<'_>) -> T,
+) -> io::Result<T> {
+    let mut result = Ok(());
+    let report = run(&mut |id, source, observation| {
+        if result.is_ok() {
+            result = render_output(out, id, source, &observation, show_task_output);
+        }
+    });
+    result.map(|()| report)
 }
 
 pub(crate) fn authorize(
@@ -441,22 +466,49 @@ mod tests {
     #[test]
     fn publication_failure_never_returns_an_observation_grant() {
         let fixture = Fixture::new();
-        let runtime = fixture.0.join("runtime.yaml");
-        fs::create_dir(&runtime).unwrap();
+        struct CollideOnApproval {
+            parent: PathBuf,
+            response: Cursor<&'static [u8]>,
+        }
+
+        impl io::Read for CollideOnApproval {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.response.read(buffer)
+            }
+        }
+
+        impl BufRead for CollideOnApproval {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                self.response.fill_buf()
+            }
+
+            fn consume(&mut self, amount: usize) {
+                self.response.consume(amount);
+            }
+
+            fn read_line(&mut self, line: &mut String) -> io::Result<usize> {
+                fs::write(&self.parent, "external entry")?;
+                self.response.read_line(line)
+            }
+        }
+
+        let runtime = fixture.0.join("runtime/loadout.yaml");
+        let parent = runtime.parent().unwrap().to_owned();
         let execution = fixture.execution();
         let row = [RequiredObserve::new(fixture.approval("one"), &execution).unwrap()];
+        let mut input = CollideOnApproval {
+            parent: parent.clone(),
+            response: Cursor::new(b"always\n"),
+        };
+        let mut prompt = Vec::new();
+        assert!(authorize(&runtime, &row, false, true, &mut input, &mut prompt).is_err());
         assert!(
-            authorize(
-                &runtime,
-                &row,
-                false,
-                true,
-                &mut Cursor::new(b"always\n"),
-                &mut Vec::new()
-            )
-            .is_err()
+            String::from_utf8(prompt)
+                .unwrap()
+                .contains("Allow observations?")
         );
-        assert!(runtime.is_dir());
+        assert_eq!(fs::read_to_string(parent).unwrap(), "external entry");
+        assert!(!runtime.exists());
     }
 
     #[test]
@@ -474,12 +526,26 @@ mod tests {
             },
         };
         let mut hidden = Vec::new();
-        render_output(&mut hidden, &observation, false).unwrap();
+        render_output(
+            &mut hidden,
+            "base/job",
+            TaskObservationSource::Desired,
+            &observation,
+            false,
+        )
+        .unwrap();
         let hidden = String::from_utf8(hidden).unwrap();
         assert!(hidden.contains("stdout truncated: true"));
         assert!(!hidden.contains("visible"));
         let mut shown = Vec::new();
-        render_output(&mut shown, &observation, true).unwrap();
+        render_output(
+            &mut shown,
+            "base/job",
+            TaskObservationSource::Desired,
+            &observation,
+            true,
+        )
+        .unwrap();
         let shown = String::from_utf8(shown).unwrap();
         assert!(shown.contains("stdout: visible"));
         assert!(shown.contains("stderr: diagnostic"));

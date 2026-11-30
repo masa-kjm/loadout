@@ -258,21 +258,49 @@ pub(super) fn run_tasks(
             return Ok(1);
         }
     };
+    if options.show_task_output {
+        super::task_observe::warn_raw_output(out)?;
+    }
+    let output = std::cell::RefCell::new(out);
     let mut recovery_output = Ok(());
-    let preparation =
-        task_backend::recover_and_plan_task_apply(request, locked, prepared, &approvals, |id| {
-            recovery_output = writeln!(out, "prior operation recovery: {id}");
-        });
-    recovery_output?;
+    let mut observation_output_error = None;
+    let preparation = task_backend::recover_and_plan_task_apply(
+        request,
+        locked,
+        prepared,
+        &approvals,
+        |id| {
+            recovery_output =
+                writeln!(&mut **output.borrow_mut(), "prior operation recovery: {id}");
+        },
+        &mut |resource, source, observation| {
+            if observation_output_error.is_none() {
+                observation_output_error = super::task_observe::render_output(
+                    &mut **output.borrow_mut(),
+                    resource,
+                    source,
+                    &observation,
+                    options.show_task_output,
+                )
+                .err();
+            }
+        },
+    );
     let (locked, resolved, plan) = match preparation {
         Ok(planned) => planned,
         Err(error) => return render_task_preparation_error(err, error),
     };
+    recovery_output?;
+    if let Some(error) = observation_output_error {
+        return Err(error);
+    }
+    let out = output.into_inner();
     if !plan.is_executable() {
         return render::planned(out, err, &plan);
     }
     let mut confirmation_error = None;
     let mut process_output_error = None;
+    let observation_output_error = std::cell::RefCell::new(None);
     let output = std::cell::RefCell::new(out);
     let outcome = task_backend::execute_locked_mixed_plan(
         &request.context,
@@ -281,6 +309,9 @@ pub(super) fn run_tasks(
         &plan,
         approvals,
         || {
+            if observation_output_error.borrow().is_some() {
+                return false;
+            }
             let result = (|| -> io::Result<bool> {
                 let out = &mut **output.borrow_mut();
                 writeln!(out, "executable plan")?;
@@ -293,9 +324,6 @@ pub(super) fn run_tasks(
                     out,
                     "Task authors are responsible for external effects. Loadout cannot isolate them or detect secrets."
                 )?;
-                if options.show_task_output {
-                    writeln!(out, "Task output may contain secrets.")?;
-                }
                 out.flush()?;
                 if options.yes {
                     return Ok(true);
@@ -324,6 +352,19 @@ pub(super) fn run_tasks(
                 }
             }
         },
+        &mut |resource, source, observation| {
+            let mut error = observation_output_error.borrow_mut();
+            if error.is_none() {
+                *error = super::task_observe::render_output(
+                    &mut **output.borrow_mut(),
+                    resource,
+                    source,
+                    &observation,
+                    options.show_task_output,
+                )
+                .err();
+            }
+        },
         |resource, outcome| {
             if let Err(error) = render_task_process(
                 &mut **output.borrow_mut(),
@@ -335,12 +376,27 @@ pub(super) fn run_tasks(
             }
         },
     );
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            writeln!(err, "apply failed: {error:?}")?;
+            return Ok(match error {
+                MixedApplyError::Blocked
+                | MixedApplyError::Preflight(_)
+                | MixedApplyError::Build(_) => 2,
+                _ => 1,
+            });
+        }
+    };
     let out = output.into_inner();
-    if let Some(error) = confirmation_error.or(process_output_error) {
+    if let Some(error) = confirmation_error
+        .or(observation_output_error.into_inner())
+        .or(process_output_error)
+    {
         return Err(error);
     }
     match outcome {
-        Ok(MixedApplyOutcome::Applied(committed)) => {
+        MixedApplyOutcome::Applied(committed) => {
             writeln!(
                 out,
                 "apply completed: {} committed actions",
@@ -348,14 +404,19 @@ pub(super) fn run_tasks(
             )?;
             Ok(0)
         }
-        Ok(MixedApplyOutcome::Declined) => {
+        MixedApplyOutcome::Declined => {
             writeln!(err, "apply cancelled: confirmation not granted")?;
             Ok(2)
         }
-        Ok(MixedApplyOutcome::Failed(committed) | MixedApplyOutcome::Uncertain(committed)) => {
+        outcome @ (MixedApplyOutcome::Failed(_) | MixedApplyOutcome::Uncertain(_)) => {
+            let (status, committed) = match outcome {
+                MixedApplyOutcome::Failed(committed) => ("failed", committed),
+                MixedApplyOutcome::Uncertain(committed) => ("uncertain", committed),
+                _ => unreachable!("matched a failed or uncertain outcome"),
+            };
             writeln!(
                 err,
-                "apply failed after committing: {}",
+                "apply {status} after committing: {}",
                 committed.join(", ")
             )?;
             if let Ok(state) = crate::state::task_document::TaskStateDocument::load(
@@ -365,15 +426,6 @@ pub(super) fn run_tasks(
                 writeln!(err, "active operation: {}", operation.id())?;
             }
             Ok(1)
-        }
-        Err(error) => {
-            writeln!(err, "apply failed: {error:?}")?;
-            Ok(match error {
-                MixedApplyError::Blocked
-                | MixedApplyError::Preflight(_)
-                | MixedApplyError::Build(_) => 2,
-                _ => 1,
-            })
         }
     }
 }

@@ -431,11 +431,28 @@ pub(crate) fn recorded_observe_approval(
 }
 
 /// Runs a recorded observation only when its exact triple is approved.
+#[cfg(test)]
 pub(crate) fn observe_recorded_task(
     state_directory: &Path,
     action: &TaskActionRecord,
     source: TaskObservationSourceRecord,
     approvals: &ApprovalSet,
+) -> Result<TaskObservationResultRecord, TaskObserveError> {
+    observe_recorded_task_with(
+        state_directory,
+        action,
+        source,
+        approvals,
+        &mut |_, _, _| {},
+    )
+}
+
+pub(crate) fn observe_recorded_task_with(
+    state_directory: &Path,
+    action: &TaskActionRecord,
+    source: TaskObservationSourceRecord,
+    approvals: &ApprovalSet,
+    report_observation: &mut crate::inspection::task::ObservationReporter<'_>,
 ) -> Result<TaskObservationResultRecord, TaskObserveError> {
     let approval = recorded_observe_approval(action, source)?;
     if !approvals.is_allowed(&approval) {
@@ -465,20 +482,59 @@ pub(crate) fn observe_recorded_task(
     let rechecked = prepared
         .recheck(&execution, Some(&root), None, None)
         .map_err(|_| TaskObserveError::Unavailable)?;
-    match rechecked.launch() {
-        TaskRunOutcome::Success { .. } => Ok(TaskObservationResultRecord::Satisfied),
-        TaskRunOutcome::Nonzero {
-            exit_code: Some(1), ..
-        } => Ok(TaskObservationResultRecord::Unsatisfied),
-        TaskRunOutcome::Nonzero {
-            exit_code: Some(2), ..
-        } => Err(TaskObserveError::Conflict),
-        TaskRunOutcome::Nonzero { .. } | TaskRunOutcome::InvalidCapture { .. } => {
-            Err(TaskObserveError::CommandError)
+    use crate::domain::task::{TaskActual, TaskInspectionError, TaskObservationSource};
+    use crate::inspection::task::{OutputPrefix, TaskObservation};
+
+    let (result, exit_code, output) = match rechecked.launch() {
+        TaskRunOutcome::Success { output, .. } => {
+            (Ok(TaskObservationResultRecord::Satisfied), Some(0), output)
         }
-        TaskRunOutcome::Timeout { .. } => Err(TaskObserveError::Timeout),
-        TaskRunOutcome::Unavailable { .. } => Err(TaskObserveError::Unavailable),
-    }
+        TaskRunOutcome::Nonzero { exit_code, output } => {
+            let result = match exit_code {
+                Some(1) => Ok(TaskObservationResultRecord::Unsatisfied),
+                Some(2) => Err(TaskObserveError::Conflict),
+                _ => Err(TaskObserveError::CommandError),
+            };
+            (result, exit_code, output)
+        }
+        TaskRunOutcome::InvalidCapture { output, .. } => {
+            (Err(TaskObserveError::CommandError), Some(0), output)
+        }
+        TaskRunOutcome::Timeout { output } => (Err(TaskObserveError::Timeout), None, output),
+        TaskRunOutcome::Unavailable { output } => {
+            (Err(TaskObserveError::Unavailable), None, output)
+        }
+    };
+    let actual = match result {
+        Ok(TaskObservationResultRecord::Satisfied) => TaskActual::Satisfied,
+        Ok(TaskObservationResultRecord::Unsatisfied) => TaskActual::Unsatisfied,
+        Err(error) => TaskActual::InspectionError(match error {
+            TaskObserveError::Unavailable | TaskObserveError::Unapproved => {
+                TaskInspectionError::Unavailable
+            }
+            TaskObserveError::Conflict => TaskInspectionError::Conflict,
+            TaskObserveError::CommandError => TaskInspectionError::CommandError,
+            TaskObserveError::Timeout => TaskInspectionError::Timeout,
+        }),
+    };
+    let prefix = |prefix: crate::executor::task::TaskOutputPrefix| OutputPrefix {
+        bytes: prefix.bytes,
+        truncated: prefix.truncated,
+    };
+    report_observation(
+        &action.resource_id,
+        match source {
+            TaskObservationSourceRecord::Desired => TaskObservationSource::Desired,
+            TaskObservationSourceRecord::Old => TaskObservationSource::Old,
+        },
+        TaskObservation {
+            actual,
+            exit_code,
+            stdout: prefix(output.stdout),
+            stderr: prefix(output.stderr),
+        },
+    );
+    result
 }
 
 pub(crate) fn domain_execution(record: &TaskExecutionRecord) -> TaskExecution {

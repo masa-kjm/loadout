@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 
 use crate::application::task::{
-    TaskObserveError, observe_recorded_task, recorded_observe_approval,
+    TaskObserveError, observe_recorded_task_with, recorded_observe_approval,
 };
 use crate::declaration::runtime_config::RuntimeConfig;
 use crate::inspection::task_approval::{ApprovalChoice, ApprovalSet};
@@ -89,7 +89,13 @@ pub(super) fn run(
             &mut approvals,
         )?;
     }
-    let observation = observe(state_directory.as_path(), action, unavailable, &approvals);
+    let observation = observe(
+        state_directory.as_path(),
+        action,
+        unavailable,
+        &approvals,
+        out,
+    )?;
     present(
         out,
         &command.operation_id,
@@ -159,7 +165,8 @@ pub(super) fn run(
         rechecked_action,
         rechecked_unavailable,
         &approvals,
-    );
+        out,
+    )?;
     if observation != rechecked_observation {
         writeln!(
             err,
@@ -211,7 +218,8 @@ pub(super) fn run(
         rechecked_action,
         final_unavailable,
         &approvals,
-    );
+        out,
+    )?;
     if final_observation != rechecked_observation {
         writeln!(
             err,
@@ -354,16 +362,21 @@ fn observe(
     action: &TaskActionRecord,
     unavailable: Option<crate::state::task_document::ResolutionUnavailableReason>,
     approvals: &ApprovalSet,
-) -> ResolutionObservation {
+    out: &mut impl Write,
+) -> io::Result<ResolutionObservation> {
     if let Some(reason) = unavailable {
-        return ResolutionObservation::Unavailable { reason };
+        return Ok(ResolutionObservation::Unavailable { reason });
     }
-    match observe_recorded_task(
-        state_directory,
-        action,
-        observation_source(action),
-        approvals,
-    ) {
+    let observed = super::task_observe::with_observation_output(out, false, |report| {
+        observe_recorded_task_with(
+            state_directory,
+            action,
+            observation_source(action),
+            approvals,
+            report,
+        )
+    })?;
+    Ok(match observed {
         Ok(TaskObservationResultRecord::Satisfied) => ResolutionObservation::Satisfied,
         Ok(TaskObservationResultRecord::Unsatisfied) => ResolutionObservation::Unsatisfied,
         Err(TaskObserveError::Unapproved) => ResolutionObservation::Unobserved,
@@ -377,7 +390,7 @@ fn observe(
                 }
             },
         },
-    }
+    })
 }
 
 fn present(

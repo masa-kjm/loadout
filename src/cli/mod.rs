@@ -153,6 +153,7 @@ fn run_command(
                         &request,
                         machine,
                         allow_observe,
+                        show_task_output,
                         &mut input,
                         interactive,
                         out,
@@ -199,6 +200,7 @@ fn run_command(
                     &request,
                     machine,
                     allow_observe,
+                    false,
                     &mut io::stdin().lock(),
                     io::stdin().is_terminal() && io::stderr().is_terminal(),
                     out,
@@ -256,10 +258,12 @@ fn run_command(
 
 /// Presents the task plan and obtains any required observation permission.
 #[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 fn run_task_plan(
     request: &DeclarationRequest,
     machine: &MachinePaths,
     allow_observe: bool,
+    show_task_output: bool,
     input: &mut impl BufRead,
     interactive: bool,
     out: &mut impl Write,
@@ -287,11 +291,13 @@ fn run_task_plan(
             return Ok(1);
         }
     };
-    render_result(
-        queries::plan_task_request(request, &approvals)
-            .map(|report| render::plan(out, err, &report)),
-        err,
-    )
+    if show_task_output && !required.is_empty() {
+        task_observe::warn_raw_output(out)?;
+    }
+    let report = task_observe::with_observation_output(out, show_task_output, |observe| {
+        queries::plan_task_request(request, &approvals, observe)
+    })?;
+    render_result(report.map(|report| render::plan(out, err, &report)), err)
 }
 
 /// Presents task and file status with any permitted observations.
@@ -327,9 +333,11 @@ fn run_task_status(
             return Ok(1);
         }
     };
+    let report = task_observe::with_observation_output(out, false, |observe| {
+        queries::task_status(request, &approvals, observe)
+    })?;
     render_result(
-        queries::task_status(request, &approvals)
-            .map(|report| render::task_inspection(out, &report, false)),
+        report.map(|report| render::task_inspection(out, &report, false)),
         err,
     )
 }
@@ -366,9 +374,11 @@ fn run_task_diff(
             return Ok(1);
         }
     };
+    let report = task_observe::with_observation_output(out, false, |observe| {
+        queries::task_diff(&machine.home, &machine.state_directory, &approvals, observe)
+    })?;
     render_result(
-        queries::task_diff(&machine.home, &machine.state_directory, &approvals)
-            .map(|report| render::task_inspection(out, &report, true)),
+        report.map(|report| render::task_inspection(out, &report, true)),
         err,
     )
 }
@@ -878,6 +888,7 @@ mod tests {
                 &request,
                 &machine,
                 false,
+                false,
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
                 &mut out,
@@ -895,6 +906,7 @@ mod tests {
                 &request,
                 &machine,
                 true,
+                false,
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
                 &mut out,
@@ -2110,6 +2122,82 @@ mod tests {
         );
         assert_eq!(fs::read(&profile_path).unwrap(), before);
         assert!(!fixture.root.join("state").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_outcome_publication_error_reaches_stderr_without_buffered_output() {
+        use crate::state::repository::{
+            MigrationPublicationFault, fail_migration_publication_after_for_test,
+        };
+
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.root.join("profiles/base.yaml"),
+            r#"schema_version: 7
+id: base
+resources:
+  job:
+    type: task
+    properties:
+      observe:
+        run: { process: { executable: /bin/sh, arguments: [-c, "test -f effect || exit 1; printf 'post-observe'; printf '%065536d' 0"] } }
+        working_directory: ~/
+      apply:
+        run: { process: { executable: /bin/sh, arguments: [-c, "printf effect > effect; printf 'apply-output'"] } }
+        working_directory: ~/
+      persistent: true
+"#,
+        )
+        .unwrap();
+        let machine = fixture.machine();
+        let context = machine
+            .select(Some(fixture.root.join("config.yaml").as_os_str()))
+            .unwrap();
+        // Operation creation, running and launch attempt must persist before the fault.
+        let _fault =
+            fail_migration_publication_after_for_test(MigrationPublicationFault::Replace, 3);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = apply::run_tasks(
+            &DeclarationRequest {
+                context,
+                root: None,
+            },
+            &machine,
+            apply::TaskOptions {
+                yes: true,
+                allow_observe: true,
+                interactive: false,
+                show_task_output: true,
+            },
+            &mut io::empty(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("task state publication failed"), "{err}");
+        assert!(
+            err.contains("injected migration publication failure at Replace"),
+            "{err}"
+        );
+        assert!(!out.contains("stdout: post-observe"));
+        assert!(!out.contains("task execution base/job"));
+        assert_eq!(
+            fs::read(fixture.root.join("home/effect")).unwrap(),
+            b"effect"
+        );
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.root.join("state/state.json")).unwrap())
+                .unwrap();
+        let action = &state["active_operation"]["actions"]["base/job"];
+        assert_eq!(action["status"], "running");
+        assert_eq!(action["launch_attempted"], true);
+        assert!(action["verified_outcome"].is_null());
+        assert!(state["resources"].get("base/job").is_none());
     }
 
     #[cfg(unix)]

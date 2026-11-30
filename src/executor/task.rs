@@ -486,46 +486,21 @@ pub(crate) fn verify_pinned(
     let mut file = options
         .open(&path)
         .map_err(|_| TaskPreflightError::MissingScript)?;
-    let opened = file
-        .metadata()
+    let identity = crate::filesystem::EntryIdentity::from_file(&file)
         .map_err(|_| TaskPreflightError::MissingScript)?;
-    let named = fs::symlink_metadata(&path).map_err(|_| TaskPreflightError::MissingScript)?;
-    if !opened.is_file()
-        || crate::filesystem::is_link_or_reparse_point(&opened)
-        || crate::filesystem::is_link_or_reparse_point(&named)
-        || !same_file_identity(&opened, &named)
-    {
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) || !identity.matches_path(&path) {
         return Err(TaskPreflightError::MissingScript);
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|_| TaskPreflightError::MissingScript)?;
-    let after = fs::symlink_metadata(&path).map_err(|_| TaskPreflightError::MissingScript)?;
-    if crate::filesystem::is_link_or_reparse_point(&after) || !same_file_identity(&opened, &after) {
+    if !identity.matches_path(&path) {
         return Err(TaskPreflightError::MissingScript);
     }
     if format!("sha256:{:x}", Sha256::digest(&bytes)) != pinned.hash {
         return Err(TaskPreflightError::MissingScript);
     }
     Ok(path)
-}
-
-#[cfg(unix)]
-fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    left.dev() == right.dev() && left.ino() == right.ino()
-}
-
-#[cfg(windows)]
-fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    left.volume_serial_number() == right.volume_serial_number()
-        && left.file_index() == right.file_index()
-}
-
-#[cfg(not(any(unix, windows)))]
-fn same_file_identity(_: &fs::Metadata, _: &fs::Metadata) -> bool {
-    false
 }
 
 fn resolve_executable(

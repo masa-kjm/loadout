@@ -1149,13 +1149,17 @@ fn task_script_observes_helpers_from_another_store_without_managed_writes() {
         "schema_version: 2\ndefault_profile: base\nprofile_discovery: { paths: [profiles] }\nstores:\n  checks: { type: local, properties: { path: ../scripts } }\n  helpers: { type: local, properties: { path: ../helpers } }\n",
     ).unwrap();
     let profile = fixture.root.join("portable/profiles/base.yaml");
-    let declaration = |executable: &str| {
+    let declaration = |apply_run: &str| {
         format!(
-            "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run:\n          script:\n            source: {{ store: checks, path: check.sh }}\n            helpers: [{{ store: helpers, path: helper.sh }}]\n            interpreter: {{ executable: /bin/sh, arguments: [] }}\n            arguments: []\n        working_directory: {0}\n      apply:\n        run: {{ process: {{ executable: {executable}, arguments: [] }} }}\n        working_directory: {0}\n      persistent: true\n",
+            "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run:\n          script:\n            source: {{ store: checks, path: check.sh }}\n            helpers: [{{ store: helpers, path: helper.sh }}]\n            interpreter: {{ executable: /bin/sh, arguments: [] }}\n            arguments: []\n        working_directory: {0}\n      apply:\n        run: {apply_run}\n        working_directory: {0}\n      persistent: true\n",
             fixture.root.join("home").display()
         )
     };
-    fs::write(&profile, declaration("/bin/true")).unwrap();
+    fs::write(
+        &profile,
+        declaration("{ process: { executable: /bin/true, arguments: [] } }"),
+    )
+    .unwrap();
     let check = |command, flags: &[&str], code| {
         let mut args = vec![command, "--config", "../portable/config.yaml"];
         args.extend_from_slice(flags);
@@ -1189,10 +1193,37 @@ fn task_script_observes_helpers_from_another_store_without_managed_writes() {
     assert!(!state.join("resources").exists());
     assert_eq!(fs::read(state.join("state.json")).unwrap(), original_state);
 
-    fs::write(&profile, declaration("/loadout-test-missing-executable")).unwrap();
+    fs::write(
+        &profile,
+        declaration("{ process: { executable: /loadout-test-missing-executable, arguments: [] } }"),
+    )
+    .unwrap();
     let rejected = fixture.snapshot();
     assert!(check("apply", &["--allow-observe", "--yes"], 2).contains("preflight"));
     assert_eq!(fixture.snapshot(), rejected);
+
+    // Apply records a durable bundle path even though preflight read the script from staging.
+    fs::write(fixture.root.join("scripts/check.sh"), "test -f effect\n").unwrap();
+    fs::write(
+        fixture.root.join("scripts/apply.sh"),
+        "printf '%s' \"$0\" > effect\n",
+    )
+    .unwrap();
+    fs::write(
+        &profile,
+        declaration("{ script: { source: { store: checks, path: apply.sh }, helpers: [], interpreter: { executable: /bin/sh, arguments: [] }, arguments: [] } }"),
+    ).unwrap();
+    check("apply", &["--allow-observe", "--yes"], 0);
+    let document: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join("state.json")).unwrap()).unwrap();
+    let bundle = document["resources"]["base/job"]["effect"]["artifact"]["path"]
+        .as_str()
+        .unwrap();
+    let durable_script = state.join(bundle).join("files/apply/apply.sh");
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("home/effect")).unwrap(),
+        durable_script.to_str().unwrap(),
+    );
 }
 
 #[cfg(unix)]

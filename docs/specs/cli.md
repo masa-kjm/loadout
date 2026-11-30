@@ -173,7 +173,7 @@ loadout apply [--config <path>] [<profile-id>] [--yes] [--dry-run] [--allow-obse
 
 Without a positional profile ID, the environment configuration MUST provide `default_profile`.
 Apply always generates a fresh plan; it never accepts a previously displayed plan as input.
-Before recovery of an old operation, normal apply gathers task-observe approvals required for that recovery and the new command. Missing approval stops recovery and new work. A durable verified-outcome commit needing no new observe needs no new approval. Approved recovery precedes fresh planning and preflight. `--allow-observe` grants only listed observations for this invocation; `--yes` confirms only Plan execution. `--show-task-output` explicitly prints bounded captured output and does not sanitize secrets.
+Before recovery of an old operation, normal apply gathers task-observe approvals required for that recovery and the new command. Missing approval stops recovery and new work. A durable verified-outcome commit needing no new observe needs no new approval. Approval for fresh planning uses the Known effects that durable task outcomes will add, replace, or remove during recovery. Approved recovery precedes fresh planning and preflight. `--allow-observe` grants only listed observations for this invocation; `--yes` confirms only Plan execution. `--show-task-output` explicitly prints bounded captured output and does not sanitize secrets.
 
 After successful preflight, a normal apply displays the executable Plan before mutation.
 When standard input and standard error are terminals, it asks for confirmation and proceeds only after an affirmative response.

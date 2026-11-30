@@ -65,6 +65,17 @@ fn assert_contains(report: &str, needles: &[&str]) {
     }
 }
 
+fn empty_task_topology_delta() -> Value {
+    json!({
+        "add_current_direct": [], "remove_current_direct": [],
+        "add_historical_direct": [], "remove_historical_direct": [],
+        "add_current_barriers": [], "remove_current_barriers": [],
+        "add_historical_barriers": [], "remove_historical_barriers": [],
+        "advance_current_barriers": [], "advance_historical_barriers": [],
+        "replace_current_barriers": [], "replace_historical_barriers": []
+    })
+}
+
 #[test]
 fn native_task_process_bounds_output_and_publishes_verified_known() {
     let fixture = Fixture::new();
@@ -605,14 +616,7 @@ fn running_release_requires_its_own_old_observe_approval_before_recovery() {
     let mut document: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     let old = &document["resources"]["base/old"];
     let new = &document["resources"]["base/new"];
-    let delta = json!({
-        "add_current_direct": [], "remove_current_direct": [],
-        "add_historical_direct": [], "remove_historical_direct": [],
-        "add_current_barriers": [], "remove_current_barriers": [],
-        "add_historical_barriers": [], "remove_historical_barriers": [],
-        "advance_current_barriers": [], "advance_historical_barriers": [],
-        "replace_current_barriers": [], "replace_historical_barriers": []
-    });
+    let delta = empty_task_topology_delta();
     let runtime = fixture.root.join("runtime-config/loadout/loadout.yaml");
     fs::create_dir_all(runtime.parent().unwrap()).unwrap();
     let approvals = json!({"schema_version": 2, "task_observe_approvals": [{
@@ -688,4 +692,319 @@ fn running_release_requires_its_own_old_observe_approval_before_recovery() {
         fs::read(runtime).unwrap(),
         before[Path::new("runtime-config/loadout/loadout.yaml")]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn earlier_task_cannot_redirect_a_later_tasks_preflight_executable() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let home = fixture.root.join("home");
+    for (name, contents) in [
+        ("original", "#!/bin/sh\nprintf original > second-effect\n"),
+        (
+            "replacement",
+            "#!/bin/sh\nprintf replacement > second-effect\n",
+        ),
+    ] {
+        let path = home.join(name);
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let executable = home.join("selected");
+    symlink("original", &executable).unwrap();
+    let first = task(
+        &fixture,
+        ("test -f first-effect", ""),
+        (
+            "/bin/ln -sfn replacement selected && printf first > first-effect",
+            "",
+        ),
+        15,
+    );
+    let mut second = task(&fixture, ("test -f second-effect", ""), ("exit 1", ""), 15);
+    second["depends_on"] = json!(["first"]);
+    second["properties"]["apply"]["run"]["process"] =
+        json!({"executable": executable, "arguments": []});
+    profile(&fixture, json!({"first": first, "second": second}));
+
+    let report = run(&fixture, "apply", &["--yes", "--allow-observe"], 1);
+    assert_contains(&report, &["apply failed after committing: base/first"]);
+    assert_eq!(fs::read(home.join("first-effect")).unwrap(), b"first");
+    assert_eq!(fs::read_link(executable).unwrap(), Path::new("replacement"));
+    assert!(!home.join("second-effect").exists());
+    let state: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join(STATE)).unwrap()).unwrap();
+    assert!(state["active_operation"].is_null());
+    assert_eq!(
+        state["resources"]["base/first"]["effect"]["origin"],
+        "execution"
+    );
+    assert!(state["resources"].get("base/second").is_none());
+}
+
+#[test]
+fn durable_removal_recovers_without_approval_for_the_known_it_eliminates() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let observe = (
+        "printf x >> observed; test -f effect",
+        "[IO.File]::AppendAllText((Join-Path $PWD 'observed'), 'x'); if (Test-Path -LiteralPath effect) { exit 0 }; exit 1",
+    );
+    let apply = (
+        "printf x > effect",
+        "[IO.File]::WriteAllText((Join-Path $PWD 'effect'), 'x'); exit 0",
+    );
+    let remove = (
+        "printf x >> removed; /bin/rm -f effect",
+        "[IO.File]::AppendAllText((Join-Path $PWD 'removed'), 'x'); Remove-Item -LiteralPath effect; exit 0",
+    );
+    let mut job = task(&fixture, observe, apply, 15);
+    let removal = task(&fixture, observe, remove, 15)["properties"]["apply"].clone();
+    let properties = job["properties"].as_object_mut().unwrap();
+    properties.remove("persistent");
+    properties.insert("remove".into(), removal);
+    profile(&fixture, json!({"job": job}));
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+
+    let state_path = fixture.root.join(STATE);
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let old = &state["resources"]["base/job"];
+    let artifact =
+        Path::new("state/loadout").join(old["effect"]["artifact"]["path"].as_str().unwrap());
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(fixture.root.join(&artifact).join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let delta = empty_task_topology_delta();
+    // Model the interruption between durable remove verification and its Known commit.
+    state["active_operation"] = json!({
+        "id": "verified-removal",
+        "desired_hash": format!("sha256:{}", "0".repeat(64)),
+        "actions": {"base/job": {
+            "kind": "remove_task", "resource_id": "base/job",
+            "environment_config": old["effect"]["environment_config"],
+            "definition_hash": old["definition_hash"], "old_definition_hash": old["definition_hash"],
+            "old_effect": old["effect"], "artifact": old["effect"]["artifact"],
+            "execution": manifest["removal"]["execution"],
+            "precondition": {"kind": "task_observation", "source": "old", "result": "satisfied"},
+            "postcondition": {"kind": "task_observation", "source": "old", "result": "unsatisfied"},
+            "launch_attempted": true, "status": "running",
+            "verified_outcome": {"exit_code": 0, "post_observation": {"kind": "unsatisfied"}, "managed_data": {}}
+        }},
+        "schedule": ["base/job"], "skip_reasons": {},
+        "graph": {
+            "actions": [{"id":"base/job", "resource_id":"base/job", "role":"stale_remove",
+                "topology_authority":{"current":[],"historical":[]}, "topology_delta":delta}],
+            "direct_edges": [], "barriers": [], "schedule": ["base/job"],
+            "stale_topology_snapshot": {"current":[],"historical":[]}
+        }
+    });
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let home = fixture.root.join("home");
+    fs::remove_file(home.join("effect")).unwrap();
+    fs::write(home.join("removed"), b"x").unwrap();
+    profile(&fixture, json!({}));
+    let before = fixture.snapshot();
+    assert_contains(&run(&fixture, "diff", &[], 1), &["unobserved"]);
+    assert_eq!(fixture.snapshot(), before);
+
+    let report = run(&fixture, "apply", &["--yes"], 0);
+    assert_contains(
+        &report,
+        &[
+            "prior operation recovery: verified-removal",
+            "0 committed actions",
+        ],
+    );
+    let after: Value = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
+    state["active_operation"] = Value::Null;
+    state["resources"] = json!({});
+    assert_eq!(after, state);
+    assert!(!fixture.root.join(&artifact).exists());
+
+    let mut expected = before;
+    expected.retain(|path, _| !path.starts_with(&artifact));
+    for parent in artifact.ancestors().skip(1).take(3) {
+        if !fixture.root.join(parent).exists() {
+            expected.remove(parent);
+        }
+    }
+    expected.remove(Path::new(STATE));
+    let mut actual = fixture.snapshot();
+    actual.remove(Path::new(STATE));
+    assert_eq!(actual, expected);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_batch_files_cannot_be_launched_directly_by_any_task_role() {
+    for (extension, role) in [("BAT", "observe"), ("CmD", "apply"), ("bat", "remove")] {
+        let fixture = Fixture::new();
+        fixture.state(7);
+        let marker = fixture.root.join("home/batch-launched");
+        let batch = fixture.root.join(format!("child.{extension}"));
+        fs::write(
+            &batch,
+            b"@echo off\r\necho launched>batch-launched\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        let mut job = task(
+            &fixture,
+            ("", "if (Test-Path -LiteralPath effect) { exit 0 }; exit 1"),
+            (
+                "",
+                "[IO.File]::WriteAllText((Join-Path $PWD 'effect'), 'x'); exit 0",
+            ),
+            15,
+        );
+        let mut execution = job["properties"]["apply"].clone();
+        execution["run"]["process"] = json!({"executable": batch, "arguments": []});
+        if role == "remove" {
+            job["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("persistent");
+        }
+        job["properties"][role] = execution;
+        profile(&fixture, json!({"job": job}));
+        if role == "remove" {
+            run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+            profile(&fixture, json!({}));
+        }
+        let mut expected = fixture.snapshot();
+        let (command, flags, code) = if role == "observe" {
+            ("status", &["--allow-observe"][..], 1)
+        } else {
+            ("apply", &["--yes", "--allow-observe"][..], 2)
+        };
+        let report = run(&fixture, command, flags, code);
+        let diagnostic = if role == "observe" {
+            "InspectionError(Unavailable)"
+        } else {
+            "task runner preflight failed"
+        };
+        assert_contains(&report, &[diagnostic]);
+        assert!(!marker.exists());
+        if role == "apply" {
+            expected.insert(PathBuf::from("state/loadout/state.lock"), Vec::new());
+        }
+        assert_eq!(fixture.snapshot(), expected, "{role}");
+    }
+}
+
+#[test]
+fn approval_before_recovery_covers_the_known_produced_by_a_durable_run() {
+    for repeated in [false, true] {
+        let fixture = Fixture::new();
+        fixture.state(7);
+        let observe = (
+            "printf x >> observed; test -f effect",
+            "[IO.File]::AppendAllText((Join-Path $PWD 'observed'), 'x'); if (Test-Path -LiteralPath effect) { exit 0 }; exit 1",
+        );
+        let apply = (
+            "printf x >> effect",
+            "[IO.File]::AppendAllText((Join-Path $PWD 'effect'), 'x'); exit 0",
+        );
+        profile(&fixture, json!({"job": task(&fixture, observe, apply, 15)}));
+        run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+        profile(&fixture, json!({}));
+
+        let state_path = fixture.root.join(STATE);
+        let mut document: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        let known = document["resources"]["base/job"].clone();
+        let artifact = &known["effect"]["artifact"];
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(
+                fixture
+                    .root
+                    .join("state/loadout")
+                    .join(artifact["path"].as_str().unwrap())
+                    .join("manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut final_effect = known["effect"].clone();
+        let template = final_effect.as_object_mut().unwrap();
+        for field in ["managed_data", "origin"] {
+            template.remove(field);
+        }
+        let mut action = json!({
+            "kind": "run_task", "resource_id": "base/job",
+            "environment_config": final_effect["environment_config"],
+            "definition_hash": known["definition_hash"],
+            "final_effect": final_effect, "artifact": artifact,
+            "execution": manifest["apply"]["execution"],
+            "precondition":{"kind":"task_observation","source":"desired","result":"unsatisfied"},
+            "postcondition":{"kind":"task_observation","source":"desired","result":"satisfied"},
+            "launch_attempted":true,"status":"running",
+            "verified_outcome":{"exit_code":0,"post_observation":{"kind":"satisfied"},"managed_data":{}}
+        });
+        if repeated {
+            // Give the superseded Known its own approval identity.
+            let mut previous = known.clone();
+            previous["effect"]["environment_config"] = json!(fixture.root.join("previous.yaml"));
+            action["old_definition_hash"] = known["definition_hash"].clone();
+            action["old_effect"] = previous["effect"].clone();
+            document["resources"]["base/job"] = previous;
+        } else {
+            document["resources"] = json!({});
+        }
+        // Restore the durable boundary before the run's Known update was published.
+        document["active_operation"] = json!({
+            "id":"verified-run","desired_hash":format!("sha256:{}", "0".repeat(64)),
+            "actions":{"base/job": action},
+            "schedule":["base/job"],"skip_reasons":{},
+            "graph":{
+                "actions":[{"id":"base/job","resource_id":"base/job",
+                    "role": if repeated {"current_change"} else {"current_create"},
+                    "topology_authority":{"current":[],"historical":[]},
+                    "topology_delta":empty_task_topology_delta()}],
+                "direct_edges":[],"barriers":[],"schedule":["base/job"],
+                "stale_topology_snapshot":{"current":[],"historical":[]}
+            }
+        });
+        fs::write(&state_path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+        let home = fixture.root.join("home");
+        let observed_before = fs::read(home.join("observed")).unwrap();
+        let before = fixture.snapshot();
+        let denied = run(&fixture, "apply", &["--yes"], 2);
+        assert_contains(&denied, &["required task observations are unapproved"]);
+        assert_eq!(fixture.snapshot(), before);
+
+        let report = run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+        assert_contains(
+            &report,
+            &[
+                "prior operation recovery: verified-run",
+                "release_task",
+                "1 committed actions",
+            ],
+        );
+        let approval = report
+            .lines()
+            .find(|line| line.trim_start().starts_with("base/job |"))
+            .unwrap();
+        assert_contains(
+            approval,
+            &[known["effect"]["observe_hash"].as_str().unwrap()],
+        );
+        assert_eq!(
+            report
+                .lines()
+                .filter(|line| line.trim_start().starts_with("base/job |"))
+                .count(),
+            1
+        );
+        assert!(fs::read(home.join("observed")).unwrap().len() > observed_before.len());
+        assert_eq!(fs::read(home.join("effect")).unwrap(), b"x");
+        assert!(!fixture.root.join("runtime-config").exists());
+        let after: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert!(after["active_operation"].is_null());
+        assert_eq!(after["resources"], json!({}));
+    }
 }

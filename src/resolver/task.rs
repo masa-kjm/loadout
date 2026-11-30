@@ -388,7 +388,7 @@ mod tests {
         assert!(matches!(task.observe().timeout_seconds, Some(15)));
         assert_eq!(
             task.observe().working_directory,
-            fixture.root.join("home/work").to_str().unwrap()
+            fixture.root.join("home").join("work").to_str().unwrap()
         );
         let job = resolved
             .desired()

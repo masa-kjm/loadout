@@ -9,6 +9,7 @@ use crate::domain::paths::ResolvedPath;
 use crate::domain::plan::PlannedActionGraph;
 use crate::domain::plan::PlannedTaskAction;
 use crate::executor::task::verify_pinned;
+use crate::inspection::task::ObservationReporter;
 use crate::inspection::task_approval::ApprovalSet;
 use crate::resolver::ResolvedApplyInput;
 use crate::resolver::{TaskSourceProof, TaskSourceRole};
@@ -156,8 +157,14 @@ pub(crate) fn recover_active_mixed_operation(
 ) -> Result<bool, TaskRecoveryError> {
     let locked =
         TaskLockedDocument::open(state_directory.clone()).map_err(TaskRecoveryError::State)?;
-    recover_locked_mixed_operation(locked, state_directory.as_path(), home_directory, approvals)
-        .map(|(_, unresolved)| unresolved)
+    recover_locked_mixed_operation(
+        locked,
+        state_directory.as_path(),
+        home_directory,
+        approvals,
+        &mut |_, _, _| {},
+    )
+    .map(|(_, unresolved)| unresolved)
 }
 
 fn recover_locked_mixed_operation(
@@ -165,8 +172,9 @@ fn recover_locked_mixed_operation(
     state_directory: &Path,
     home_directory: &Path,
     approvals: ApprovalSet,
+    report_observation: &mut ObservationReporter<'_>,
 ) -> Result<(TaskLockedDocument, bool), TaskRecoveryError> {
-    use crate::application::apply::RecoveryDecision;
+    use crate::application::{apply::RecoveryDecision, task::TaskActionResult};
 
     let path = state_directory.to_path_buf();
     let Some(operation) = locked.document().operation() else {
@@ -187,17 +195,20 @@ fn recover_locked_mixed_operation(
     let observe_approvals = approvals.clone();
     let observe_path = path.clone();
     let recovery_state_path = path.clone();
+    // A recovery observation can itself determine a durable release result.
+    let observations = std::cell::RefCell::new(Vec::new());
     let mut backend = TaskRepositoryBackend {
         state_directory: path,
         operation_id: operation.id().to_owned(),
         desired_hash: operation.desired_hash().to_owned(),
         graph,
-        observe: move |action: &TaskActionRecord, source: TaskObservationSourceRecord, _: &Path| {
-            crate::application::task::observe_recorded_task(
+        observe: |action: &TaskActionRecord, source: TaskObservationSourceRecord, _: &Path| {
+            crate::application::task::observe_recorded_task_with(
                 &observe_path,
                 action,
                 source,
                 &observe_approvals,
+                &mut |_, source, result| observations.borrow_mut().push((source, result)),
             )
         },
         approvals: TaskApprovalPolicy::Checked(approvals),
@@ -228,10 +239,13 @@ fn recover_locked_mixed_operation(
                         &mut backend,
                     )
                     .map_err(TaskRecoveryError::Execute)?;
-                    if result != crate::application::task::TaskActionResult::Succeeded {
+                    if result != TaskActionResult::Succeeded {
                         backend
                             .abort_after(&action)
                             .map_err(TaskRecoveryError::State)?;
+                    }
+                    for (source, observation) in observations.take() {
+                        report_observation(&action.resource_id, source, observation);
                     }
                 }
                 TaskActionStatusRecord::Pending => {
@@ -551,6 +565,7 @@ pub(crate) fn recover_and_plan_task_apply(
     mut prepared: crate::application::queries::PreparedTaskApply,
     approvals: &ApprovalSet,
     mut report_recovery: impl FnMut(&str),
+    report_observation: &mut ObservationReporter<'_>,
 ) -> Result<
     (
         TaskLockedDocument,
@@ -586,6 +601,7 @@ pub(crate) fn recover_and_plan_task_apply(
             state_directory.as_path(),
             request.context.home_directory().as_path(),
             approvals.clone(),
+            report_observation,
         )
         .map_err(TaskApplyPreparationError::Recovery)?;
         if unresolved {
@@ -601,6 +617,7 @@ pub(crate) fn recover_and_plan_task_apply(
         locked.document(),
         &request.context,
         approvals,
+        report_observation,
     )
     .map_err(TaskApplyPreparationError::Query)?;
     Ok((locked, prepared.resolved, plan))
@@ -646,6 +663,7 @@ fn execute_mixed_plan(
         plan,
         approvals,
         confirm,
+        &mut |_, _, _| {},
         report_process,
     )
 }
@@ -658,9 +676,11 @@ pub(crate) fn execute_locked_mixed_plan(
     plan: &crate::domain::plan::Plan,
     approvals: ApprovalSet,
     confirm: impl FnOnce() -> bool,
+    report_observation: &mut ObservationReporter<'_>,
     mut report_process: impl FnMut(&str, &crate::executor::task::TaskRunOutcome),
 ) -> Result<MixedApplyOutcome, MixedApplyError> {
     use crate::application::apply::{ExecutionClassification, classify_resource_execution_error};
+    use crate::application::task::TaskActionResult;
     use crate::domain::plan::{ActionKind, PlannedResourceAction};
 
     let state_directory = context.state_directory().clone();
@@ -687,18 +707,27 @@ pub(crate) fn execute_locked_mixed_plan(
         .to_owned();
     let observe_approvals = approvals.clone();
     let observe_state_path = state_path.clone();
+    let reporter = std::cell::RefCell::new(report_observation);
+    let observations = std::cell::RefCell::new(None::<Vec<_>>);
     let mut backend = TaskRepositoryBackend::from_lock(
         state_directory,
         locked,
         operation_id,
         hash.as_str().to_owned(),
         graph.clone(),
-        move |action, source, _| {
-            crate::application::task::observe_recorded_task(
+        |action, source, _| {
+            crate::application::task::observe_recorded_task_with(
                 &observe_state_path,
                 action,
                 source,
                 &observe_approvals,
+                &mut |id, source, result| {
+                    if let Some(buffer) = observations.borrow_mut().as_mut() {
+                        buffer.push((source, result));
+                    } else {
+                        (reporter.borrow_mut())(id, source, result);
+                    }
+                },
             )
         },
     )
@@ -736,6 +765,7 @@ pub(crate) fn execute_locked_mixed_plan(
         backend.locked().document(),
         context,
         &approvals,
+        &mut **reporter.borrow_mut(),
     )
     .map_err(|error| {
         MixedApplyError::Preflight(format!("locked mixed replan failed: {error:?}"))
@@ -849,7 +879,11 @@ pub(crate) fn execute_locked_mixed_plan(
         .filter_map(|id| task_records.get(id).cloned())
         .collect::<Vec<_>>();
     backend
-        .preflight_mixed_tasks_at(&task_order, run_root.map(|root| (root, &approvals)))
+        .preflight_mixed_tasks_at(
+            &task_order,
+            run_root.map(|root| (root, &approvals)),
+            &mut |id, source, result| (reporter.borrow_mut())(id, source, result),
+        )
         .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
     let files = backend
         .locked_mut()
@@ -902,24 +936,34 @@ pub(crate) fn execute_locked_mixed_plan(
                 .ok_or(MixedApplyError::State(TaskDocumentError::Invalid(
                     "scheduled task record is absent",
                 )))?;
+            // Keep per-action diagnostics in memory until the coordinator records the outcome.
+            observations.replace(Some(Vec::new()));
             let result = crate::application::task::execute_recorded_action(
                 &state_path,
                 &record,
                 &mut backend,
-            );
-            if let Some(output) = backend.last_process_output.take() {
-                report_process(&record.resource_id, &output);
-            }
-            let result = result.map_err(|error| MixedApplyError::Execution(error.to_string()))?;
-            if result != crate::application::task::TaskActionResult::Succeeded {
+            )
+            .map_err(|error| MixedApplyError::Execution(error.to_string()))?;
+            if result != TaskActionResult::Succeeded {
                 backend
                     .abort_after(&record)
                     .map_err(MixedApplyError::State)?;
-                if result == crate::application::task::TaskActionResult::FailedBeforeLaunch {
+                if result == TaskActionResult::FailedBeforeLaunch {
                     backend.finish().map_err(MixedApplyError::State)?;
+                }
+            }
+            for (source, observation) in observations.take().expect("action observation buffer") {
+                (reporter.borrow_mut())(&record.resource_id, source, observation);
+            }
+            if let Some(output) = backend.last_process_output.take() {
+                report_process(&record.resource_id, &output);
+            }
+            match result {
+                TaskActionResult::Succeeded => {}
+                TaskActionResult::FailedBeforeLaunch => {
                     return Ok(MixedApplyOutcome::Failed(committed));
                 }
-                return Ok(MixedApplyOutcome::Uncertain(committed));
+                TaskActionResult::Uncertain => return Ok(MixedApplyOutcome::Uncertain(committed)),
             }
         } else {
             backend
@@ -1137,13 +1181,14 @@ where
         &mut self,
         actions: &[TaskActionRecord],
     ) -> Result<(), TaskDocumentError> {
-        self.preflight_mixed_tasks_at(actions, None)
+        self.preflight_mixed_tasks_at(actions, None, &mut |_, _, _| {})
     }
 
     fn preflight_mixed_tasks_at(
         &mut self,
         actions: &[TaskActionRecord],
         staging: Option<(&Path, &ApprovalSet)>,
+        report_observation: &mut ObservationReporter<'_>,
     ) -> Result<(), TaskDocumentError> {
         for action in actions {
             crate::application::task::preflight_recorded_action::<TaskDocumentError>(
@@ -1175,7 +1220,7 @@ where
                 "mixed task action set differs from graph",
             ));
         }
-        self.preflight_task_inputs(actions, staging)
+        self.preflight_task_inputs(actions, staging, report_observation)
     }
 
     fn preflight_artifact_root<'a>(
@@ -1194,6 +1239,7 @@ where
         &mut self,
         actions: &[TaskActionRecord],
         staging: Option<(&Path, &ApprovalSet)>,
+        report_observation: &mut ObservationReporter<'_>,
     ) -> Result<(), TaskDocumentError> {
         for action in actions {
             if action.old_effect.is_some()
@@ -1260,8 +1306,12 @@ where
             let observed = if let Some((directory, approvals)) =
                 staging.filter(|_| action.kind == TaskActionKindRecord::Run)
             {
-                crate::application::task::observe_recorded_task(
-                    directory, action, source, approvals,
+                crate::application::task::observe_recorded_task_with(
+                    directory,
+                    action,
+                    source,
+                    approvals,
+                    report_observation,
                 )
             } else {
                 (self.observe)(action, source, artifact.root())
@@ -1705,9 +1755,13 @@ mod tests {
                 context: context.clone(),
                 root: None,
             };
-            let plan = crate::application::queries::plan_task_request(&request, &approvals)
-                .unwrap()
-                .plan;
+            let plan = crate::application::queries::plan_task_request(
+                &request,
+                &approvals,
+                &mut |_, _, _| {},
+            )
+            .unwrap()
+            .plan;
             assert!(plan.is_executable());
             assert_eq!(plan.graph().unwrap().schedule.len(), 2);
             if stale_known {
@@ -1785,6 +1839,7 @@ mod tests {
             assert_eq!(state.task_known("base/job").is_some(), succeeds);
         }
     }
+    use crate::application::task::TaskCoordinatorError;
     use crate::application::task_builder::build_task_action;
     use crate::domain::hashes::DefinitionHash;
     use crate::domain::hashes::{task_definition_hash, task_observe_hash};
@@ -3308,17 +3363,44 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read(&file).unwrap(), before);
-        let old_approval =
-            recorded_observe_approval(&release, TaskObservationSourceRecord::Old).unwrap();
-        assert!(
-            recover_active_task_operation(
-                ResolvedPath::new(&state_path).unwrap(),
-                ApprovalSet::new(&[old_approval]),
-                |_, _, _| Ok(TaskObservationResultRecord::Satisfied),
-            )
-            .unwrap()
+        let state_directory = ResolvedPath::new(&state_path).unwrap();
+        let approvals = approved_observation(&release, TaskObservationSourceRecord::Old);
+        {
+            let _fault = fail_migration_publication_at_for_test(MigrationPublicationFault::Replace);
+            let locked = TaskLockedDocument::open(state_directory.clone()).unwrap();
+            let result = recover_locked_mixed_operation(
+                locked,
+                &state_path,
+                root.path(),
+                approvals.clone(),
+                &mut |_, _, _| panic!("publication failure must take precedence over diagnostics"),
+            );
+            assert!(matches!(
+                result,
+                Err(TaskRecoveryError::Execute(TaskCoordinatorError::Backend(
+                    TaskDocumentError::Repository(ref error)
+                ))) if error.contains("injected migration publication failure at Replace")
+            ));
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+        }
+        let locked = TaskLockedDocument::open(state_directory).unwrap();
+        let mut reported = Vec::new();
+        let (reopened, unresolved) = recover_locked_mixed_operation(
+            locked,
+            &state_path,
+            root.path(),
+            approvals,
+            &mut |id, _, observation| reported.push((id.to_owned(), observation.actual)),
+        )
+        .unwrap();
+        assert!(!unresolved);
+        assert_eq!(
+            reported,
+            vec![(
+                "base/job".into(),
+                crate::domain::task::TaskActual::Satisfied
+            )]
         );
-        let reopened = TaskLockedDocument::open(ResolvedPath::new(&state_path).unwrap()).unwrap();
         assert!(reopened.document().operation().is_none());
         assert!(reopened.document().task_known("base/job").is_none());
     }

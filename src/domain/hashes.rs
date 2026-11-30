@@ -380,13 +380,7 @@ mod tests {
     use crate::domain::desired::{
         ResolvedDesired, ResolvedOrchestration, ResolvedResourceOrchestration, ResolvedStage,
     };
-    #[cfg(windows)]
-    use crate::domain::ids::FullyQualifiedResourceId;
-    #[cfg(unix)]
     use crate::domain::ids::{FullyQualifiedResourceId, ProfileId};
-    #[cfg(unix)]
-    use crate::domain::paths::ResolvedPath;
-    #[cfg(windows)]
     use crate::domain::paths::ResolvedPath;
     use crate::domain::task::{TaskProcess, TaskRun, TaskStdin};
 

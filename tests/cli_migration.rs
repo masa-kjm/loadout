@@ -586,7 +586,15 @@ fn schema_seven_task_cli_requires_observation_permission_and_resolves_uncertaint
     let before = fixture.snapshot();
     check(run("validate", &[]), 0);
     check(run("plan", &[]), 2);
-    check(run("status", &[]), 1);
+    let partial = run("status", &[]);
+    let report = text(&partial);
+    assert!(report.contains("base/item"), "{report}");
+    assert!(report.contains("desired_target_observation"), "{report}");
+    assert!(
+        report.contains("base/job") && report.contains("unobserved"),
+        "{report}"
+    );
+    check(partial, 1);
     check(run("plan", &["--allow-observe"]), 0);
     check(run("apply", &["--dry-run", "--allow-observe"]), 0);
     assert_eq!(fixture.snapshot(), before);
@@ -611,8 +619,22 @@ fn schema_seven_task_cli_requires_observation_permission_and_resolves_uncertaint
         .find(|(_, action)| action["kind"] == "run_task")
         .unwrap();
     assert_eq!(action["status"], "uncertain");
+    let before_recovery = fixture.snapshot();
+    let partial = run("status", &[]);
+    let report = text(&partial);
+    for expected in [
+        "base/item",
+        "recorded_and_expected",
+        "base/job",
+        "unobserved",
+        operation_id,
+        "uncertain",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    check(partial, 1);
     check(run("apply", &["--yes"]), 2);
-    assert_eq!(fs::read(&state_path).unwrap(), active_bytes);
+    assert_eq!(fixture.snapshot(), before_recovery);
     check(fixture.run(&["resolve", operation_id, action_id]), 0);
     assert_eq!(fs::read(&state_path).unwrap(), active_bytes);
     let artifact = action["artifact"]["path"].as_str().unwrap();
@@ -703,7 +725,7 @@ fn schema_seven_task_profile_passes_current_generation_migration_validation() {
     fixture.state(7);
     fs::write(
         fixture.root.join("portable/profiles/base.yaml"),
-        "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/check, arguments: [] } }\n        working_directory: /tmp\n      apply:\n        run: { process: { executable: /bin/apply, arguments: [] } }\n        working_directory: /tmp\n      persistent: true\n",
+        "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/check, arguments: [] } }\n        working_directory: ~/\n      apply:\n        run: { process: { executable: /bin/apply, arguments: [] } }\n        working_directory: ~/\n      persistent: true\n",
     ).unwrap();
     let output = fixture.run(&[
         "migrate",
@@ -731,7 +753,7 @@ fn schema_five_and_seven_task_inventory_migrates_without_task_execution() {
     fixture.profile("base", 5);
     fs::write(
         fixture.root.join("portable/profiles/task.yaml"),
-        "schema_version: 7\nid: task\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/check, arguments: [] } }\n        working_directory: /tmp\n      apply:\n        run: { process: { executable: /bin/apply, arguments: [] } }\n        working_directory: /tmp\n      persistent: true\n",
+        "schema_version: 7\nid: task\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/check, arguments: [] } }\n        working_directory: ~/\n      apply:\n        run: { process: { executable: /bin/apply, arguments: [] } }\n        working_directory: ~/\n      persistent: true\n",
     ).unwrap();
     let output = fixture.run(&[
         "migrate",
@@ -929,7 +951,7 @@ fn schema_seven_task_state_observes_and_recovers_only_valid_records() {
                     "definition_hash": definition_hash,
                     "effect": {
                         "kind": "task",
-                        "environment_config": fixture.root.join("portable/config.yaml").to_str().unwrap(),
+                        "environment_config": fixture.root.join("portable").join("config.yaml").to_str().unwrap(),
                         "observe_hash": observe_hash,
                         "observe": manifest["observe"],
                         "artifact": artifact,
@@ -949,7 +971,8 @@ fn schema_seven_task_state_observes_and_recovers_only_valid_records() {
                 });
                 let environment_config = fixture
                     .root
-                    .join("portable/config.yaml")
+                    .join("portable")
+                    .join("config.yaml")
                     .to_str()
                     .unwrap()
                     .to_owned();
@@ -1261,3 +1284,6 @@ fn diff_rejects_a_missing_manual_origin_on_an_unselected_audit_action() {
     assert_eq!(fixture.snapshot(), before);
     assert!(!home.join("observed").exists());
 }
+
+#[path = "cli_migration/task_acceptance.rs"]
+mod task_acceptance;

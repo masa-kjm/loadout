@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +16,7 @@ use crate::domain::paths::SourceRelativePath;
 use crate::domain::task::{
     PinnedTaskFile, ResolvedTask, TaskApply, TaskExecution, TaskRemoval, TaskRun,
 };
-use crate::filesystem::is_link_or_reparse_point;
+use crate::filesystem::{EntryIdentity, is_link_or_reparse_point};
 use crate::resolver::{TaskSourceProof, TaskSourceRole};
 use crate::state::task_record::TaskArtifactManifestRecord;
 
@@ -155,7 +155,7 @@ pub(crate) fn publish_task_artifact(
     let temporary = unique_temporary(parent)?;
     fs::create_dir(&temporary).map_err(|source| io_error(&temporary, source))?;
     let temporary_identity =
-        fs::symlink_metadata(&temporary).map_err(|source| io_error(&temporary, source))?;
+        EntryIdentity::from_path(&temporary).map_err(|source| io_error(&temporary, source))?;
     let result = (|| {
         let files_root = temporary.join("files");
         fs::create_dir(&files_root).map_err(|source| io_error(&files_root, source))?;
@@ -175,12 +175,7 @@ pub(crate) fn publish_task_artifact(
         verify_task_artifact(state_directory, task.resource_id(), &reference)?;
         Ok(reference)
     })();
-    if result.is_err()
-        && let Ok(current) = fs::symlink_metadata(&temporary)
-        && current.is_dir()
-        && !is_link_or_reparse_point(&current)
-        && same_file_identity(&temporary_identity, &current)
-    {
+    if result.is_err() && temporary_identity.matches_path(&temporary) {
         let _ = fs::remove_dir_all(&temporary);
     }
     result
@@ -189,7 +184,7 @@ pub(crate) fn publish_task_artifact(
 /// Owns a temporary bundle root outside the state repository.
 pub(crate) struct DisposableTaskArtifacts {
     path: PathBuf,
-    identity: fs::Metadata,
+    identity: EntryIdentity,
 }
 
 impl DisposableTaskArtifacts {
@@ -219,7 +214,7 @@ impl DisposableTaskArtifacts {
             match builder.create(&path) {
                 Ok(()) => {
                     let identity =
-                        fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
+                        EntryIdentity::from_path(&path).map_err(|error| io_error(&path, error))?;
                     return Ok(Self { path, identity });
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -236,11 +231,7 @@ impl DisposableTaskArtifacts {
 
 impl Drop for DisposableTaskArtifacts {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|current| {
-            current.is_dir()
-                && !is_link_or_reparse_point(&current)
-                && same_file_identity(&self.identity, &current)
-        }) {
+        if self.identity.matches_path(&self.path) {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
@@ -294,13 +285,11 @@ pub(crate) fn collect_unreferenced_task_artifact(
         .root()
         .parent()
         .ok_or_else(|| invalid("artifact parent is absent"))?;
-    let original_metadata =
-        fs::symlink_metadata(again.root()).map_err(|source| io_error(again.root(), source))?;
+    let original_identity =
+        EntryIdentity::from_path(again.root()).map_err(|source| io_error(again.root(), source))?;
     let quarantine = unique_temporary(parent)?;
     publish_without_replacement(again.root(), &quarantine)?;
-    let moved_metadata =
-        fs::symlink_metadata(&quarantine).map_err(|source| io_error(&quarantine, source))?;
-    let moved_valid = same_file_identity(&original_metadata, &moved_metadata)
+    let moved_valid = original_identity.matches_path(&quarantine)
         && verify_bundle(&quarantine, &reference.hash).is_ok();
     let final_reference_check = still_unreferenced();
     if !moved_valid || !matches!(final_reference_check, Ok(true)) {
@@ -895,41 +884,18 @@ fn read_regular_file(path: &Path) -> Result<Vec<u8>, TaskArtifactError> {
     let mut file = options
         .open(path)
         .map_err(|source| io_error(path, source))?;
+    let identity = EntryIdentity::from_file(&file).map_err(|source| io_error(path, source))?;
     let metadata = file.metadata().map_err(|source| io_error(path, source))?;
-    if is_link_or_reparse_point(&metadata) || !metadata.is_file() {
-        return Err(invalid("opened artifact entry is unsafe"));
-    }
-    let named = fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
-    if is_link_or_reparse_point(&named) || !same_file_identity(&metadata, &named) {
+    if !metadata.is_file() || !identity.matches_path(path) {
         return Err(invalid("artifact file identity changed before read"));
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|source| io_error(path, source))?;
-    check_kind(path, false)?;
-    let named = fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
-    if !same_file_identity(&metadata, &named) {
+    if !identity.matches_path(path) {
         return Err(invalid("artifact file identity changed during read"));
     }
     Ok(bytes)
-}
-
-#[cfg(unix)]
-fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    left.dev() == right.dev() && left.ino() == right.ino()
-}
-
-#[cfg(windows)]
-fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    left.volume_serial_number() == right.volume_serial_number()
-        && left.file_index() == right.file_index()
-}
-
-#[cfg(not(any(unix, windows)))]
-fn same_file_identity(_: &fs::Metadata, _: &fs::Metadata) -> bool {
-    false
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), TaskArtifactError> {
@@ -958,7 +924,7 @@ fn sync_tree(root: &Path) -> Result<(), TaskArtifactError> {
 
 #[cfg(unix)]
 fn sync_directory(path: &Path) -> Result<(), TaskArtifactError> {
-    File::open(path)
+    fs::File::open(path)
         .and_then(|file| file.sync_all())
         .map_err(|source| io_error(path, source))
 }

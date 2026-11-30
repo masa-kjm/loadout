@@ -154,15 +154,27 @@ fn use_preserves_valid_schema_two_observation_approvals() {
     let fixture = Fixture::new();
     let runtime = fixture.root.join("runtime-config/loadout/loadout.yaml");
     fs::create_dir_all(runtime.parent().unwrap()).unwrap();
-    let approval = "environment_config: /previous/config.yaml\n    resource_id: base/item\n    observe_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000";
-    fs::write(&runtime, format!("schema_version: 2\nconfig_path: /previous/config.yaml\ntask_observe_approvals:\n  - {approval}\n")).unwrap();
+    let previous = fixture.root.join("portable").join("previous.yaml");
+    let document = serde_json::json!({
+        "schema_version": 2,
+        "config_path": previous,
+        "task_observe_approvals": [{
+            "environment_config": previous,
+            "resource_id": "base/item",
+            "observe_hash": format!("sha256:{}", "0".repeat(64))
+        }]
+    });
+    fs::write(&runtime, serde_yaml::to_string(&document).unwrap()).unwrap();
 
     let output = fixture.run(&["config", "use", "../portable/config.yaml", "--yes"]);
     assert!(output.status.success(), "{}", text(&output));
-    let published = fs::read_to_string(&runtime).unwrap();
-    assert!(published.contains("schema_version: 2"));
-    assert!(published.contains("resource_id: base/item"));
-    assert!(published.contains("environment_config: /previous/config.yaml"));
+    let published: serde_json::Value =
+        serde_yaml::from_str(&fs::read_to_string(&runtime).unwrap()).unwrap();
+    assert_eq!(published["schema_version"], 2);
+    assert_eq!(
+        published["task_observe_approvals"],
+        document["task_observe_approvals"]
+    );
 }
 
 #[test]

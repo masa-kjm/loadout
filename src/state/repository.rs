@@ -36,7 +36,7 @@ pub(crate) enum MigrationPublicationFault {
 
 #[cfg(test)]
 thread_local! {
-    static MIGRATION_PUBLICATION_FAULT: std::cell::Cell<Option<MigrationPublicationFault>> = const { std::cell::Cell::new(None) };
+    static MIGRATION_PUBLICATION_FAULT: std::cell::Cell<Option<(MigrationPublicationFault, usize)>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -46,12 +46,20 @@ pub(crate) struct MigrationPublicationFaultGuard;
 pub(crate) fn fail_migration_publication_at_for_test(
     point: MigrationPublicationFault,
 ) -> MigrationPublicationFaultGuard {
+    fail_migration_publication_after_for_test(point, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn fail_migration_publication_after_for_test(
+    point: MigrationPublicationFault,
+    skip: usize,
+) -> MigrationPublicationFaultGuard {
     MIGRATION_PUBLICATION_FAULT.with(|slot| {
         assert!(
             slot.get().is_none(),
             "migration publication fault already installed"
         );
-        slot.set(Some(point));
+        slot.set(Some((point, skip)));
     });
     MigrationPublicationFaultGuard
 }
@@ -66,14 +74,20 @@ impl Drop for MigrationPublicationFaultGuard {
 #[cfg(test)]
 fn migration_publication_boundary(point: MigrationPublicationFault) -> io::Result<()> {
     MIGRATION_PUBLICATION_FAULT.with(|slot| {
-        if slot.get() == Some(point) {
-            slot.set(None);
-            Err(io::Error::other(format!(
-                "injected migration publication failure at {point:?}"
-            )))
-        } else {
-            Ok(())
+        let Some((target, skip)) = slot.get() else {
+            return Ok(());
+        };
+        if point != target {
+            return Ok(());
         }
+        if skip > 0 {
+            slot.set(Some((target, skip - 1)));
+            return Ok(());
+        }
+        slot.set(None);
+        Err(io::Error::other(format!(
+            "injected migration publication failure at {point:?}"
+        )))
     })
 }
 
@@ -371,56 +385,9 @@ fn read_task_source_file(path: PathBuf) -> Result<Option<Vec<u8>>, StateReposito
             source: io::Error::other("task state is not a plain file"),
         });
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = options
-        .open(&path)
-        .map_err(|source| StateRepositoryError::StateRead {
-            path: path.clone(),
-            source,
-        })?;
-    let opened = file
-        .metadata()
-        .map_err(|source| StateRepositoryError::StateRead {
-            path: path.clone(),
-            source,
-        })?;
-    if !same_task_state_file(&named, &opened) {
-        return Err(StateRepositoryError::StateRead {
-            path,
-            source: io::Error::other("task state file identity changed"),
-        });
-    }
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|source| {
-        StateRepositoryError::StateRead {
-            path: path.clone(),
-            source,
-        }
-    })?;
-    let after = fs::symlink_metadata(&path).map_err(|source| StateRepositoryError::StateRead {
-        path: path.clone(),
-        source,
-    })?;
-    if crate::filesystem::is_link_or_reparse_point(&after) || !same_task_state_file(&opened, &after)
-    {
-        return Err(StateRepositoryError::StateRead {
-            path,
-            source: io::Error::other("task state file identity changed during read"),
-        });
-    }
-    Ok(Some(bytes))
+    read_task_plain_file(&path)
+        .map(Some)
+        .map_err(|source| StateRepositoryError::StateRead { path, source })
 }
 
 impl MigrationLockedStateRepository {
@@ -777,6 +744,7 @@ fn read_task_plain_file(path: &Path) -> io::Result<Vec<u8>> {
     if !named.is_file() || crate::filesystem::is_link_or_reparse_point(&named) {
         return Err(io::Error::other("task state entry is not a plain file"));
     }
+    let named_identity = crate::filesystem::EntryIdentity::from_path(path)?;
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -791,42 +759,20 @@ fn read_task_plain_file(path: &Path) -> io::Result<Vec<u8>> {
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut file = options.open(path)?;
-    let opened = file.metadata()?;
-    if crate::filesystem::is_link_or_reparse_point(&opened)
-        || !same_task_state_file(&named, &opened)
-    {
+    let identity = crate::filesystem::EntryIdentity::from_file(&file)?;
+    if !file.metadata()?.is_file() || identity != named_identity {
         return Err(io::Error::other(
             "task state entry identity changed before read",
         ));
     }
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes)?;
-    let after = fs::symlink_metadata(path)?;
-    if crate::filesystem::is_link_or_reparse_point(&after) || !same_task_state_file(&opened, &after)
-    {
+    if !identity.matches_path(path) {
         return Err(io::Error::other(
             "task state entry identity changed during read",
         ));
     }
     Ok(bytes)
-}
-
-#[cfg(unix)]
-fn same_task_state_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    left.dev() == right.dev() && left.ino() == right.ino()
-}
-
-#[cfg(windows)]
-fn same_task_state_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    left.volume_serial_number() == right.volume_serial_number()
-        && left.file_index() == right.file_index()
-}
-
-#[cfg(not(any(unix, windows)))]
-fn same_task_state_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
-    false
 }
 
 #[cfg(unix)]

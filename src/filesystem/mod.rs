@@ -71,6 +71,67 @@ pub(crate) fn is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
     classify_nofollow_entry(metadata).is_link_or_reparse_point()
 }
 
+/// Platform identity of a regular file or directory, separate from its path.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct EntryIdentity {
+    #[cfg(unix)]
+    id: (u64, u64),
+    #[cfg(windows)]
+    id: (u64, [u8; 16]),
+}
+
+impl EntryIdentity {
+    pub(crate) fn from_path(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Self::from_metadata(&fs::symlink_metadata(path)?)
+        }
+        #[cfg(windows)]
+        {
+            Self::from_file(&windows::open_identity_handle(path)?)
+        }
+    }
+
+    pub(crate) fn from_file(file: &fs::File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        {
+            Self::from_metadata(&metadata)
+        }
+        #[cfg(windows)]
+        {
+            Self::validate_kind(&metadata)?;
+            Ok(Self {
+                id: windows::entry_identity(file)?,
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Self::validate_kind(metadata)?;
+        Ok(Self {
+            id: (metadata.dev(), metadata.ino()),
+        })
+    }
+
+    fn validate_kind(metadata: &fs::Metadata) -> io::Result<()> {
+        if matches!(
+            classify_nofollow_entry(metadata),
+            NoFollowEntryKind::RegularFile | NoFollowEntryKind::Directory
+        ) {
+            Ok(())
+        } else {
+            Err(io::Error::other("entry is not a plain file or directory"))
+        }
+    }
+
+    pub(crate) fn matches_path(&self, path: &Path) -> bool {
+        Self::from_path(path).is_ok_and(|current| current == *self)
+    }
+}
+
 /// Creates one file symbolic-link entry without replacing an existing final target. The executor owns all lifecycle and ownership decisions.
 #[allow(dead_code)]
 pub(crate) fn create_file_symbolic_link_no_replace(

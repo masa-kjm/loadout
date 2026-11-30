@@ -15,7 +15,8 @@ use std::{
 };
 
 use crate::domain::task::{
-    TaskActual, TaskArgument, TaskExecution, TaskInspectionError, TaskRun, TaskStdin,
+    TaskActual, TaskArgument, TaskExecution, TaskInspectionError, TaskObservationSource, TaskRun,
+    TaskStdin,
 };
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
@@ -43,8 +44,11 @@ pub(crate) struct TaskObservation {
     pub(crate) stderr: OutputPrefix,
 }
 
+pub(crate) type ObservationReporter<'a> =
+    dyn FnMut(&str, TaskObservationSource, TaskObservation) + 'a;
+
 impl TaskObservation {
-    fn simple(actual: TaskActual) -> Self {
+    pub(crate) fn simple(actual: TaskActual) -> Self {
         Self {
             actual,
             exit_code: None,

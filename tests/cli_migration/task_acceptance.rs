@@ -1,0 +1,691 @@
+use super::*;
+use serde_json::{Value, json};
+
+const CONFIG: &str = "../portable/config.yaml";
+const STATE: &str = "state/loadout/state.json";
+
+fn task(fixture: &Fixture, observe: (&str, &str), apply: (&str, &str), timeout: u64) -> Value {
+    #[cfg(unix)]
+    let process = |(unix, _windows): (&str, &str)| json!({"executable": "/bin/sh", "arguments": ["-c", unix]});
+    #[cfg(windows)]
+    let process = |(_unix, windows): (&str, &str)| {
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        json!({
+            "executable": shell,
+            "arguments": ["-NoProfile", "-NonInteractive", "-Command", windows]
+        })
+    };
+    #[cfg(unix)]
+    let inherit: &[&str] = &[];
+    #[cfg(windows)]
+    let inherit = &["SystemRoot"];
+    let execution = |script, timeout_seconds| {
+        json!({
+            "run": {"process": process(script)},
+            "working_directory": fixture.root.join("home"),
+            "inherit_env": inherit,
+            "timeout_seconds": timeout_seconds,
+        })
+    };
+    json!({
+        "type": "task",
+        "properties": {
+            "observe": execution(observe, 15),
+            "apply": execution(apply, timeout),
+            "persistent": true
+        }
+    })
+}
+
+fn profile(fixture: &Fixture, resources: Value) {
+    fs::write(
+        fixture.root.join("portable/profiles/base.yaml"),
+        serde_yaml::to_string(&json!({"schema_version": 7, "id": "base", "resources": resources}))
+            .unwrap(),
+    )
+    .unwrap();
+}
+
+fn run(fixture: &Fixture, command: &str, flags: &[&str], expected: i32) -> String {
+    let mut args = vec![command];
+    if !matches!(command, "diff" | "resolve") {
+        args.extend(["--config", CONFIG]);
+    }
+    args.extend_from_slice(flags);
+    let output = fixture.run(&args);
+    let report = text(&output);
+    assert_eq!(output.status.code(), Some(expected), "{args:?}\n{report}");
+    report
+}
+
+fn assert_contains(report: &str, needles: &[&str]) {
+    for needle in needles {
+        assert!(report.contains(needle), "missing {needle:?}\n{report}");
+    }
+}
+
+#[test]
+fn native_task_process_bounds_output_and_publishes_verified_known() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let observe = (
+        "printf '%s%s' observe- prefix; printf '%065536d' 0; test -f effect",
+        "[Console]::Write('observe-' + 'prefix' + ('0' * 65536)); if (Test-Path -LiteralPath effect) { exit 0 }; exit 1",
+    );
+    let apply = (
+        "printf 'apply-prefix'; printf '%065536d' 0; printf 'clipped-stdout'; printf 'error-prefix' >&2; printf '%065536d' 0 >&2; printf 'clipped-stderr' >&2; printf done > effect",
+        "[Console]::Write('apply-prefix' + ('0' * 65536) + 'clipped-stdout'); [Console]::Error.Write('error-prefix' + ('0' * 65536) + 'clipped-stderr'); [IO.File]::WriteAllText((Join-Path $PWD 'effect'), 'done'); exit 0",
+    );
+    profile(&fixture, json!({"job": task(&fixture, observe, apply, 15)}));
+
+    let before = fixture.snapshot();
+    for (command, flags) in [
+        ("validate", &["--allow-observe"][..]),
+        ("plan", &["--show-task-output"]),
+        ("status", &["--yes"]),
+        ("diff", &["--config", CONFIG]),
+    ] {
+        run(&fixture, command, flags, 2);
+    }
+    run(&fixture, "validate", &[], 0);
+    run(&fixture, "apply", &["--dry-run"], 2);
+    assert_eq!(fixture.snapshot(), before);
+    let dry = run(
+        &fixture,
+        "apply",
+        &[
+            "--dry-run",
+            "--yes",
+            "--allow-observe",
+            "--show-task-output",
+        ],
+        0,
+    );
+    assert_contains(
+        &dry,
+        &[
+            "run_task",
+            "stdout: observe-prefix",
+            "stdout truncated: true, stderr truncated: false",
+        ],
+    );
+    let warning = dry.find("Task output may contain secrets.").unwrap();
+    let raw = dry.find("stdout: observe-prefix").unwrap();
+    assert!(warning < raw);
+    assert_eq!(
+        dry[raw..].lines().next().unwrap().len(),
+        "stdout: ".len() + 64 * 1024
+    );
+    assert!(!dry.contains("stdout: apply-prefix"));
+    assert_eq!(fixture.snapshot(), before);
+
+    let applied = run(
+        &fixture,
+        "apply",
+        &["--yes", "--allow-observe", "--show-task-output"],
+        0,
+    );
+    assert_contains(
+        &applied,
+        &[
+            "stdout: observe-prefix",
+            "stdout truncated: true, stderr truncated: true",
+            "stdout: apply-prefix",
+            "stderr: error-prefix",
+        ],
+    );
+    for (label, marker) in [("stdout: ", "apply-prefix"), ("stderr: ", "error-prefix")] {
+        let prefix = applied
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(label)
+                    .filter(|line| line.starts_with(marker))
+            })
+            .unwrap();
+        assert_eq!(prefix.len(), 64 * 1024);
+        assert!(prefix[marker.len()..].bytes().all(|byte| byte == b'0'));
+    }
+    assert!(
+        applied.find("Task output may contain secrets.").unwrap()
+            < applied.find("stdout: observe-prefix").unwrap()
+    );
+    assert_eq!(fs::read(fixture.root.join("home/effect")).unwrap(), b"done");
+    let state = fs::read_to_string(fixture.root.join(STATE)).unwrap();
+    let document: Value = serde_json::from_str(&state).unwrap();
+    assert!(document["active_operation"].is_null());
+    assert_eq!(
+        document["resources"]["base/job"]["effect"]["origin"],
+        "execution"
+    );
+    // The artifact records the command text, so search published state only for rendered output.
+    assert!(!state.contains("0000000000000000000000000000000000000000000000000000000000000000"));
+    assert!(!state.contains("observe-prefix"));
+    assert!(!fixture.root.join("runtime-config").exists());
+
+    let before = fixture.snapshot();
+    let diff = run(&fixture, "diff", &["--allow-observe"], 0);
+    assert_contains(&diff, &["base/job", "satisfied", "exit: Some(0)"]);
+    assert!(!diff.contains("stdout: observe-prefix"));
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn native_task_timeout_retains_durable_operation_and_resolve_needs_confirmation() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let observe = ("exit 1", "exit 1");
+    let apply = (
+        "printf started > launched; printf '%s%s' timeout- prefix; sleep 30; printf late > late",
+        "[IO.File]::WriteAllText((Join-Path $PWD 'launched'), 'started'); [Console]::Write('timeout-' + 'prefix'); Start-Sleep -Seconds 30; [IO.File]::WriteAllText((Join-Path $PWD 'late'), 'late')",
+    );
+    profile(&fixture, json!({"job": task(&fixture, observe, apply, 4)}));
+
+    let output = run(&fixture, "apply", &["--yes", "--allow-observe"], 1);
+    assert_contains(&output, &["task execution base/job: timeout", "uncertain"]);
+    assert!(!output.contains("stdout: timeout-prefix"));
+    assert!(fixture.root.join("home/launched").is_file());
+    assert!(!fixture.root.join("home/late").exists());
+
+    let state = fs::read_to_string(fixture.root.join(STATE)).unwrap();
+    assert!(!state.contains("timeout-prefix"));
+    let document: Value = serde_json::from_str(&state).unwrap();
+    let operation = &document["active_operation"];
+    let operation_id = operation["id"].as_str().unwrap();
+    let action = &operation["actions"]["base/job"];
+    assert_eq!(action["status"], "uncertain");
+    assert_eq!(action["launch_attempted"], true);
+    assert!(action["verified_outcome"].is_null());
+    assert!(document["resources"].get("base/job").is_none());
+    let before = fixture.snapshot();
+    run(&fixture, "resolve", &[operation_id, "base/job", "--yes"], 2);
+    run(&fixture, "resolve", &[operation_id, "base/job"], 0);
+    run(
+        &fixture,
+        "resolve",
+        &[operation_id, "base/job", "--as", "forget-known"],
+        2,
+    );
+    assert_eq!(fixture.snapshot(), before);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        // A reader without delete sharing prevents replacement of the existing NTFS state file.
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(fixture.root.join(STATE))
+            .unwrap();
+        let failed = run(
+            &fixture,
+            "resolve",
+            &[operation_id, "base/job", "--as", "forget-known", "--yes"],
+            1,
+        );
+        assert_contains(&failed, &["cannot atomically replace state file"]);
+        assert_eq!(fixture.snapshot(), before);
+        drop(reader);
+    }
+    run(
+        &fixture,
+        "resolve",
+        &[operation_id, "base/job", "--as", "forget-known", "--yes"],
+        0,
+    );
+    let resolved: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join(STATE)).unwrap()).unwrap();
+    assert!(resolved["active_operation"].is_null());
+    assert_eq!(resolved["manual_resolutions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fs::read(fixture.root.join("home/launched")).unwrap(),
+        b"started"
+    );
+    assert!(!fixture.root.join("runtime-config").exists());
+}
+
+#[test]
+fn recovery_requires_permission_and_precedes_fresh_plan_confirmation() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let observe = ("exit 1", "exit 1");
+    let apply = ("exit 3", "exit 3");
+    profile(&fixture, json!({"old": task(&fixture, observe, apply, 15)}));
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 1);
+
+    // Reconstruct the durable pending boundary from the validated recorded action.
+    let state_path = fixture.root.join(STATE);
+    let mut pending: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let operation = &mut pending["active_operation"];
+    let old_operation = operation["id"].as_str().unwrap().to_owned();
+    let old_action = &mut operation["actions"]["base/old"];
+    let old_artifact =
+        Path::new("state/loadout").join(old_action["artifact"]["path"].as_str().unwrap());
+    old_action["status"] = json!("pending");
+    old_action["launch_attempted"] = json!(false);
+    fs::write(&state_path, serde_json::to_vec_pretty(&pending).unwrap()).unwrap();
+
+    let new_observe = (
+        "printf observed > author-observed; exit 1",
+        "[IO.File]::WriteAllText((Join-Path $PWD 'author-observed'), 'observed'); exit 1",
+    );
+    let new_apply = (
+        "printf applied > new-effect",
+        "[IO.File]::WriteAllText((Join-Path $PWD 'new-effect'), 'applied'); exit 0",
+    );
+    profile(
+        &fixture,
+        json!({"new": task(&fixture, new_observe, new_apply, 15)}),
+    );
+    let before = fixture.snapshot();
+    let denied = run(&fixture, "apply", &["--yes"], 2);
+    assert_contains(&denied, &["required task observations are unapproved"]);
+    assert!(!denied.contains("prior operation recovery"));
+    assert_eq!(fixture.snapshot(), before);
+
+    let declined = run(&fixture, "apply", &["--allow-observe"], 2);
+    let recovery = format!("prior operation recovery: {old_operation}");
+    assert_contains(
+        &declined,
+        &[
+            &recovery,
+            "executable plan",
+            "non-interactive apply requires --yes",
+            "base/new",
+        ],
+    );
+    assert!(declined.find(&recovery).unwrap() < declined.find("executable plan").unwrap());
+
+    let after: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    pending["active_operation"] = Value::Null;
+    assert_eq!(after, pending);
+    let mut after_tree = fixture.snapshot();
+    // The old operation closed and its unreferenced artifact was collected.
+    let mut allowed = before;
+    allowed.retain(|path, _| !path.starts_with(&old_artifact));
+    assert!(!fixture.root.join(&old_artifact).exists());
+    for parent in old_artifact.ancestors().skip(1).take(3) {
+        if !fixture.root.join(parent).exists() {
+            allowed.remove(parent);
+        }
+    }
+    assert_eq!(
+        after_tree.remove(Path::new("home/author-observed")),
+        Some(b"observed".to_vec())
+    );
+    allowed.remove(Path::new(STATE));
+    after_tree.remove(Path::new(STATE));
+    assert_eq!(after_tree, allowed);
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_observe_choices_write_only_the_explicit_runtime_grant() {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let job = task(&fixture, ("exit 1", ""), ("exit 0", ""), 15);
+    profile(&fixture, json!({"one": job, "two": job}));
+    let parent = fixture.root.join("runtime-config/loadout");
+    fs::create_dir_all(&parent).unwrap();
+    let runtime_path = PathBuf::from("runtime-config/loadout/loadout.yaml");
+    fs::write(
+        fixture.root.join(&runtime_path),
+        "schema_version: 1\nconfig_path: selected.yaml\n",
+    )
+    .unwrap();
+    let interactive = |answer: &[u8]| {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty fills the two descriptors using default terminal settings.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        // SAFETY: both descriptors are independently owned and transferred once.
+        let (mut master, slave) =
+            unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+        master.write_all(answer).unwrap();
+        let output = fixture
+            .command()
+            .args(["plan", "--config", CONFIG])
+            .stdin(slave.try_clone().unwrap())
+            .stderr(slave)
+            .output()
+            .unwrap();
+        let mut terminal = Vec::new();
+        if let Err(error) = master.read_to_end(&mut terminal) {
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        }
+        (output.status.code(), String::from_utf8(terminal).unwrap())
+    };
+    let before = fixture.snapshot();
+    for (reply, code) in [(b"deny\n".as_slice(), 2), (b"once\n".as_slice(), 0)] {
+        let (status, prompt) = interactive(reply);
+        assert_eq!(status, Some(code), "{prompt}");
+        assert_eq!(prompt.matches("Allow observations?").count(), 1, "{prompt}");
+        assert_contains(&prompt, &["base/one", "base/two", "saved: no"]);
+        assert_eq!(fixture.snapshot(), before);
+    }
+    let (status, prompt) = interactive(b"always\n");
+    assert_eq!(status, Some(0), "{prompt}");
+    let mut after = fixture.snapshot();
+    let saved: Value = serde_yaml::from_slice(&after[&runtime_path]).unwrap();
+    assert_eq!(saved["schema_version"], 2);
+    assert_eq!(saved["config_path"], "selected.yaml");
+    assert_eq!(saved["task_observe_approvals"].as_array().unwrap().len(), 2);
+    after.insert(runtime_path.clone(), before[&runtime_path].clone());
+    assert_eq!(after, before);
+
+    run(&fixture, "plan", &[], 0);
+    fs::write(
+        fixture.root.join(&runtime_path),
+        "schema_version: 2\nconfig_path: selected.yaml\ntask_observe_approvals: []\n",
+    )
+    .unwrap();
+    let revoked = fixture.snapshot();
+    run(&fixture, "plan", &[], 2);
+    assert_eq!(fixture.snapshot(), revoked);
+}
+
+#[test]
+fn native_observe_timeout_reports_partial_status_without_loadout_writes() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let slow = (
+        "printf started > observe-started; sleep 30",
+        "[IO.File]::WriteAllText((Join-Path $PWD 'observe-started'), 'started'); Start-Sleep -Seconds 30",
+    );
+    let mut job = task(&fixture, slow, ("exit 0", "exit 0"), 15);
+    job["properties"]["observe"]["timeout_seconds"] = json!(4);
+    profile(
+        &fixture,
+        json!({"slow": job, "fast": task(&fixture, ("exit 1", "exit 1"), ("exit 0", "exit 0"), 15)}),
+    );
+    let before = fixture.snapshot();
+    let report = run(&fixture, "status", &["--allow-observe"], 1);
+    assert_contains(
+        &report,
+        &[
+            "task observe base/slow (desired-to-actual): InspectionError(Timeout), exit: None",
+            "base/fast",
+            "unsatisfied",
+        ],
+    );
+    let mut after = fixture.snapshot();
+    assert_eq!(
+        after.remove(Path::new("home/observe-started")),
+        Some(b"started".to_vec())
+    );
+    assert_eq!(after, before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn blocked_post_observation_output_cannot_prevent_committing_a_verified_task() {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new();
+    fixture.state(7);
+    profile(
+        &fixture,
+        json!({"job": task(
+            &fixture,
+            ("test -f effect || exit 1; printf '%s%s' post- witness; printf '%065536d' 0; printf '%065536d' 0 >&2", ""),
+            ("printf x >> effect", ""),
+            15,
+        )}),
+    );
+
+    let mut descriptors = [-1; 2];
+    // SAFETY: pipe2 fills two independently owned descriptors on success.
+    assert_eq!(
+        unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    // SAFETY: both descriptors came from the successful pipe2 call.
+    let (mut reader, writer) = unsafe {
+        (
+            fs::File::from_raw_fd(descriptors[0]),
+            fs::File::from_raw_fd(descriptors[1]),
+        )
+    };
+    // SAFETY: both fcntl calls operate on the live pipe descriptor.
+    unsafe {
+        let capacity = libc::fcntl(reader.as_raw_fd(), libc::F_SETPIPE_SZ, 4096);
+        assert!((4096..=65536).contains(&capacity));
+        assert_eq!(
+            libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
+            0
+        );
+    }
+    let mut child = fixture
+        .command()
+        .args([
+            "apply",
+            "--config",
+            CONFIG,
+            "--yes",
+            "--allow-observe",
+            "--show-task-output",
+        ])
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let state_path = fixture.root.join(STATE);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut bytes = Vec::new();
+    let witness = b"stdout: post-witness";
+    let saw_post_output = loop {
+        let mut chunk = [0; 512];
+        match reader.read(&mut chunk) {
+            Ok(0) => break false,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => (),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break false,
+        }
+        if bytes.windows(witness.len()).any(|part| part == witness) {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // The two retained 64 KiB prefixes cannot fit in the pipe once reading stops.
+    let blocked = child.try_wait().unwrap().is_none();
+    let state = fs::read(&state_path);
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(
+        saw_post_output && blocked,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let state: Value = serde_json::from_slice(&state.unwrap()).unwrap();
+    assert_eq!(
+        state["resources"]["base/job"]["effect"]["origin"],
+        "execution"
+    );
+    if let Some(action) = state["active_operation"]["actions"].get("base/job") {
+        assert_eq!(action["status"], "succeeded");
+        assert_eq!(
+            action["verified_outcome"]["post_observation"]["kind"],
+            "satisfied"
+        );
+    } else {
+        assert!(state["active_operation"].is_null());
+    }
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+    assert_eq!(fs::read(fixture.root.join("home/effect")).unwrap(), b"x");
+}
+
+#[test]
+fn status_attributes_truncation_to_the_matching_observation_source() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let apply = (
+        "printf x > effect",
+        "[IO.File]::WriteAllText((Join-Path $PWD 'effect'), 'x'); exit 0",
+    );
+    let old = (
+        "test -f effect",
+        "if (Test-Path -LiteralPath effect) { exit 0 }; exit 1",
+    );
+    profile(&fixture, json!({"job": task(&fixture, old, apply, 15)}));
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+
+    let new = (
+        "printf '%065537d' 0; test -f effect",
+        "[Console]::Write('0' * 65537); if (Test-Path -LiteralPath effect) { exit 0 }; exit 1",
+    );
+    profile(&fixture, json!({"job": task(&fixture, new, apply, 15)}));
+    let before = fixture.snapshot();
+    let status = run(&fixture, "status", &["--allow-observe"], 0);
+    assert_contains(
+        &status,
+        &[
+            "base/job (desired-to-actual): Satisfied, exit: Some(0), stdout truncated: true",
+            "base/job (known-to-actual): Satisfied, exit: Some(0), stdout truncated: false",
+            "base/job: desired-to-known: definition_changed",
+        ],
+    );
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn running_release_requires_its_own_old_observe_approval_before_recovery() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let old = task(
+        &fixture,
+        (
+            "printf x >> old-observed; test -f old-effect",
+            "[IO.File]::AppendAllText((Join-Path $PWD 'old-observed'), 'x'); if (Test-Path -LiteralPath old-effect) { exit 0 }; exit 1",
+        ),
+        (
+            "printf x >> old-effect",
+            "[IO.File]::AppendAllText((Join-Path $PWD 'old-effect'), 'x'); exit 0",
+        ),
+        15,
+    );
+    let new = task(
+        &fixture,
+        (
+            "printf x >> new-observed; test -f new-effect",
+            "[IO.File]::AppendAllText((Join-Path $PWD 'new-observed'), 'x'); if (Test-Path -LiteralPath new-effect) { exit 0 }; exit 1",
+        ),
+        (
+            "printf x >> new-effect",
+            "[IO.File]::AppendAllText((Join-Path $PWD 'new-effect'), 'x'); exit 0",
+        ),
+        15,
+    );
+    profile(&fixture, json!({"old": old, "new": new}));
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+    profile(&fixture, json!({"new": new}));
+    let state_path = fixture.root.join(STATE);
+    let mut document: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let old = &document["resources"]["base/old"];
+    let new = &document["resources"]["base/new"];
+    let delta = json!({
+        "add_current_direct": [], "remove_current_direct": [],
+        "add_historical_direct": [], "remove_historical_direct": [],
+        "add_current_barriers": [], "remove_current_barriers": [],
+        "add_historical_barriers": [], "remove_historical_barriers": [],
+        "advance_current_barriers": [], "advance_historical_barriers": [],
+        "replace_current_barriers": [], "replace_historical_barriers": []
+    });
+    let runtime = fixture.root.join("runtime-config/loadout/loadout.yaml");
+    fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    let approvals = json!({"schema_version": 2, "task_observe_approvals": [{
+        "environment_config": new["effect"]["environment_config"],
+        "resource_id": "base/new",
+        "observe_hash": new["effect"]["observe_hash"]
+    }]});
+    fs::write(&runtime, serde_yaml::to_string(&approvals).unwrap()).unwrap();
+
+    // Model an interruption after marking a recorded persistent release running.
+    document["active_operation"] = json!({
+        "id": "interrupted-release",
+        "desired_hash": format!("sha256:{}", "0".repeat(64)),
+        "actions": {"base/old": {
+            "kind": "release_task", "resource_id": "base/old",
+            "environment_config": old["effect"]["environment_config"],
+            "definition_hash": old["definition_hash"], "old_definition_hash": old["definition_hash"],
+            "old_effect": old["effect"], "artifact": old["effect"]["artifact"],
+            "precondition": {"kind": "task_observation", "source": "old", "result": "satisfied"},
+            "postcondition": {"kind": "known_absent"},
+            "launch_attempted": false, "verified_outcome": null, "status": "running"
+        }},
+        "schedule": ["base/old"], "skip_reasons": {},
+        "graph": {
+            "actions": [{"id":"base/old", "resource_id":"base/old", "role":"stale_remove",
+                "topology_authority":{"current":[],"historical":[]}, "topology_delta":delta}],
+            "direct_edges": [], "barriers": [], "schedule": ["base/old"],
+            "stale_topology_snapshot": {"current":[],"historical":[]}
+        }
+    });
+    fs::write(&state_path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+    let old_observed = fixture.root.join("home/old-observed");
+    let initial_old_observes = fs::read(&old_observed).unwrap();
+    let before = fixture.snapshot();
+    let denied = run(&fixture, "apply", &["--yes"], 2);
+    assert_contains(&denied, &["required task observations are unapproved"]);
+    assert!(!denied.contains("prior operation recovery"));
+    assert_eq!(fixture.snapshot(), before);
+
+    let recovered = run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+    assert_contains(
+        &recovered,
+        &["prior operation recovery: interrupted-release"],
+    );
+    for (id, saved) in [("base/new", "saved: yes"), ("base/old", "saved: no")] {
+        assert!(
+            recovered
+                .lines()
+                .any(|line| line.trim_start().starts_with(id) && line.contains(saved)),
+            "{recovered}"
+        );
+    }
+    let mut expected = initial_old_observes;
+    expected.push(b'x');
+    assert_eq!(fs::read(old_observed).unwrap(), expected);
+    let after: Value = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
+    assert!(after["active_operation"].is_null());
+    assert!(after["resources"].get("base/old").is_none());
+    assert_eq!(
+        after["resources"]["base/new"],
+        document["resources"]["base/new"]
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("home/old-effect")).unwrap(),
+        b"x"
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("home/new-effect")).unwrap(),
+        b"x"
+    );
+    assert_eq!(
+        fs::read(runtime).unwrap(),
+        before[Path::new("runtime-config/loadout/loadout.yaml")]
+    );
+}

@@ -242,6 +242,23 @@ impl PreparedTask {
         }
         Ok(RecheckedTask(fresh))
     }
+
+    /// Compares against preflight while permitting the verified script path to move from staging.
+    pub(crate) fn recheck_published_artifact(
+        &self,
+        execution: &TaskExecution,
+        script_root: &Path,
+        managed_data: Option<&BTreeMap<String, Value>>,
+        capture: Option<&BTreeMap<String, TaskCaptureField>>,
+    ) -> Result<RecheckedTask, TaskPreflightError> {
+        let TaskRun::Script(script) = &self.execution.run else {
+            return self.recheck(execution, Some(script_root), managed_data, capture);
+        };
+        let mut expected = self.clone();
+        expected.arguments[script.interpreter.arguments.len()] =
+            script_root.join(&script.source.path).into_os_string();
+        expected.recheck(execution, Some(script_root), managed_data, capture)
+    }
 }
 
 impl RecheckedTask {
@@ -528,7 +545,8 @@ fn resolve_executable(
     if !metadata.is_file() || !is_executable(&candidate) {
         return Err(TaskPreflightError::UnavailableExecutable);
     }
-    fs::canonicalize(candidate).map_err(|_| TaskPreflightError::UnavailableExecutable)
+    crate::filesystem::canonical_task_executable(&candidate)
+        .map_err(|_| TaskPreflightError::UnavailableExecutable)
 }
 
 fn is_executable(path: &Path) -> bool {

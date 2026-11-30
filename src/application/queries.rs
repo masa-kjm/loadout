@@ -326,8 +326,13 @@ pub(crate) fn prepare_task_apply(
         .ok_or(QueryError::TaskState(TaskDocumentError::Invalid(
             "task environment configuration path is not UTF-8",
         )))?;
-    let required = required_task_observes(Some(resolved.desired()), state, environment_config)
-        .map_err(QueryError::TaskRequest)?;
+    let required = collect_task_observes(
+        Some(resolved.desired()),
+        state,
+        environment_config,
+        state.operation(),
+    )
+    .map_err(QueryError::TaskRequest)?;
     Ok(PreparedTaskApply { resolved, required })
 }
 
@@ -1381,6 +1386,15 @@ pub(crate) fn required_task_observes(
     state: &TaskStateDocument,
     environment_config: &str,
 ) -> Result<Vec<TaskObserveRequest>, TaskObserveRequestError> {
+    collect_task_observes(desired, state, environment_config, None)
+}
+
+fn collect_task_observes(
+    desired: Option<&ResolvedDesired>,
+    state: &TaskStateDocument,
+    environment_config: &str,
+    recovery: Option<&TaskOperationDocument>,
+) -> Result<Vec<TaskObserveRequest>, TaskObserveRequestError> {
     let mut requests = std::collections::BTreeMap::new();
     for task in desired
         .into_iter()
@@ -1400,19 +1414,43 @@ pub(crate) fn required_task_observes(
             serde_json::to_string(task.observe()).map_err(TaskObserveRequestError::Serialize)?;
         requests.insert(approval, execution_json);
     }
+    // Durable outcomes change the Known observations needed after recovery.
+    let recovered = recovery
+        .into_iter()
+        .flat_map(TaskOperationDocument::task_actions)
+        .filter(|action| {
+            action.status == TaskActionStatusRecord::Running && action.verified_outcome.is_some()
+        })
+        .map(|action| (action.resource_id.as_str(), action))
+        .collect::<std::collections::BTreeMap<_, _>>();
     for (id, known) in state.task_known_entries() {
-        let approval = TaskObserveApproval::new(
-            known.effect.environment_config.clone(),
-            id.to_owned(),
-            known.effect.observe_hash.clone(),
-        )
-        .map_err(TaskObserveRequestError::Invalid)?;
+        if recovered.contains_key(id) {
+            continue;
+        }
         let observe = known.effect.observe.as_ref().ok_or_else(|| {
             TaskObserveRequestError::Invalid("current Known lacks old observe".into())
         })?;
-        let execution_json =
-            serde_json::to_string(observe).map_err(TaskObserveRequestError::Serialize)?;
-        requests.insert(approval, execution_json);
+        insert_recorded_observe(
+            &mut requests,
+            id,
+            &known.effect.environment_config,
+            &known.effect.observe_hash,
+            observe,
+        )?;
+    }
+    for (id, action) in recovered {
+        if action.kind == TaskActionKindRecord::Run {
+            let effect = action.final_effect.as_ref().ok_or_else(|| {
+                TaskObserveRequestError::Invalid("running task lacks final observe".into())
+            })?;
+            insert_recorded_observe(
+                &mut requests,
+                id,
+                &effect.environment_config,
+                &effect.observe_hash,
+                &effect.observe,
+            )?;
+        }
     }
     if let Some(operation) = state.operation() {
         for action in operation.task_actions() {
@@ -1424,18 +1462,16 @@ pub(crate) fn required_task_observes(
             let old = action.old_effect.as_ref().ok_or_else(|| {
                 TaskObserveRequestError::Invalid("running release lacks old observe".into())
             })?;
-            let approval = TaskObserveApproval::new(
-                old.environment_config.clone(),
-                action.resource_id.clone(),
-                old.observe_hash.clone(),
-            )
-            .map_err(TaskObserveRequestError::Invalid)?;
             let observe = old.observe.as_ref().ok_or_else(|| {
                 TaskObserveRequestError::Invalid("running release lacks old observe".into())
             })?;
-            let execution_json =
-                serde_json::to_string(observe).map_err(TaskObserveRequestError::Serialize)?;
-            requests.insert(approval, execution_json);
+            insert_recorded_observe(
+                &mut requests,
+                &action.resource_id,
+                &old.environment_config,
+                &old.observe_hash,
+                observe,
+            )?;
         }
     }
     Ok(requests
@@ -1445,6 +1481,25 @@ pub(crate) fn required_task_observes(
             execution_json,
         })
         .collect())
+}
+
+fn insert_recorded_observe(
+    requests: &mut std::collections::BTreeMap<TaskObserveApproval, String>,
+    resource_id: &str,
+    environment_config: &str,
+    observe_hash: &str,
+    observe: &crate::state::task_record::TaskExecutionRecord,
+) -> Result<(), TaskObserveRequestError> {
+    let approval = TaskObserveApproval::new(
+        environment_config.to_owned(),
+        resource_id.to_owned(),
+        observe_hash.to_owned(),
+    )
+    .map_err(TaskObserveRequestError::Invalid)?;
+    let execution_json =
+        serde_json::to_string(observe).map_err(TaskObserveRequestError::Serialize)?;
+    requests.insert(approval, execution_json);
+    Ok(())
 }
 
 /// Returns the first resource that requires DirectoryLink lifecycle support.

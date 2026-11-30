@@ -101,10 +101,9 @@ pub(crate) enum TaskActionResult {
     Uncertain,
 }
 
-struct PreparedAction {
+pub(crate) struct PreparedAction {
     record: TaskActionRecord,
     manifest: TaskArtifactManifestRecord,
-    artifact_root: PathBuf,
     runner: Option<PreparedTask>,
 }
 
@@ -127,7 +126,7 @@ pub(crate) fn execute_actions<B: TaskActionBackend>(
     let mut results = Vec::new();
     for action in prepared {
         let recorded = action.record.clone();
-        let result = execute_one(state_directory, action, backend)?;
+        let result = execute_recorded_action(state_directory, &recorded, action, backend)?;
         let stop = result != TaskActionResult::Succeeded;
         results.push(result);
         if stop {
@@ -144,30 +143,25 @@ pub(crate) fn execute_actions<B: TaskActionBackend>(
 }
 
 /// Preflights one recorded task before a mixed operation is created.
-#[allow(dead_code)]
 pub(crate) fn preflight_recorded_action<E>(
     state_directory: &Path,
     action: &TaskActionRecord,
-) -> Result<(), TaskCoordinatorError<E>> {
-    prepare_action(state_directory, action).map(|_| ())
+) -> Result<PreparedAction, TaskCoordinatorError<E>> {
+    prepare_action(state_directory, action)
 }
 
-/// Executes one scheduled task within an already durable mixed operation.
-#[allow(dead_code)]
+/// Executes one scheduled task using the preparation captured before operation creation.
 pub(crate) fn execute_recorded_action<B: TaskActionBackend>(
     state_directory: &Path,
-    action: &TaskActionRecord,
-    backend: &mut B,
-) -> Result<TaskActionResult, TaskCoordinatorError<B::Error>> {
-    let prepared = prepare_action(state_directory, action)?;
-    execute_one(state_directory, prepared, backend)
-}
-
-fn execute_one<B: TaskActionBackend>(
-    state_directory: &Path,
+    recorded: &TaskActionRecord,
     prepared: PreparedAction,
     backend: &mut B,
 ) -> Result<TaskActionResult, TaskCoordinatorError<B::Error>> {
+    if recorded != &prepared.record {
+        return Err(TaskCoordinatorError::InvalidAction(
+            "recorded task differs from the preflight action".into(),
+        ));
+    }
     let mut action = prepared.record;
     backend
         .mark_running(&action)
@@ -175,18 +169,16 @@ fn execute_one<B: TaskActionBackend>(
     action
         .mark_running()
         .map_err(|error| TaskCoordinatorError::InvalidAction(format!("{error:?}")))?;
-    let fresh = prepare_action::<B::Error>(state_directory, &action);
-    if !fresh.as_ref().is_ok_and(|fresh| {
-        fresh.manifest == prepared.manifest && fresh.artifact_root == prepared.artifact_root
-    }) {
-        return fail_before_launch(&mut action, backend);
-    }
+    let artifact_root = match validate_action_artifact::<B::Error>(state_directory, &action) {
+        Ok((manifest, root)) if manifest == prepared.manifest => root,
+        _ => return fail_before_launch(&mut action, backend),
+    };
     let TaskConditionRecord::TaskObservation { source, result } = action.precondition else {
         return Err(TaskCoordinatorError::InvalidAction(
             "missing observation precondition".into(),
         ));
     };
-    if backend.observe(&action, source, &prepared.artifact_root) != Ok(result) {
+    if backend.observe(&action, source, &artifact_root) != Ok(result) {
         return fail_before_launch(&mut action, backend);
     }
     if action.kind == TaskActionKindRecord::Release {
@@ -210,14 +202,19 @@ fn execute_one<B: TaskActionBackend>(
         .as_ref()
         .map(|effect| &effect.managed_data);
     let role = role(action.kind);
-    let root = prepared.artifact_root.join("files").join(role_name(role));
-    let rechecked = match runner.recheck(&execution, Some(&root), managed_data, capture.as_ref()) {
-        Ok(rechecked) => rechecked,
-        Err(_) => return fail_before_launch(&mut action, backend),
-    };
+    let root = artifact_root.join("files").join(role_name(role));
     if backend.recheck_inputs(&action).is_err() {
         return fail_before_launch(&mut action, backend);
     }
+    let rechecked = match runner.recheck_published_artifact(
+        &execution,
+        &root,
+        managed_data,
+        capture.as_ref(),
+    ) {
+        Ok(rechecked) => rechecked,
+        Err(_) => return fail_before_launch(&mut action, backend),
+    };
     backend
         .mark_launch_attempted(&action)
         .map_err(TaskCoordinatorError::Backend)?;
@@ -234,7 +231,7 @@ fn execute_one<B: TaskActionBackend>(
             "missing observation postcondition".into(),
         ));
     };
-    if backend.observe(&action, source, &prepared.artifact_root) != Ok(result) {
+    if backend.observe(&action, source, &artifact_root) != Ok(result) {
         return mark_uncertain(&mut action, backend);
     }
     let outcome = TaskVerifiedOutcome {
@@ -369,7 +366,6 @@ fn prepare_action<E>(
     Ok(PreparedAction {
         record: action.clone(),
         manifest,
-        artifact_root,
         runner,
     })
 }

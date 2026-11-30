@@ -878,7 +878,7 @@ pub(crate) fn execute_locked_mixed_plan(
         .iter()
         .filter_map(|id| task_records.get(id).cloned())
         .collect::<Vec<_>>();
-    backend
+    let mut prepared_tasks = backend
         .preflight_mixed_tasks_at(
             &task_order,
             run_root.map(|root| (root, &approvals)),
@@ -936,11 +936,18 @@ pub(crate) fn execute_locked_mixed_plan(
                 .ok_or(MixedApplyError::State(TaskDocumentError::Invalid(
                     "scheduled task record is absent",
                 )))?;
+            let prepared =
+                prepared_tasks
+                    .remove(&record.resource_id)
+                    .ok_or(MixedApplyError::State(TaskDocumentError::Invalid(
+                        "scheduled task preflight is absent",
+                    )))?;
             // Keep per-action diagnostics in memory until the coordinator records the outcome.
             observations.replace(Some(Vec::new()));
             let result = crate::application::task::execute_recorded_action(
                 &state_path,
                 &record,
+                prepared,
                 &mut backend,
             )
             .map_err(|error| MixedApplyError::Execution(error.to_string()))?;
@@ -1182,6 +1189,7 @@ where
         actions: &[TaskActionRecord],
     ) -> Result<(), TaskDocumentError> {
         self.preflight_mixed_tasks_at(actions, None, &mut |_, _, _| {})
+            .map(|_| ())
     }
 
     fn preflight_mixed_tasks_at(
@@ -1189,13 +1197,15 @@ where
         actions: &[TaskActionRecord],
         staging: Option<(&Path, &ApprovalSet)>,
         report_observation: &mut ObservationReporter<'_>,
-    ) -> Result<(), TaskDocumentError> {
+    ) -> Result<BTreeMap<String, crate::application::task::PreparedAction>, TaskDocumentError> {
+        let mut prepared = BTreeMap::new();
         for action in actions {
-            crate::application::task::preflight_recorded_action::<TaskDocumentError>(
+            let task = crate::application::task::preflight_recorded_action::<TaskDocumentError>(
                 self.preflight_artifact_root(action, staging.map(|(directory, _)| directory)),
                 action,
             )
             .map_err(|_| TaskDocumentError::Invalid("task runner preflight failed"))?;
+            prepared.insert(action.resource_id.clone(), task);
         }
         self.locked.preflight_writable()?;
         if self.locked.document().operation().is_some() {
@@ -1220,7 +1230,8 @@ where
                 "mixed task action set differs from graph",
             ));
         }
-        self.preflight_task_inputs(actions, staging, report_observation)
+        self.preflight_task_inputs(actions, staging, report_observation)?;
+        Ok(prepared)
     }
 
     fn preflight_artifact_root<'a>(

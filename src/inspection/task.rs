@@ -246,7 +246,8 @@ fn resolve_executable(
     if !metadata.is_file() {
         return Err(PreflightError::UnavailableExecutable);
     }
-    fs::canonicalize(candidate).map_err(|_| PreflightError::UnavailableExecutable)
+    crate::filesystem::canonical_task_executable(&candidate)
+        .map_err(|_| PreflightError::UnavailableExecutable)
 }
 
 impl PreparedObserve {

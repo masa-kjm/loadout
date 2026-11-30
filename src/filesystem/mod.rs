@@ -132,6 +132,19 @@ impl EntryIdentity {
     }
 }
 
+/// Resolves the path passed to Command without allowing implicit Windows batch execution.
+pub(crate) fn canonical_task_executable(path: &Path) -> io::Result<PathBuf> {
+    let resolved = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if windows::is_batch_file(path) || windows::is_batch_file(&resolved) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows batch files require an explicit interpreter",
+        ));
+    }
+    Ok(resolved)
+}
+
 /// Creates one file symbolic-link entry without replacing an existing final target. The executor owns all lifecycle and ownership decisions.
 #[allow(dead_code)]
 pub(crate) fn create_file_symbolic_link_no_replace(

@@ -330,7 +330,7 @@ pub(crate) fn prepare_task_apply(
         Some(resolved.desired()),
         state,
         environment_config,
-        state.operation(),
+        TaskObserveScope::Apply,
     )
     .map_err(QueryError::TaskRequest)?;
     Ok(PreparedTaskApply { resolved, required })
@@ -429,8 +429,13 @@ pub(crate) fn prepare_task_plan_request(
         .ok_or(QueryError::TaskState(TaskDocumentError::Invalid(
             "task environment configuration path is not UTF-8",
         )))?;
-    required_task_observes(Some(resolved.desired()), &state, environment_config)
-        .map_err(QueryError::TaskRequest)
+    collect_task_observes(
+        Some(resolved.desired()),
+        &state,
+        environment_config,
+        TaskObserveScope::Plan,
+    )
+    .map_err(QueryError::TaskRequest)
 }
 
 fn observe_desired_task(
@@ -495,6 +500,12 @@ fn observe_task_actual(
         let ResolvedResource::Task(task) = resource else {
             continue;
         };
+        if state
+            .task_known(task.resource_id().as_str())
+            .is_some_and(|known| task_definition_changed(task, &known.definition_hash))
+        {
+            continue;
+        }
         let approval = TaskObserveApproval::new(
             environment_config.to_owned(),
             task.resource_id().as_str().to_owned(),
@@ -596,11 +607,11 @@ fn validate_configuration(
     context: &ResolverContext,
     configuration: EnvironmentConfig,
 ) -> Result<EnvironmentConfig, QueryError> {
-    resolver::resolved_store_paths(context, &configuration).map_err(QueryError::Resolution)?;
-    resolver::discovered_roots(context, &configuration).map_err(QueryError::Resolution)?;
     if let Some(default_profile) = configuration.default_profile() {
-        resolver::resolve_for_apply(context, &configuration, Some(default_profile))
+        resolver::resolve_with_tasks(context, &configuration, Some(default_profile))
             .map_err(QueryError::Resolution)?;
+    } else {
+        resolver::discovered_roots(context, &configuration).map_err(QueryError::Resolution)?;
     }
     Ok(configuration)
 }
@@ -1386,16 +1397,46 @@ pub(crate) fn required_task_observes(
     state: &TaskStateDocument,
     environment_config: &str,
 ) -> Result<Vec<TaskObserveRequest>, TaskObserveRequestError> {
-    collect_task_observes(desired, state, environment_config, None)
+    collect_task_observes(
+        desired,
+        state,
+        environment_config,
+        TaskObserveScope::Inspection,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TaskObserveScope {
+    Inspection,
+    Plan,
+    Apply,
+}
+
+fn task_definition_changed(task: &crate::domain::task::ResolvedTask, known_hash: &str) -> bool {
+    task_definition_hash(task).as_str() != known_hash
 }
 
 fn collect_task_observes(
     desired: Option<&ResolvedDesired>,
     state: &TaskStateDocument,
     environment_config: &str,
-    recovery: Option<&TaskOperationDocument>,
+    scope: TaskObserveScope,
 ) -> Result<Vec<TaskObserveRequest>, TaskObserveRequestError> {
+    // Project the Known effects needed if recovery completes and fresh planning can begin.
+    let recovered = state
+        .operation()
+        .filter(|_| scope == TaskObserveScope::Apply)
+        .into_iter()
+        .flat_map(TaskOperationDocument::task_actions)
+        .filter(|action| {
+            action.status == TaskActionStatusRecord::Running
+                && (action.kind == TaskActionKindRecord::Release
+                    || action.verified_outcome.is_some())
+        })
+        .map(|action| (action.resource_id.as_str(), action))
+        .collect::<std::collections::BTreeMap<_, _>>();
     let mut requests = std::collections::BTreeMap::new();
+    let mut changed = std::collections::BTreeSet::new();
     for task in desired
         .into_iter()
         .flat_map(ResolvedDesired::variants)
@@ -1404,6 +1445,22 @@ fn collect_task_observes(
             _ => None,
         })
     {
+        let id = task.resource_id().as_str();
+        let known_hash = match recovered.get(id) {
+            Some(action) if action.kind == TaskActionKindRecord::Run => {
+                Some(action.definition_hash.as_str())
+            }
+            Some(_) => None,
+            None => state
+                .task_known(id)
+                .map(|known| known.definition_hash.as_str()),
+        };
+        if scope != TaskObserveScope::Inspection
+            && known_hash.is_some_and(|hash| task_definition_changed(task, hash))
+        {
+            changed.insert(id);
+            continue;
+        }
         let approval = TaskObserveApproval::new(
             environment_config.to_owned(),
             task.resource_id().as_str().to_owned(),
@@ -1414,17 +1471,8 @@ fn collect_task_observes(
             serde_json::to_string(task.observe()).map_err(TaskObserveRequestError::Serialize)?;
         requests.insert(approval, execution_json);
     }
-    // Durable outcomes change the Known observations needed after recovery.
-    let recovered = recovery
-        .into_iter()
-        .flat_map(TaskOperationDocument::task_actions)
-        .filter(|action| {
-            action.status == TaskActionStatusRecord::Running && action.verified_outcome.is_some()
-        })
-        .map(|action| (action.resource_id.as_str(), action))
-        .collect::<std::collections::BTreeMap<_, _>>();
     for (id, known) in state.task_known_entries() {
-        if recovered.contains_key(id) {
+        if recovered.contains_key(id) || changed.contains(id) {
             continue;
         }
         let observe = known.effect.observe.as_ref().ok_or_else(|| {
@@ -1439,7 +1487,7 @@ fn collect_task_observes(
         )?;
     }
     for (id, action) in recovered {
-        if action.kind == TaskActionKindRecord::Run {
+        if action.kind == TaskActionKindRecord::Run && !changed.contains(id) {
             let effect = action.final_effect.as_ref().ok_or_else(|| {
                 TaskObserveRequestError::Invalid("running task lacks final observe".into())
             })?;

@@ -91,7 +91,7 @@ A source file content change at the same resolved source path does not create a 
 ## Preflight
 
 Apply performs preflight after creating a fresh plan and before recording an action as running.
-Preflight MUST verify all planned actions without mutation:
+Preflight MUST verify all planned actions, including file resources reported as already satisfied, without mutation:
 
 - the plan is executable;
 - every current source still satisfies its effect-specific source contract and, for a copy, still has the planned content fingerprint;

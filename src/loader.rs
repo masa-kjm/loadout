@@ -115,8 +115,8 @@ impl MachinePaths {
         } else {
             #[cfg(test)]
             crate::test_support::assert_desired_dependencies_allowed();
-            match fs::read_to_string(&runtime_path) {
-                Ok(yaml) => {
+            match crate::filesystem::runtime::read_selection(&runtime_path) {
+                Ok(Some(yaml)) => {
                     let runtime =
                         RuntimeConfig::parse(&yaml).map_err(|source| LoadError::RuntimeSchema {
                             path: runtime_path.clone(),
@@ -127,14 +127,7 @@ impl MachinePaths {
                         self.runtime_directory.as_ref(),
                     )?
                 }
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound
-                        && fs::symlink_metadata(&runtime_path).is_err_and(|metadata_error| {
-                            metadata_error.kind() == io::ErrorKind::NotFound
-                        }) =>
-                {
-                    self.runtime_directory.as_ref().join("config.yaml")
-                }
+                Ok(None) => self.runtime_directory.as_ref().join("config.yaml"),
                 Err(source) => {
                     return Err(LoadError::Read {
                         path: runtime_path,

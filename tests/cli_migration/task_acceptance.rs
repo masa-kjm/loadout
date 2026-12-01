@@ -77,6 +77,59 @@ fn empty_task_topology_delta() -> Value {
 }
 
 #[test]
+fn configuration_commands_accept_task_profiles_without_running_them() {
+    let fixture = Fixture::new();
+    let script = (
+        "printf launched > task-launched; exit 1",
+        "[IO.File]::WriteAllText((Join-Path $PWD 'task-launched'), 'launched'); exit 1",
+    );
+    profile(&fixture, json!({"job": task(&fixture, script, script, 15)}));
+
+    let runtime = fixture.run(&["config", "path", "--system"]);
+    assert_eq!(runtime.status.code(), Some(0), "{}", text(&runtime));
+    let runtime = PathBuf::from(String::from_utf8(runtime.stdout).unwrap().trim());
+    let runtime = runtime.strip_prefix(&fixture.root).unwrap();
+    fs::create_dir_all(fixture.root.join(runtime.parent().unwrap())).unwrap();
+
+    let before = fixture.snapshot();
+    run(&fixture, "validate", &[], 0);
+    let output = fixture.run(&["config", "list", "--config", CONFIG]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert_eq!(fixture.snapshot(), before);
+
+    let output = fixture.run(&["config", "use", CONFIG, "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let mut after = fixture.snapshot();
+    let saved: Value = serde_yaml::from_slice(&after.remove(runtime).unwrap()).unwrap();
+    assert_eq!(saved["schema_version"], 2);
+    assert_eq!(
+        saved["config_path"],
+        fixture
+            .root
+            .join("portable")
+            .join("config.yaml")
+            .to_str()
+            .unwrap()
+    );
+    assert_eq!(after, before);
+
+    let before = fixture.snapshot();
+    let output = fixture.run(&["config", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert_eq!(fixture.snapshot(), before);
+
+    let config = fixture.root.join("portable/config.yaml");
+    let without_default = fs::read_to_string(&config)
+        .unwrap()
+        .replace("default_profile: base\n", "");
+    fs::write(config, without_default).unwrap();
+    let before = fixture.snapshot();
+    let output = fixture.run(&["config", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
 fn native_task_process_bounds_output_and_publishes_verified_known() {
     let fixture = Fixture::new();
     fixture.state(7);
@@ -386,6 +439,15 @@ fn interactive_observe_choices_write_only_the_explicit_runtime_grant() {
         assert_eq!(status, Some(code), "{prompt}");
         assert_eq!(prompt.matches("Allow observations?").count(), 1, "{prompt}");
         assert_contains(&prompt, &["base/one", "base/two", "saved: no"]);
+        assert_contains(
+            &prompt,
+            &[
+                "Always saves approvals to",
+                "machine-local runtime configuration",
+                "Observe commands can have external effects",
+                "current environment variable values and current external executable contents",
+            ],
+        );
         assert_eq!(fixture.snapshot(), before);
     }
     let (status, prompt) = interactive(b"always\n");
@@ -425,6 +487,14 @@ fn native_observe_timeout_reports_partial_status_without_loadout_writes() {
     );
     let before = fixture.snapshot();
     let report = run(&fixture, "status", &["--allow-observe"], 1);
+    assert_contains(
+        &report,
+        &[
+            "machine-local runtime configuration",
+            "Observe commands can have external effects",
+            "current environment variable values and current external executable contents",
+        ],
+    );
     assert_contains(
         &report,
         &[
@@ -581,6 +651,29 @@ fn status_attributes_truncation_to_the_matching_observation_source() {
     assert_eq!(fixture.snapshot(), before);
 }
 
+fn running_release_operation(old: &Value) -> Value {
+    json!({
+        "id": "interrupted-release",
+        "desired_hash": format!("sha256:{}", "0".repeat(64)),
+        "actions": {"base/old": {
+            "kind": "release_task", "resource_id": "base/old",
+            "environment_config": old["effect"]["environment_config"],
+            "definition_hash": old["definition_hash"], "old_definition_hash": old["definition_hash"],
+            "old_effect": old["effect"], "artifact": old["effect"]["artifact"],
+            "precondition": {"kind": "task_observation", "source": "old", "result": "satisfied"},
+            "postcondition": {"kind": "known_absent"},
+            "launch_attempted": false, "verified_outcome": null, "status": "running"
+        }},
+        "schedule": ["base/old"], "skip_reasons": {},
+        "graph": {
+            "actions": [{"id":"base/old", "resource_id":"base/old", "role":"stale_remove",
+                "topology_authority":{"current":[],"historical":[]}, "topology_delta":empty_task_topology_delta()}],
+            "direct_edges": [], "barriers": [], "schedule": ["base/old"],
+            "stale_topology_snapshot": {"current":[],"historical":[]}
+        }
+    })
+}
+
 #[test]
 fn running_release_requires_its_own_old_observe_approval_before_recovery() {
     let fixture = Fixture::new();
@@ -616,7 +709,6 @@ fn running_release_requires_its_own_old_observe_approval_before_recovery() {
     let mut document: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     let old = &document["resources"]["base/old"];
     let new = &document["resources"]["base/new"];
-    let delta = empty_task_topology_delta();
     let runtime = fixture.root.join("runtime-config/loadout/loadout.yaml");
     fs::create_dir_all(runtime.parent().unwrap()).unwrap();
     let approvals = json!({"schema_version": 2, "task_observe_approvals": [{
@@ -627,26 +719,7 @@ fn running_release_requires_its_own_old_observe_approval_before_recovery() {
     fs::write(&runtime, serde_yaml::to_string(&approvals).unwrap()).unwrap();
 
     // Model an interruption after marking a recorded persistent release running.
-    document["active_operation"] = json!({
-        "id": "interrupted-release",
-        "desired_hash": format!("sha256:{}", "0".repeat(64)),
-        "actions": {"base/old": {
-            "kind": "release_task", "resource_id": "base/old",
-            "environment_config": old["effect"]["environment_config"],
-            "definition_hash": old["definition_hash"], "old_definition_hash": old["definition_hash"],
-            "old_effect": old["effect"], "artifact": old["effect"]["artifact"],
-            "precondition": {"kind": "task_observation", "source": "old", "result": "satisfied"},
-            "postcondition": {"kind": "known_absent"},
-            "launch_attempted": false, "verified_outcome": null, "status": "running"
-        }},
-        "schedule": ["base/old"], "skip_reasons": {},
-        "graph": {
-            "actions": [{"id":"base/old", "resource_id":"base/old", "role":"stale_remove",
-                "topology_authority":{"current":[],"historical":[]}, "topology_delta":delta}],
-            "direct_edges": [], "barriers": [], "schedule": ["base/old"],
-            "stale_topology_snapshot": {"current":[],"historical":[]}
-        }
-    });
+    document["active_operation"] = running_release_operation(old);
     fs::write(&state_path, serde_json::to_vec(&document).unwrap()).unwrap();
 
     let old_observed = fixture.root.join("home/old-observed");
@@ -1007,4 +1080,250 @@ fn approval_before_recovery_covers_the_known_produced_by_a_durable_run() {
         assert!(after["active_operation"].is_null());
         assert_eq!(after["resources"], json!({}));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_apply_rechecks_satisfied_directory_link_sources_after_task_observations() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let source = fixture.root.join("store/source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        fixture.root.join("portable/config.yaml"),
+        "schema_version: 2\ndefault_profile: base\nprofile_discovery: { paths: [profiles] }\nstores:\n  files: { type: local, properties: { path: ../store } }\n",
+    )
+    .unwrap();
+    let link = json!({
+        "type": "file",
+        "properties": {
+            "kind": "directory", "operation": "link",
+            "source": {"store": "files", "path": "source"}, "target": "~/linked"
+        }
+    });
+    profile(&fixture, json!({"link": link}));
+    run(&fixture, "apply", &["--yes"], 0);
+    let target = fixture.root.join("home/linked");
+    let expected_link = fs::read_link(&target).unwrap();
+    let state_path = fixture.root.join(STATE);
+    let before = fs::read(&state_path).unwrap();
+
+    let job = task(
+        &fixture,
+        (
+            "if test -f observed-twice; then /bin/rmdir ../store/source || exit 2; elif test -f observed-once; then : > observed-twice; else : > observed-once; fi; exit 1",
+            "",
+        ),
+        ("printf launched > launched", ""),
+        15,
+    );
+    profile(&fixture, json!({"link": link, "job": job}));
+    let report = run(&fixture, "apply", &["--yes", "--allow-observe"], 2);
+    assert_contains(&report, &["Preflight"]);
+    assert!(!source.exists());
+    assert!(!fixture.root.join("home/launched").exists());
+    assert!(!fixture.root.join("state/loadout/resources").exists());
+    assert_eq!(fs::read_link(target).unwrap(), expected_link);
+    assert_eq!(fs::read(state_path).unwrap(), before);
+}
+
+#[test]
+fn a_changed_task_definition_blocks_before_approving_or_launching_either_observe() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let old = (
+        "printf x >> old-observed; test -f effect",
+        "[IO.File]::AppendAllText((Join-Path $PWD 'old-observed'), 'x'); if (Test-Path -LiteralPath effect) { exit 0 }; exit 1",
+    );
+    let apply = (
+        "printf x >> effect",
+        "[IO.File]::AppendAllText((Join-Path $PWD 'effect'), 'x'); exit 0",
+    );
+    profile(&fixture, json!({"job": task(&fixture, old, apply, 15)}));
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+    let changed = (
+        "printf x >> new-observed; exit 2",
+        "[IO.File]::AppendAllText((Join-Path $PWD 'new-observed'), 'x'); exit 2",
+    );
+    profile(&fixture, json!({"job": task(&fixture, changed, apply, 15)}));
+    let before = fixture.snapshot();
+    for (command, flags) in [
+        ("plan", &["--allow-observe"][..]),
+        ("apply", &["--dry-run", "--allow-observe"]),
+        ("apply", &["--yes", "--allow-observe"]),
+        ("apply", &["--yes"]),
+    ] {
+        let report = run(&fixture, command, flags, 2);
+        assert_contains(&report, &["DefinitionChanged"]);
+        assert!(
+            !report.contains("Task observations requesting permission"),
+            "{report}"
+        );
+        assert_eq!(fixture.snapshot(), before);
+    }
+}
+
+#[test]
+fn running_release_approves_old_and_readded_observes_before_recovery() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let old = task(
+        &fixture,
+        (
+            "printf x >> old-observed; test -f old-effect",
+            "[IO.File]::AppendAllText((Join-Path $PWD 'old-observed'), 'x'); if (Test-Path -LiteralPath old-effect) { exit 0 }; exit 1",
+        ),
+        (
+            "printf old > old-effect",
+            "[IO.File]::WriteAllText((Join-Path $PWD 'old-effect'), 'old'); exit 0",
+        ),
+        15,
+    );
+    let new = task(
+        &fixture,
+        (
+            "printf x >> new-observed; test -f new-effect",
+            "[IO.File]::AppendAllText((Join-Path $PWD 'new-observed'), 'x'); if (Test-Path -LiteralPath new-effect) { exit 0 }; exit 1",
+        ),
+        (
+            "printf new >> new-effect",
+            "[IO.File]::AppendAllText((Join-Path $PWD 'new-effect'), 'new'); exit 0",
+        ),
+        15,
+    );
+    profile(&fixture, json!({"old": old}));
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+
+    let state_path = fixture.root.join(STATE);
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["active_operation"] = running_release_operation(&state["resources"]["base/old"]);
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    profile(&fixture, json!({"old": new}));
+
+    let before = fixture.snapshot();
+    run(&fixture, "apply", &["--yes"], 2);
+    assert_eq!(fixture.snapshot(), before);
+
+    let report = run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+    assert_contains(
+        &report,
+        &[
+            "prior operation recovery: interrupted-release",
+            "1 committed actions",
+        ],
+    );
+    let approval_rows: Vec<_> = report
+        .lines()
+        .filter(|line| line.trim_start().starts_with("base/old |"))
+        .collect();
+    assert_eq!(approval_rows.len(), 2, "{report}");
+    for marker in ["old-observed", "new-observed"] {
+        assert!(
+            approval_rows.iter().any(|line| line.contains(marker)),
+            "{report}"
+        );
+    }
+    let home = fixture.root.join("home");
+    assert_eq!(fs::read(home.join("old-effect")).unwrap(), b"old");
+    assert_eq!(fs::read(home.join("new-effect")).unwrap(), b"new");
+    assert_eq!(
+        fs::read(home.join("old-observed")).unwrap().len(),
+        before[Path::new("home/old-observed")].len() + 1
+    );
+    let after: Value = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
+    assert!(after["active_operation"].is_null());
+    assert_ne!(
+        after["resources"]["base/old"]["definition_hash"],
+        state["resources"]["base/old"]["definition_hash"]
+    );
+}
+
+#[test]
+fn concurrent_cli_rejects_a_visible_runtime_candidate_while_publication_is_marked() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let observe = (
+        "printf x >> observed; test -f effect",
+        "[IO.File]::AppendAllText((Join-Path $PWD 'observed'), 'x'); if (Test-Path -LiteralPath effect) { exit 0 }; exit 1",
+    );
+    let apply = (
+        "printf x > effect",
+        "[IO.File]::WriteAllText((Join-Path $PWD 'effect'), 'x'); exit 0",
+    );
+    profile(&fixture, json!({"job": task(&fixture, observe, apply, 15)}));
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+    let state: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join(STATE)).unwrap()).unwrap();
+    let effect = &state["resources"]["base/job"]["effect"];
+    let parent = fixture.root.join("runtime-config/loadout");
+    fs::create_dir_all(&parent).unwrap();
+    let publication = parent.join(".loadout-runtime-publication");
+    let pending = parent.join(".loadout-runtime-publication-pending");
+    fs::write(&publication, []).unwrap();
+    fs::write(&pending, []).unwrap();
+    fs::write(
+        parent.join("loadout.yaml"),
+        serde_yaml::to_string(&json!({
+            "schema_version": 2,
+            "config_path": effect["environment_config"],
+            "task_observe_approvals": [{
+                "environment_config": effect["environment_config"],
+                "resource_id": "base/job",
+                "observe_hash": effect["observe_hash"]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::create_dir_all(fixture.root.join("alternate/profiles")).unwrap();
+    fs::write(
+        fixture.root.join("alternate/config.yaml"),
+        "schema_version: 2\ndefault_profile: base\nprofile_discovery: { paths: [profiles] }\nstores: {}\n",
+    ).unwrap();
+    fs::write(
+        fixture.root.join("alternate/profiles/base.yaml"),
+        "schema_version: 7\nid: base\nresources: {}\n",
+    )
+    .unwrap();
+
+    for marker in [publication, pending] {
+        let before = fixture.snapshot();
+        let report = run(&fixture, "plan", &[], 1);
+        assert_contains(
+            &report,
+            &["runtime publication is in progress or unresolved"],
+        );
+        for args in [
+            &["plan"][..],
+            &["config", "use", "../alternate/config.yaml", "--yes"],
+        ] {
+            let output = fixture.run(args);
+            assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+            assert_contains(
+                &text(&output),
+                &["runtime publication is in progress or unresolved"],
+            );
+        }
+        assert_eq!(fixture.snapshot(), before);
+        // The second pass represents an interrupted publisher after unlinking its primary marker.
+        fs::remove_file(marker).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_reads_runtime_through_a_search_only_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fixture.profile("base", 7);
+    let output = fixture.run(&["config", "use", CONFIG, "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let parent = fixture.root.join("runtime-config/loadout");
+    let original_permissions = fs::metadata(&parent).unwrap().permissions();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o111)).unwrap();
+    let output = fixture.run(&["validate"]);
+    fs::set_permissions(&parent, original_permissions).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
 }

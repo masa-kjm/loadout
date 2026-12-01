@@ -119,7 +119,7 @@ pub(super) fn preflight(
                     .verified_directory_sources()
                     .get(action.resource_id()),
             )
-            .map_err(|_| ApplyError::CopyPreflight(CopyPreflightError::WrongAction)),
+            .map_err(ApplyError::DirectoryLinkPreflight),
         PlannedResourceAction::FileLink(action) => match action.kind() {
             ActionKind::CreateLink => link_executor
                 .preflight_create(action, source(resolved, action.resource_id())?)

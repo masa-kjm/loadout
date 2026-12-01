@@ -11,6 +11,7 @@ use std::{
 use crate::{
     declaration::runtime_config::{RuntimeConfig, TaskObserveApproval},
     domain::paths::ResolvedPath,
+    filesystem::{EntryIdentity, runtime},
 };
 
 static NEXT_TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
@@ -23,6 +24,7 @@ pub(crate) struct UsePreparation {
     prior_document: Option<String>,
     candidate: Option<String>,
     approvals: Vec<TaskObserveApproval>,
+    approval_update: bool,
 }
 
 impl UsePreparation {
@@ -107,11 +109,11 @@ pub(crate) fn prepare(
         )
     })?;
     inspect_existing_parent_prefix(parent)?;
-    let (prior, prior_document, approvals) = match inspect_destination(&destination)? {
-        Some(()) => {
-            let document = fs::read_to_string(&destination).map_err(|source| {
-                io_error("read existing runtime configuration", &destination, source)
-            })?;
+    inspect_destination(&destination)?;
+    let (prior, prior_document, approvals) = match runtime::read(&destination)
+        .map_err(|source| io_error("read existing runtime configuration", &destination, source))?
+    {
+        Some(document) => {
             let runtime = RuntimeConfig::parse(&document)
                 .map_err(|source| invalid(&destination, source.to_string()))?;
             (
@@ -131,6 +133,7 @@ pub(crate) fn prepare(
         prior_document,
         candidate: Some(candidate),
         approvals,
+        approval_update: false,
     })
 }
 
@@ -146,11 +149,11 @@ pub(crate) fn prepare_approvals(
         )
     })?;
     inspect_existing_parent_prefix(parent)?;
-    let (prior, prior_document, existing) = match inspect_destination(&destination)? {
-        Some(()) => {
-            let document = fs::read_to_string(&destination).map_err(|source| {
-                io_error("read existing runtime configuration", &destination, source)
-            })?;
+    inspect_destination(&destination)?;
+    let (prior, prior_document, existing) = match runtime::read(&destination)
+        .map_err(|source| io_error("read existing runtime configuration", &destination, source))?
+    {
+        Some(document) => {
             let runtime = RuntimeConfig::parse(&document)
                 .map_err(|source| invalid(&destination, source.to_string()))?;
             (
@@ -177,6 +180,7 @@ pub(crate) fn prepare_approvals(
         prior_document,
         candidate,
         approvals,
+        approval_update: true,
     })
 }
 
@@ -187,60 +191,310 @@ pub(crate) fn publish(preparation: &UsePreparation) -> Result<(), ConfigUseError
         publish_without_replacement,
         publish_replacement,
         || Ok(()),
+        |parent| {
+            #[cfg(all(test, unix))]
+            if preparation.approval_update && FAIL_APPROVAL_SYNC.with(|fault| fault.replace(false))
+            {
+                return Err(io_error(
+                    "flush runtime configuration parent",
+                    parent,
+                    io::Error::other("injected approval sync EIO"),
+                ));
+            }
+            sync_parent(parent)
+        },
     )
 }
 
-fn publish_with<F, G, H>(
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_APPROVAL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_MARKER_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_approval_sync_for_test() {
+    FAIL_APPROVAL_SYNC.with(|fault| assert!(!fault.replace(true)));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_marker_sync_for_test(before_error: impl FnOnce() + 'static) {
+    FAIL_MARKER_SYNC.with(|fault| assert!(fault.replace(Some(Box::new(before_error))).is_none()));
+}
+
+fn publish_with<F, G, H, S>(
     preparation: &UsePreparation,
     publish_absent: F,
     publish_existing: G,
     after_publication: H,
+    flush_parent: S,
 ) -> Result<(), ConfigUseError>
 where
     F: FnOnce(&Path, &Path) -> Result<(), ConfigUseError>,
     G: FnOnce(&Path, &Path) -> Result<(), ConfigUseError>,
     H: FnOnce() -> Result<(), ConfigUseError>,
+    S: FnOnce(&Path) -> Result<(), ConfigUseError>,
 {
-    ensure_safe_parent(
-        preparation
-            .destination
-            .parent()
-            .expect("prepared destination has a parent"),
-    )?;
+    let destination = preparation.destination();
+    let parent = destination
+        .parent()
+        .expect("prepared destination has a parent");
+    ensure_safe_parent(parent)?;
+    let mut publication = runtime::Publication::begin(destination)
+        .map_err(|source| io_error("begin runtime publication", destination, source))?;
+    sync_parent(parent)?;
+
     let candidate =
         RuntimeConfig::with_approvals(preparation.candidate.as_deref(), &preparation.approvals)
-            .map_err(|source| invalid(preparation.destination(), source.to_string()))?;
+            .map_err(|source| invalid(destination, source.to_string()))?;
     recheck_destination(preparation)?;
-    let temporary = create_temporary(
-        preparation
-            .destination
-            .parent()
-            .expect("prepared destination has a parent"),
+    let parent_identity = preparation
+        .approval_update
+        .then(|| EntryIdentity::from_path(parent))
+        .transpose()
+        .map_err(|source| io_error("identify runtime parent", parent, source))?;
+    let (temporary, candidate_identity) = create_temporary(
+        parent,
         &candidate,
         preparation.candidate.as_deref(),
+        preparation.approval_update,
     )?;
-    ensure_safe_parent(
-        preparation
-            .destination
-            .parent()
-            .expect("prepared destination has a parent"),
-    )?;
+    let mut rollback = parent_identity
+        .map(|parent_identity| {
+            ApprovalRollback::prepare(
+                parent,
+                parent_identity,
+                &temporary,
+                candidate_identity.expect("approval temporary has identity"),
+                preparation,
+            )
+        })
+        .transpose()?;
+    if rollback.is_some() {
+        sync_parent(parent)?;
+    }
+    ensure_safe_parent(parent)?;
     verify_temporary(&temporary, preparation.candidate.as_deref())?;
     recheck_destination(preparation)?;
-    if preparation.prior_document.is_some() {
-        publish_existing(&temporary, preparation.destination())?;
-    } else {
-        publish_absent(&temporary, preparation.destination())?;
+    if let Some(rollback) = &rollback {
+        if !rollback.parent_identity.matches_path(parent) {
+            return Err(invalid(
+                destination,
+                "runtime parent changed before approval publication",
+            ));
+        }
+        check_owned_document(&temporary, &rollback.candidate_identity, &candidate)?;
+        if let Some(previous) = &preparation.prior_document {
+            rollback.check_backup(previous)?;
+            let (_, identity) = rollback.backup.as_ref().expect("prior file retained");
+            check_owned_document(destination, identity, previous)?;
+        }
     }
-    after_publication()?;
-    validate_published_exact(preparation)?;
-    sync_parent(
-        preparation
-            .destination
-            .parent()
-            .expect("prepared destination has a parent"),
-    )?;
-    validate_published_exact(preparation)?;
+    publication
+        .verify()
+        .map_err(|source| io_error("verify runtime publication marker", destination, source))?;
+    if preparation.prior_document.is_some() {
+        publish_existing(&temporary, destination)?;
+    } else {
+        publish_absent(&temporary, destination)?;
+    }
+
+    let verify = || {
+        validate_published_exact(preparation)?;
+        publication
+            .verify()
+            .map_err(|source| io_error("verify runtime publication marker", destination, source))?;
+        if let Some(rollback) = &rollback {
+            rollback.check_candidate(destination, &candidate)?;
+        }
+        Ok(())
+    };
+    let result = after_publication()
+        .and_then(|()| verify())
+        .and_then(|()| flush_parent(parent))
+        .and_then(|()| verify())
+        .and_then(|()| {
+            publication.remove_marker().map_err(|source| {
+                if rollback.is_none() {
+                    publication.retain();
+                }
+                io_error("finish runtime publication", destination, source)
+            })?;
+            sync_marker_removal(&publication).map_err(|source| {
+                io_error(
+                    "synchronize runtime publication marker removal",
+                    parent,
+                    source,
+                )
+            })?;
+            publication.release_pending().map_err(|source| {
+                io_error("release pending runtime publication", destination, source)
+            })
+        });
+    if let Err(error) = result {
+        if let Some(rollback) = &mut rollback {
+            let Err(restore) = rollback.restore(preparation, &candidate) else {
+                return Err(error);
+            };
+            let backup = rollback
+                .backup
+                .as_ref()
+                .map_or_else(String::new, |(backup, _)| {
+                    format!("; prior file backup path {}", backup.display())
+                });
+            rollback.keep_backup = true;
+            publication.retain();
+            return Err(ConfigUseError::InvalidPublished {
+                path: destination.to_owned(),
+                message: format!("{error}; approval rollback failed: {restore}{backup}"),
+            });
+        }
+        return Err(error);
+    }
+
+    Ok(())
+}
+
+fn sync_marker_removal(publication: &runtime::Publication) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    if let Some(before_error) = FAIL_MARKER_SYNC.with(|fault| fault.take()) {
+        before_error();
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    publication.sync_parent()
+}
+
+struct ApprovalRollback {
+    parent: PathBuf,
+    parent_identity: EntryIdentity,
+    temporary: PathBuf,
+    candidate_identity: EntryIdentity,
+    backup: Option<(PathBuf, EntryIdentity)>,
+    keep_backup: bool,
+}
+
+impl ApprovalRollback {
+    fn prepare(
+        parent: &Path,
+        parent_identity: EntryIdentity,
+        temporary: &Path,
+        candidate_identity: EntryIdentity,
+        preparation: &UsePreparation,
+    ) -> Result<Self, ConfigUseError> {
+        let mut rollback = Self {
+            parent: parent.to_owned(),
+            parent_identity,
+            temporary: temporary.to_owned(),
+            candidate_identity,
+            backup: None,
+            keep_backup: false,
+        };
+        if let Some(previous) = &preparation.prior_document {
+            let destination = preparation.destination();
+            let prior = EntryIdentity::from_path(destination).map_err(|source| {
+                io_error("identify prior runtime configuration", destination, source)
+            })?;
+            for _ in 0..128 {
+                let backup = temporary_path(parent);
+                match fs::hard_link(destination, &backup) {
+                    Ok(()) => {
+                        rollback.backup = Some((backup, prior));
+                        rollback.check_backup(previous)?;
+                        return Ok(rollback);
+                    }
+                    Err(source) if source.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(source) => {
+                        return Err(io_error(
+                            "retain prior runtime configuration",
+                            destination,
+                            source,
+                        ));
+                    }
+                }
+            }
+            return Err(invalid(
+                destination,
+                "runtime backup name collision limit reached",
+            ));
+        }
+        Ok(rollback)
+    }
+
+    fn check_backup(&self, expected: &str) -> Result<(), ConfigUseError> {
+        let (path, identity) = self.backup.as_ref().expect("prior file retained");
+        check_owned_document(path, identity, expected)
+    }
+
+    fn check_candidate(&self, path: &Path, candidate: &str) -> Result<(), ConfigUseError> {
+        if !self.parent_identity.matches_path(&self.parent) {
+            return Err(invalid(path, "runtime parent changed"));
+        }
+        check_owned_document(path, &self.candidate_identity, candidate)
+    }
+
+    fn restore(
+        &mut self,
+        preparation: &UsePreparation,
+        candidate: &str,
+    ) -> Result<(), ConfigUseError> {
+        verify_existing_safe_parent(&self.parent)?;
+        let destination = preparation.destination();
+        self.check_candidate(destination, candidate)?;
+        if let Some(previous) = &preparation.prior_document {
+            self.check_backup(previous)?;
+            let (path, identity) = self.backup.as_ref().expect("prior file retained");
+            self.check_candidate(destination, candidate)?;
+            publish_replacement(path, destination)?;
+            let verified = check_owned_document(destination, identity, previous);
+            self.backup = None;
+            verified?;
+        } else {
+            fs::remove_file(destination).map_err(|source| {
+                io_error("remove failed approval publication", destination, source)
+            })?;
+            if inspect_destination(destination)?.is_some() {
+                return Err(invalid(
+                    destination,
+                    "runtime path is occupied after approval rollback",
+                ));
+            }
+        }
+        sync_parent(&self.parent)
+    }
+}
+
+impl Drop for ApprovalRollback {
+    fn drop(&mut self) {
+        if !self.parent_identity.matches_path(&self.parent)
+            || verify_existing_safe_parent(&self.parent).is_err()
+        {
+            return;
+        }
+        if self.candidate_identity.matches_path(&self.temporary) {
+            let _ = fs::remove_file(&self.temporary);
+        }
+        if !self.keep_backup
+            && let Some((path, identity)) = &self.backup
+            && identity.matches_path(path)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn check_owned_document(
+    path: &Path,
+    identity: &EntryIdentity,
+    expected: &str,
+) -> Result<(), ConfigUseError> {
+    if !identity.matches_path(path) {
+        return Err(invalid(path, "runtime file identity changed"));
+    }
+    let actual = fs::read_to_string(path)
+        .map_err(|source| io_error("recheck runtime file", path, source))?;
+    if actual != expected || !identity.matches_path(path) {
+        return Err(invalid(path, "runtime file changed"));
+    }
     Ok(())
 }
 
@@ -398,18 +652,23 @@ fn inspect_destination(path: &Path) -> Result<Option<()>, ConfigUseError> {
     }
 }
 
+fn temporary_path(parent: &Path) -> PathBuf {
+    parent.join(format!(
+        ".loadout-use-{}-{}",
+        std::process::id(),
+        NEXT_TEMPORARY_ID.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 fn create_temporary(
     parent: &Path,
     contents: &str,
     selected: Option<&str>,
-) -> Result<PathBuf, ConfigUseError> {
+    identify: bool,
+) -> Result<(PathBuf, Option<EntryIdentity>), ConfigUseError> {
     for _ in 0..128 {
-        let path = parent.join(format!(
-            ".loadout-use-{}-{}",
-            std::process::id(),
-            NEXT_TEMPORARY_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = (|| -> Result<(), ConfigUseError> {
+        let path = temporary_path(parent);
+        let result = (|| -> Result<Option<EntryIdentity>, ConfigUseError> {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -423,11 +682,16 @@ fn create_temporary(
             file.sync_all().map_err(|source| {
                 io_error("flush runtime configuration temporary", &path, source)
             })?;
+            let identity = identify
+                .then(|| EntryIdentity::from_file(&file))
+                .transpose()
+                .map_err(|source| io_error("identify approval temporary", &path, source))?;
             drop(file);
-            validate_published(&path, selected)
+            validate_published(&path, selected)?;
+            Ok(identity)
         })();
         match result {
-            Ok(()) => return Ok(path),
+            Ok(identity) => return Ok((path, identity)),
             Err(ConfigUseError::Io { source, .. })
                 if source.kind() == io::ErrorKind::AlreadyExists =>
             {
@@ -592,16 +856,19 @@ fn verify_existing_safe_parent(parent: &Path) -> Result<(), ConfigUseError> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn sync_parent(path: &Path) -> Result<(), ConfigUseError> {
-    use std::fs::File;
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
+    sync_parent_directory(path)
         .map_err(|source| io_error("flush runtime configuration parent", path, source))
 }
 
+#[cfg(unix)]
+fn sync_parent_directory(path: &Path) -> io::Result<()> {
+    use std::fs::File;
+    File::open(path)?.sync_all()
+}
+
 #[cfg(not(unix))]
-fn sync_parent(_: &Path) -> Result<(), ConfigUseError> {
+fn sync_parent_directory(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -677,6 +944,7 @@ mod tests {
             },
             |_, _| unreachable!("the destination was absent"),
             || Ok(()),
+            sync_parent,
         );
 
         assert!(matches!(result, Err(ConfigUseError::Collision { .. })));
@@ -696,6 +964,7 @@ mod tests {
             |_, path| Err(test_io(path)),
             |_, _| unreachable!("the destination was absent"),
             || Ok(()),
+            sync_parent,
         );
 
         assert!(matches!(result, Err(ConfigUseError::Io { .. })));
@@ -710,8 +979,13 @@ mod tests {
         let parent = fixture.root.join("runtime");
         fs::create_dir(&parent).unwrap();
         let candidate = RuntimeConfig::selected_config(&fixture.selected.to_string()).unwrap();
-        let temporary =
-            create_temporary(&parent, &candidate, Some(&fixture.selected.to_string())).unwrap();
+        let (temporary, _) = create_temporary(
+            &parent,
+            &candidate,
+            Some(&fixture.selected.to_string()),
+            false,
+        )
+        .unwrap();
         fs::write(&temporary, "schema_version: 1\n").unwrap();
 
         assert!(matches!(
@@ -739,6 +1013,7 @@ mod tests {
                 fs::write(&destination, "schema_version: 1\n").unwrap();
                 Ok(())
             },
+            sync_parent,
         );
 
         assert!(matches!(
@@ -772,6 +1047,7 @@ mod tests {
                 symlink(&moved_parent, &parent).unwrap();
                 Ok(())
             },
+            sync_parent,
         );
 
         assert!(matches!(
@@ -785,6 +1061,174 @@ mod tests {
                 .is_symlink()
         );
         assert!(moved_parent.join("loadout.yaml").is_file());
+    }
+
+    #[test]
+    fn approval_sync_failure_restores_previous_file_or_absence() {
+        for previous in [
+            None,
+            Some("# previous config\nschema_version: 1\nconfig_path: old.yaml\n"),
+        ] {
+            let fixture = Fixture::new();
+            let parent = fixture.root.join("runtime");
+            fs::create_dir(&parent).unwrap();
+            let destination = parent.join("loadout.yaml");
+            let identity = previous.map(|previous| {
+                fs::write(&destination, previous).unwrap();
+                EntryIdentity::from_path(&destination).unwrap()
+            });
+            let approval = TaskObserveApproval::new(
+                fixture.selected.to_string(),
+                "base/job".into(),
+                format!("sha256:{}", "0".repeat(64)),
+            )
+            .unwrap();
+            let preparation = prepare_approvals(destination.clone(), &[approval]).unwrap();
+            let result = publish_with(
+                &preparation,
+                publish_without_replacement,
+                publish_replacement,
+                || Ok(()),
+                |path| {
+                    let document = fs::read_to_string(&destination).unwrap();
+                    assert_eq!(
+                        RuntimeConfig::parse(&document).unwrap().approvals().len(),
+                        1
+                    );
+                    Err(io_error(
+                        "flush runtime configuration parent",
+                        path,
+                        io::Error::other("injected EIO"),
+                    ))
+                },
+            );
+            assert!(
+                matches!(result, Err(ConfigUseError::Io { source, .. }) if source.to_string() == "injected EIO")
+            );
+            if let Some(previous) = previous {
+                assert!(identity.unwrap().matches_path(&destination));
+                assert_eq!(fs::read_to_string(&destination).unwrap(), previous);
+                assert!(
+                    RuntimeConfig::parse(previous)
+                        .unwrap()
+                        .approvals()
+                        .is_empty()
+                );
+            } else {
+                assert!(!destination.exists());
+            }
+            assert_eq!(
+                fs::read_dir(parent).unwrap().count(),
+                usize::from(previous.is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_readers_and_publishers_cannot_take_a_pending_approval() {
+        let fixture = Fixture::new();
+        let parent = fixture.root.join("runtime");
+        fs::create_dir(&parent).unwrap();
+        let destination = parent.join("loadout.yaml");
+        let previous = "schema_version: 1\nconfig_path: old.yaml\n";
+        fs::write(&destination, previous).unwrap();
+        let first = TaskObserveApproval::new(
+            fixture.selected.to_string(),
+            "base/first".into(),
+            format!("sha256:{}", "0".repeat(64)),
+        )
+        .unwrap();
+        let second = TaskObserveApproval::new(
+            fixture.selected.to_string(),
+            "base/second".into(),
+            format!("sha256:{}", "1".repeat(64)),
+        )
+        .unwrap();
+        let publishing =
+            prepare_approvals(destination.clone(), std::slice::from_ref(&first)).unwrap();
+        let prepared_earlier =
+            prepare_approvals(destination.clone(), std::slice::from_ref(&second)).unwrap();
+
+        let result = publish_with(
+            &publishing,
+            publish_without_replacement,
+            publish_replacement,
+            || Ok(()),
+            |path| {
+                let candidate = fs::read_to_string(&destination).unwrap();
+                assert_eq!(
+                    RuntimeConfig::parse(&candidate).unwrap().approvals(),
+                    &[first]
+                );
+                std::thread::scope(|scope| {
+                    let reader = scope.spawn(|| runtime::read(&destination).unwrap_err().kind());
+                    let other_writer = scope.spawn(|| {
+                        let prepare = prepare_approvals(destination.clone(), std::slice::from_ref(&second));
+                        assert!(matches!(prepare, Err(ConfigUseError::Io { source, .. }) if source.kind() == io::ErrorKind::WouldBlock));
+                        let publish = publish(&prepared_earlier);
+                        assert!(matches!(publish, Err(ConfigUseError::Io { source, .. }) if source.kind() == io::ErrorKind::WouldBlock));
+                    });
+                    assert_eq!(reader.join().unwrap(), io::ErrorKind::WouldBlock);
+                    other_writer.join().unwrap();
+                });
+                assert_eq!(fs::read_to_string(&destination).unwrap(), candidate);
+                Err(test_io(path))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            runtime::read(&destination).unwrap().as_deref(),
+            Some(previous)
+        );
+        let retry = prepare_approvals(destination.clone(), std::slice::from_ref(&second)).unwrap();
+        publish(&retry).unwrap();
+        let document = runtime::read(&destination).unwrap().unwrap();
+        assert_eq!(
+            RuntimeConfig::parse(&document).unwrap().approvals(),
+            &[second]
+        );
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn approval_rollback_preserves_an_externally_replaced_destination() {
+        let fixture = Fixture::new();
+        let parent = fixture.root.join("runtime");
+        fs::create_dir(&parent).unwrap();
+        let destination = parent.join("loadout.yaml");
+        let previous = "schema_version: 1\nconfig_path: old.yaml\n";
+        fs::write(&destination, previous).unwrap();
+        let preparation = prepare_approvals(destination.clone(), &[]).unwrap();
+        let external = "schema_version: 1\nconfig_path: external.yaml\n";
+        let result = publish_with(
+            &preparation,
+            publish_without_replacement,
+            publish_replacement,
+            || Ok(()),
+            |path| {
+                let replacement = parent.join("external.yaml");
+                fs::write(&replacement, external).unwrap();
+                publish_replacement(&replacement, &destination)?;
+                Err(test_io(path))
+            },
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("approval rollback failed"), "{error}");
+        assert_eq!(fs::read_to_string(&destination).unwrap(), external);
+        assert_eq!(
+            runtime::read(&destination).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let backup = fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path != &destination
+                    && path.file_name().unwrap() != ".loadout-runtime-publication"
+                    && path.file_name().unwrap() != ".loadout-runtime-publication-pending"
+            })
+            .unwrap();
+        assert_eq!(fs::read_to_string(backup).unwrap(), previous);
     }
 
     #[cfg(windows)]

@@ -1,7 +1,6 @@
 //! Combined task observation permission prompt.
 
 use std::{
-    fs,
     io::{self, BufRead, Write},
     path::Path,
 };
@@ -62,6 +61,7 @@ pub(crate) fn render_output(
         observation.stdout.truncated,
         observation.stderr.truncated
     )?;
+    describe_observation_scope(out)?;
     if show_task_output {
         writeln!(
             out,
@@ -75,6 +75,17 @@ pub(crate) fn render_output(
         )?;
     }
     Ok(())
+}
+
+pub(super) fn describe_observation_scope(out: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "Loadout's observation writes are limited to saving an explicitly permanent approval in machine-local runtime configuration. Observe commands can have external effects, including file writes."
+    )?;
+    writeln!(
+        out,
+        "The approval hash excludes current environment variable values and current external executable contents."
+    )
 }
 
 pub(super) fn warn_raw_output(out: &mut impl Write) -> io::Result<()> {
@@ -95,6 +106,15 @@ pub(super) fn with_observation_output<T>(
     result.map(|()| report)
 }
 
+pub(super) fn read_saved_approvals(path: &Path) -> io::Result<Vec<TaskObserveApproval>> {
+    let Some(document) = crate::filesystem::runtime::read(path)? else {
+        return Ok(Vec::new());
+    };
+    let runtime = RuntimeConfig::parse(&document)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(runtime.approvals().to_vec())
+}
+
 pub(crate) fn authorize(
     runtime_path: &Path,
     required: &[RequiredObserve],
@@ -106,23 +126,7 @@ pub(crate) fn authorize(
     if required.is_empty() {
         return Ok(ApprovalSet::new(&[]));
     }
-    let saved = match fs::symlink_metadata(runtime_path) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            let document = fs::read_to_string(runtime_path)?;
-            RuntimeConfig::parse(&document)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-                .approvals()
-                .to_vec()
-        }
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid runtime file",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error),
-    };
+    let saved = read_saved_approvals(runtime_path)?;
     let mut permissions = ApprovalSet::new(&saved);
     let missing = permissions.missing(required.iter().map(|item| &item.approval));
     if missing.is_empty() {
@@ -159,6 +163,14 @@ pub(crate) fn authorize(
         prompt,
         "The author must make observe side-effect-free and accurate; Loadout cannot isolate external effects or detect secrets."
     )?;
+    describe_observation_scope(prompt)?;
+    if interactive && !allow_observe {
+        writeln!(
+            prompt,
+            "Always saves approvals to {}.",
+            runtime_path.display()
+        )?;
+    }
     if allow_observe {
         prompt.flush()?;
         permissions.grant(&missing, ApprovalChoice::Once);
@@ -214,6 +226,7 @@ pub(crate) fn authorize_requests(
 mod tests {
     use super::*;
     use crate::domain::task::{TaskArgument, TaskExecution, TaskProcess, TaskRun, TaskStdin};
+    use std::fs;
     use std::{
         io::Cursor,
         path::PathBuf,

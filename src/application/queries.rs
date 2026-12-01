@@ -1590,7 +1590,7 @@ mod tests {
 
         let execution = TaskExecution {
             run: TaskRun::Process(TaskProcess {
-                executable: "/bin/true".into(),
+                executable: "/usr/bin/true".into(),
                 arguments: Vec::new(),
             }),
             working_directory: std::env::temp_dir().to_string_lossy().into_owned(),
@@ -1636,7 +1636,7 @@ mod tests {
         fs::write(
             workspace.root.join("portable/profiles/base.yaml"),
             format!(
-                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: files, path: source }}\n      target: ~/.item\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: files, path: source }}\n      target: ~/.item\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
                 marker.display(),
                 workspace.root.display(),
                 workspace.root.display(),
@@ -1675,7 +1675,7 @@ mod tests {
         let id = FullyQualifiedResourceId::parse("base/job").unwrap();
         let execution = TaskExecution {
             run: TaskRun::Process(TaskProcess {
-                executable: "/bin/true".into(),
+                executable: "/usr/bin/true".into(),
                 arguments: Vec::new(),
             }),
             working_directory: workspace.root.join("home").to_string_lossy().into_owned(),
@@ -1707,7 +1707,7 @@ mod tests {
             required_task_observes(Some(&desired), &state, config.to_str().unwrap()).unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].approval.resource_id(), "base/job");
-        assert!(requests[0].execution_json.contains("/bin/true"));
+        assert!(requests[0].execution_json.contains("/usr/bin/true"));
         let _no_mutation = forbid_mutation();
         let plan = plan_with_task_facts(
             &desired,

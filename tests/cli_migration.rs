@@ -1157,7 +1157,7 @@ fn task_script_observes_helpers_from_another_store_without_managed_writes() {
     };
     fs::write(
         &profile,
-        declaration("{ process: { executable: /bin/true, arguments: [] } }"),
+        declaration("{ process: { executable: /usr/bin/true, arguments: [] } }"),
     )
     .unwrap();
     let check = |command, flags: &[&str], code| {

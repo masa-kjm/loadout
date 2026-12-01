@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.10.0
+
+- Added schema-7 task resources with separately approved observation, planned apply and removal commands, and ordering alongside file resources.
+- Added durable task execution and recovery, bounded task diagnostics, and audited manual resolution of running or uncertain task actions with `loadout resolve`.
+- Added schema-6-to-7 migration for profiles and state. Upgrade existing schema-6 environments with `loadout migrate --config <path>` before running lifecycle commands. Migration preserves recorded file ownership and applied ordering.
+
 ## v0.9.0
 
 - Added schema-6 ordering across included profiles with root stages, include stage assignments, and cross-instance resource dependencies.

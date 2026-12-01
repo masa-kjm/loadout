@@ -5,6 +5,7 @@ Loadout is a local environment manager built around explicit desired state, owne
 ## Features
 
 - Link or copy files and link directories from local stores.
+- Run profile-defined tasks with explicit observation approval and durable execution records.
 - Compose profiles with typed parameters, resource prerequisites, and stages.
 - Validate and preview changes before applying them with ownership checks and crash recovery.
 - Inspect managed state and drift with read-only commands.

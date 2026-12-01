@@ -210,10 +210,10 @@ impl FileCopyExecutor {
                 .desired()
                 .map(|desired| desired.target_path())
                 .or_else(|| action.previous().map(|previous| previous.target_path())),
-            PlannedResourceAction::ReplaceEffect(action) => {
-                Some(action.final_effect().target_path())
-            }
-            PlannedResourceAction::FileLink(_) | PlannedResourceAction::DirectoryLink(_) => None,
+            PlannedResourceAction::ReplaceEffect(action) => action.final_effect().target_path(),
+            PlannedResourceAction::FileLink(_)
+            | PlannedResourceAction::DirectoryLink(_)
+            | PlannedResourceAction::Task(_) => None,
         }
         .ok_or(CopyPreflightError::WrongAction)?;
         ensure_file_copy_publication_supported(

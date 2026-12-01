@@ -2248,8 +2248,8 @@ fn contended_task_apply_never_prompts_saves_approval_or_launches_observe() {
                     &mut master,
                     &mut slave,
                     std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
                 )
             },
             0

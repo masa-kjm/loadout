@@ -3,8 +3,14 @@ use serde_json::{Value, json};
 
 const CONFIG: &str = "../portable/config.yaml";
 const STATE: &str = "state/loadout/state.json";
+// Windows PowerShell startup can dominate the task deadline on a hosted runner.
+const TASK_TIMEOUT_SECONDS: u64 = if cfg!(windows) { 60 } else { 15 };
+const TIMEOUT_TEST_SECONDS: u64 = if cfg!(windows) { 15 } else { 4 };
 
-fn task(fixture: &Fixture, observe: (&str, &str), apply: (&str, &str), timeout: u64) -> Value {
+#[cfg(windows)]
+static TASK_CLI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn task(fixture: &Fixture, observe: (&str, &str), apply: (&str, &str)) -> Value {
     #[cfg(unix)]
     let process = |(unix, _windows): (&str, &str)| json!({"executable": "/bin/sh", "arguments": ["-c", unix]});
     #[cfg(windows)]
@@ -31,8 +37,8 @@ fn task(fixture: &Fixture, observe: (&str, &str), apply: (&str, &str), timeout: 
     json!({
         "type": "task",
         "properties": {
-            "observe": execution(observe, 15),
-            "apply": execution(apply, timeout),
+            "observe": execution(observe, TASK_TIMEOUT_SECONDS),
+            "apply": execution(apply, TASK_TIMEOUT_SECONDS),
             "persistent": true
         }
     })
@@ -53,7 +59,12 @@ fn run(fixture: &Fixture, command: &str, flags: &[&str], expected: i32) -> Strin
         args.extend(["--config", CONFIG]);
     }
     args.extend_from_slice(flags);
-    let output = fixture.run(&args);
+    let output = {
+        // Keep simultaneous PowerShell startup out of the CLI tests' task deadlines.
+        #[cfg(windows)]
+        let _guard = TASK_CLI.lock().unwrap();
+        fixture.run(&args)
+    };
     let report = text(&output);
     assert_eq!(output.status.code(), Some(expected), "{args:?}\n{report}");
     report
@@ -83,7 +94,7 @@ fn configuration_commands_accept_task_profiles_without_running_them() {
         "printf launched > task-launched; exit 1",
         "[IO.File]::WriteAllText((Join-Path $PWD 'task-launched'), 'launched'); exit 1",
     );
-    profile(&fixture, json!({"job": task(&fixture, script, script, 15)}));
+    profile(&fixture, json!({"job": task(&fixture, script, script)}));
 
     let runtime = fixture.run(&["config", "path", "--system"]);
     assert_eq!(runtime.status.code(), Some(0), "{}", text(&runtime));
@@ -141,7 +152,7 @@ fn native_task_process_bounds_output_and_publishes_verified_known() {
         "printf 'apply-prefix'; printf '%065536d' 0; printf 'clipped-stdout'; printf 'error-prefix' >&2; printf '%065536d' 0 >&2; printf 'clipped-stderr' >&2; printf done > effect",
         "[Console]::Write('apply-prefix' + ('0' * 65536) + 'clipped-stdout'); [Console]::Error.Write('error-prefix' + ('0' * 65536) + 'clipped-stderr'); [IO.File]::WriteAllText((Join-Path $PWD 'effect'), 'done'); exit 0",
     );
-    profile(&fixture, json!({"job": task(&fixture, observe, apply, 15)}));
+    profile(&fixture, json!({"job": task(&fixture, observe, apply)}));
 
     let before = fixture.snapshot();
     for (command, flags) in [
@@ -243,7 +254,9 @@ fn native_task_timeout_retains_durable_operation_and_resolve_needs_confirmation(
         "printf started > launched; printf '%s%s' timeout- prefix; sleep 30; printf late > late",
         "[IO.File]::WriteAllText((Join-Path $PWD 'launched'), 'started'); [Console]::Write('timeout-' + 'prefix'); Start-Sleep -Seconds 30; [IO.File]::WriteAllText((Join-Path $PWD 'late'), 'late')",
     );
-    profile(&fixture, json!({"job": task(&fixture, observe, apply, 4)}));
+    let mut job = task(&fixture, observe, apply);
+    job["properties"]["apply"]["timeout_seconds"] = json!(TIMEOUT_TEST_SECONDS);
+    profile(&fixture, json!({"job": job}));
 
     let output = run(&fixture, "apply", &["--yes", "--allow-observe"], 1);
     assert_contains(&output, &["task execution base/job: timeout", "uncertain"]);
@@ -315,7 +328,7 @@ fn recovery_requires_permission_and_precedes_fresh_plan_confirmation() {
     fixture.state(7);
     let observe = ("exit 1", "exit 1");
     let apply = ("exit 3", "exit 3");
-    profile(&fixture, json!({"old": task(&fixture, observe, apply, 15)}));
+    profile(&fixture, json!({"old": task(&fixture, observe, apply)}));
     run(&fixture, "apply", &["--yes", "--allow-observe"], 1);
 
     // Reconstruct the durable pending boundary from the validated recorded action.
@@ -340,7 +353,7 @@ fn recovery_requires_permission_and_precedes_fresh_plan_confirmation() {
     );
     profile(
         &fixture,
-        json!({"new": task(&fixture, new_observe, new_apply, 15)}),
+        json!({"new": task(&fixture, new_observe, new_apply)}),
     );
     let before = fixture.snapshot();
     let denied = run(&fixture, "apply", &["--yes"], 2);
@@ -391,7 +404,7 @@ fn interactive_observe_choices_write_only_the_explicit_runtime_grant() {
 
     let fixture = Fixture::new();
     fixture.state(7);
-    let job = task(&fixture, ("exit 1", ""), ("exit 0", ""), 15);
+    let job = task(&fixture, ("exit 1", ""), ("exit 0", ""));
     profile(&fixture, json!({"one": job, "two": job}));
     let parent = fixture.root.join("runtime-config/loadout");
     fs::create_dir_all(&parent).unwrap();
@@ -479,11 +492,11 @@ fn native_observe_timeout_reports_partial_status_without_loadout_writes() {
         "printf started > observe-started; sleep 30",
         "[IO.File]::WriteAllText((Join-Path $PWD 'observe-started'), 'started'); Start-Sleep -Seconds 30",
     );
-    let mut job = task(&fixture, slow, ("exit 0", "exit 0"), 15);
-    job["properties"]["observe"]["timeout_seconds"] = json!(4);
+    let mut job = task(&fixture, slow, ("exit 0", "exit 0"));
+    job["properties"]["observe"]["timeout_seconds"] = json!(TIMEOUT_TEST_SECONDS);
     profile(
         &fixture,
-        json!({"slow": job, "fast": task(&fixture, ("exit 1", "exit 1"), ("exit 0", "exit 0"), 15)}),
+        json!({"slow": job, "fast": task(&fixture, ("exit 1", "exit 1"), ("exit 0", "exit 0"))}),
     );
     let before = fixture.snapshot();
     let report = run(&fixture, "status", &["--allow-observe"], 1);
@@ -527,7 +540,6 @@ fn blocked_post_observation_output_cannot_prevent_committing_a_verified_task() {
             &fixture,
             ("test -f effect || exit 1; printf '%s%s' post- witness; printf '%065536d' 0; printf '%065536d' 0 >&2", ""),
             ("printf x >> effect", ""),
-            15,
         )}),
     );
 
@@ -630,14 +642,14 @@ fn status_attributes_truncation_to_the_matching_observation_source() {
         "test -f effect",
         "if (Test-Path -LiteralPath effect) { exit 0 }; exit 1",
     );
-    profile(&fixture, json!({"job": task(&fixture, old, apply, 15)}));
+    profile(&fixture, json!({"job": task(&fixture, old, apply)}));
     run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
 
     let new = (
         "printf '%065537d' 0; test -f effect",
         "[Console]::Write('0' * 65537); if (Test-Path -LiteralPath effect) { exit 0 }; exit 1",
     );
-    profile(&fixture, json!({"job": task(&fixture, new, apply, 15)}));
+    profile(&fixture, json!({"job": task(&fixture, new, apply)}));
     let before = fixture.snapshot();
     let status = run(&fixture, "status", &["--allow-observe"], 0);
     assert_contains(
@@ -688,7 +700,6 @@ fn running_release_requires_its_own_old_observe_approval_before_recovery() {
             "printf x >> old-effect",
             "[IO.File]::AppendAllText((Join-Path $PWD 'old-effect'), 'x'); exit 0",
         ),
-        15,
     );
     let new = task(
         &fixture,
@@ -700,7 +711,6 @@ fn running_release_requires_its_own_old_observe_approval_before_recovery() {
             "printf x >> new-effect",
             "[IO.File]::AppendAllText((Join-Path $PWD 'new-effect'), 'x'); exit 0",
         ),
-        15,
     );
     profile(&fixture, json!({"old": old, "new": new}));
     run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
@@ -795,9 +805,8 @@ fn earlier_task_cannot_redirect_a_later_tasks_preflight_executable() {
             "/bin/ln -sfn replacement selected && printf first > first-effect",
             "",
         ),
-        15,
     );
-    let mut second = task(&fixture, ("test -f second-effect", ""), ("exit 1", ""), 15);
+    let mut second = task(&fixture, ("test -f second-effect", ""), ("exit 1", ""));
     second["depends_on"] = json!(["first"]);
     second["properties"]["apply"]["run"]["process"] =
         json!({"executable": executable, "arguments": []});
@@ -834,8 +843,8 @@ fn durable_removal_recovers_without_approval_for_the_known_it_eliminates() {
         "printf x >> removed; /bin/rm -f effect",
         "[IO.File]::AppendAllText((Join-Path $PWD 'removed'), 'x'); Remove-Item -LiteralPath effect; exit 0",
     );
-    let mut job = task(&fixture, observe, apply, 15);
-    let removal = task(&fixture, observe, remove, 15)["properties"]["apply"].clone();
+    let mut job = task(&fixture, observe, apply);
+    let removal = task(&fixture, observe, remove)["properties"]["apply"].clone();
     let properties = job["properties"].as_object_mut().unwrap();
     properties.remove("persistent");
     properties.insert("remove".into(), removal);
@@ -931,7 +940,6 @@ fn windows_batch_files_cannot_be_launched_directly_by_any_task_role() {
                 "",
                 "[IO.File]::WriteAllText((Join-Path $PWD 'effect'), 'x'); exit 0",
             ),
-            15,
         );
         let mut execution = job["properties"]["apply"].clone();
         execution["run"]["process"] = json!({"executable": batch, "arguments": []});
@@ -981,7 +989,7 @@ fn approval_before_recovery_covers_the_known_produced_by_a_durable_run() {
             "printf x >> effect",
             "[IO.File]::AppendAllText((Join-Path $PWD 'effect'), 'x'); exit 0",
         );
-        profile(&fixture, json!({"job": task(&fixture, observe, apply, 15)}));
+        profile(&fixture, json!({"job": task(&fixture, observe, apply)}));
         run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
         profile(&fixture, json!({}));
 
@@ -1115,7 +1123,6 @@ fn mixed_apply_rechecks_satisfied_directory_link_sources_after_task_observations
             "",
         ),
         ("printf launched > launched", ""),
-        15,
     );
     profile(&fixture, json!({"link": link, "job": job}));
     let report = run(&fixture, "apply", &["--yes", "--allow-observe"], 2);
@@ -1139,13 +1146,13 @@ fn a_changed_task_definition_blocks_before_approving_or_launching_either_observe
         "printf x >> effect",
         "[IO.File]::AppendAllText((Join-Path $PWD 'effect'), 'x'); exit 0",
     );
-    profile(&fixture, json!({"job": task(&fixture, old, apply, 15)}));
+    profile(&fixture, json!({"job": task(&fixture, old, apply)}));
     run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
     let changed = (
         "printf x >> new-observed; exit 2",
         "[IO.File]::AppendAllText((Join-Path $PWD 'new-observed'), 'x'); exit 2",
     );
-    profile(&fixture, json!({"job": task(&fixture, changed, apply, 15)}));
+    profile(&fixture, json!({"job": task(&fixture, changed, apply)}));
     let before = fixture.snapshot();
     for (command, flags) in [
         ("plan", &["--allow-observe"][..]),
@@ -1177,7 +1184,6 @@ fn running_release_approves_old_and_readded_observes_before_recovery() {
             "printf old > old-effect",
             "[IO.File]::WriteAllText((Join-Path $PWD 'old-effect'), 'old'); exit 0",
         ),
-        15,
     );
     let new = task(
         &fixture,
@@ -1189,7 +1195,6 @@ fn running_release_approves_old_and_readded_observes_before_recovery() {
             "printf new >> new-effect",
             "[IO.File]::AppendAllText((Join-Path $PWD 'new-effect'), 'new'); exit 0",
         ),
-        15,
     );
     profile(&fixture, json!({"old": old}));
     run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
@@ -1250,7 +1255,7 @@ fn concurrent_cli_rejects_a_visible_runtime_candidate_while_publication_is_marke
         "printf x > effect",
         "[IO.File]::WriteAllText((Join-Path $PWD 'effect'), 'x'); exit 0",
     );
-    profile(&fixture, json!({"job": task(&fixture, observe, apply, 15)}));
+    profile(&fixture, json!({"job": task(&fixture, observe, apply)}));
     run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
     let state: Value =
         serde_json::from_slice(&fs::read(fixture.root.join(STATE)).unwrap()).unwrap();

@@ -594,8 +594,8 @@ mod tests {
         let two = fixture.0.join("two");
         fs::create_dir(&one).unwrap();
         fs::create_dir(&two).unwrap();
-        std::os::unix::fs::symlink("/bin/true", one.join("check")).unwrap();
-        std::os::unix::fs::symlink("/bin/false", two.join("check")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", one.join("check")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/false", two.join("check")).unwrap();
         let first = BTreeMap::from([("PATH".into(), one.clone().into_os_string())]);
         let second = BTreeMap::from([("PATH".into(), two.clone().into_os_string())]);
         let before = resolve_executable("check", &first).unwrap();
@@ -613,7 +613,7 @@ mod tests {
         execution.inherit_env.push("PATH".into());
         let initial = prepare_with_environment(&execution, None, first.clone()).unwrap();
         fs::remove_file(one.join("check")).unwrap();
-        std::os::unix::fs::symlink("/bin/false", one.join("check")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/false", one.join("check")).unwrap();
         let changed = prepare_with_environment(&execution, None, first).unwrap();
         assert_eq!(
             initial.launch_rechecked(changed).actual,

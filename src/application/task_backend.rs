@@ -1913,7 +1913,7 @@ mod tests {
         let marker = root.join(marker_name);
         let observe = TaskExecution {
             run: TaskRun::Process(TaskProcess {
-                executable: "/bin/true".into(),
+                executable: "/usr/bin/true".into(),
                 arguments: vec![],
             }),
             working_directory: root.to_str().unwrap().into(),
@@ -2007,7 +2007,7 @@ mod tests {
         let id = FullyQualifiedResourceId::parse("base/job").unwrap();
         let observe = TaskExecution {
             run: TaskRun::Process(TaskProcess {
-                executable: "/bin/true".into(),
+                executable: "/usr/bin/true".into(),
                 arguments: vec![],
             }),
             working_directory: root.to_str().unwrap().into(),
@@ -2262,7 +2262,7 @@ mod tests {
         let marker = root.path().join("remove-command-ran");
         let observe = TaskExecution {
             run: TaskRun::Process(TaskProcess {
-                executable: "/bin/true".into(),
+                executable: "/usr/bin/true".into(),
                 arguments: vec![],
             }),
             working_directory: root.path().to_str().unwrap().into(),
@@ -3005,7 +3005,7 @@ mod tests {
         let state_path = state.as_path().to_path_buf();
         let orphan_id = FullyQualifiedResourceId::parse("base/orphan").unwrap();
         let command = TaskRun::Process(TaskProcess {
-            executable: "/bin/true".into(),
+            executable: "/usr/bin/true".into(),
             arguments: vec![],
         });
         let orphan_task = ResolvedTask::new(
@@ -3092,7 +3092,7 @@ mod tests {
         let id = FullyQualifiedResourceId::parse("base/job").unwrap();
         let observe = TaskExecution {
             run: TaskRun::Process(TaskProcess {
-                executable: "/bin/true".into(),
+                executable: "/usr/bin/true".into(),
                 arguments: vec![],
             }),
             working_directory: root.path().to_str().unwrap().into(),
@@ -4321,7 +4321,7 @@ mod tests {
         let id = FullyQualifiedResourceId::parse("base/job").unwrap();
         let observe = TaskExecution {
             run: TaskRun::Process(TaskProcess {
-                executable: "/bin/true".into(),
+                executable: "/usr/bin/true".into(),
                 arguments: vec![],
             }),
             working_directory: root.path().to_str().unwrap().into(),
@@ -4782,7 +4782,7 @@ mod tests {
         let second_marker = root.path().join("second-effect");
         let observe = TaskExecution {
             run: TaskRun::Process(TaskProcess {
-                executable: "/bin/true".into(),
+                executable: "/usr/bin/true".into(),
                 arguments: vec![],
             }),
             working_directory: root.path().to_str().unwrap().into(),

@@ -657,7 +657,7 @@ mod tests {
             let id = FullyQualifiedResourceId::parse("root/item").unwrap();
             let observe = TaskExecution {
                 run: TaskRun::Process(TaskProcess {
-                    executable: "/bin/true".into(),
+                    executable: "/usr/bin/true".into(),
                     arguments: Vec::new(),
                 }),
                 working_directory: self.root.to_str().unwrap().into(),
@@ -979,7 +979,7 @@ mod tests {
     #[test]
     fn nonzero_and_failed_postcondition_are_uncertain() {
         let fixture = Fixture::new();
-        let action = fixture.action("/bin/false", TaskActionKindRecord::Run);
+        let action = fixture.action("/usr/bin/false", TaskActionKindRecord::Run);
         let mut backend = Backend::new(fixture.marker.clone());
         assert_eq!(
             execute_actions(&fixture.state, &[action], &mut backend).unwrap(),

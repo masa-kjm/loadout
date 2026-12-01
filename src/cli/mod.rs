@@ -868,7 +868,7 @@ mod tests {
         fs::write(
             fixture.root.join("profiles/base.yaml"),
             format!(
-                "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/false, arguments: [] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /usr/bin/false, arguments: [] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
                 fixture.root.display(),
                 fixture.root.display(),
             ),
@@ -928,7 +928,7 @@ mod tests {
         fs::write(
             fixture.root.join("profiles/base.yaml"),
             format!(
-                "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
                 marker.display(),
                 fixture.root.display(),
                 fixture.root.display(),
@@ -1008,7 +1008,7 @@ mod tests {
         fs::write(
             fixture.root.join("profiles/base.yaml"),
             format!(
-                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
                 marker.display(),
                 fixture.root.display(),
                 fixture.root.display(),
@@ -1252,7 +1252,7 @@ mod tests {
                     ],
                 ),
                 TaskApply {
-                    execution: execution("/bin/true", vec![]),
+                    execution: execution("/usr/bin/true", vec![]),
                     capture: None,
                 },
                 TaskRemoval::Persistent,
@@ -1324,7 +1324,7 @@ mod tests {
                         ],
                     },
                     None => TaskProcess {
-                        executable: "/bin/true".into(),
+                        executable: "/usr/bin/true".into(),
                         arguments: vec![],
                     },
                 }),
@@ -1933,7 +1933,7 @@ mod tests {
         let id = FullyQualifiedResourceId::parse(&action_id).unwrap();
         let observe = TaskExecution {
             run: TaskRun::Process(TaskProcess {
-                executable: "/bin/true".into(),
+                executable: "/usr/bin/true".into(),
                 arguments: vec![],
             }),
             working_directory: fixture.root.to_string_lossy().into_owned(),
@@ -2161,7 +2161,7 @@ resources:
         run: { process: { executable: /bin/sh, arguments: [-c, "printf observed > observed; exit 1"] } }
         working_directory: ~/
       apply:
-        run: { process: { executable: /bin/true, arguments: [] } }
+        run: { process: { executable: /usr/bin/true, arguments: [] } }
         working_directory: ~/
       persistent: true
 "#,

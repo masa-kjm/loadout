@@ -1709,22 +1709,36 @@ mod tests {
         assert_eq!(requests[0].approval.resource_id(), "base/job");
         assert!(requests[0].execution_json.contains("/usr/bin/true"));
         let _no_mutation = forbid_mutation();
-        let plan = plan_with_task_facts(
-            &desired,
-            &KnownState::empty(),
-            &[],
-            &workspace.root.join("home"),
-            || {
-                let mut actual = TaskActualState::default();
-                actual
-                    .insert(id, TaskObservationSource::Desired, TaskActual::Unsatisfied)
-                    .unwrap();
-                Ok(actual)
-            },
-        )
-        .unwrap();
-        assert!(plan.is_executable());
-        assert_eq!(plan.resource_actions()[0].kind(), ActionKind::RunTask);
+        for (observation, expected) in [
+            (TaskActual::Unsatisfied, vec![ActionKind::RunTask]),
+            (
+                TaskActual::InspectionError(crate::domain::task::TaskInspectionError::Timeout),
+                Vec::new(),
+            ),
+        ] {
+            let plan = plan_with_task_facts(
+                &desired,
+                &KnownState::empty(),
+                &[],
+                &workspace.root.join("home"),
+                || {
+                    let mut actual = TaskActualState::default();
+                    actual
+                        .insert(id.clone(), TaskObservationSource::Desired, observation)
+                        .unwrap();
+                    Ok(actual)
+                },
+            )
+            .unwrap();
+            assert_eq!(plan.is_executable(), !expected.is_empty());
+            assert_eq!(
+                plan.resource_actions()
+                    .iter()
+                    .map(|action| action.kind())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     struct Workspace {

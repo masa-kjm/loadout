@@ -1,5 +1,8 @@
 //! Compiled-binary proof of the complete recorded-order rebuild procedure.
 
+#[path = "support/child.rs"]
+mod child;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -83,18 +86,23 @@ impl Fixture {
         );
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_loadout"))
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loadout"));
+        command
             .current_dir(self.path("cwd"))
             .env("HOME", self.path("home"))
             .env("USERPROFILE", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_STATE_HOME", self.path("state"))
             .env("APPDATA", self.path("config"))
-            .env("LOCALAPPDATA", self.path("state"))
-            .args(args)
-            .output()
-            .unwrap()
+            .env("LOCALAPPDATA", self.path("state"));
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let mut command = self.command();
+        command.args(args);
+        child::run(command, &self.root)
     }
 
     fn state(&self) -> Value {
@@ -207,127 +215,26 @@ const CONFIG: &[&str] = &["--config", "../portable/config.yaml"];
 #[cfg(unix)]
 mod interactive {
     use super::*;
-    use std::{
-        io::{Read, Write},
-        os::fd::FromRawFd,
-        os::unix::fs::PermissionsExt,
-        process::{Child, Stdio},
-        sync::{Arc, Mutex},
-        thread::{self, JoinHandle},
-        time::{Duration, Instant},
-    };
+    use std::os::unix::fs::PermissionsExt;
 
-    struct Session {
-        child: Child,
-        master: fs::File,
-        transcript: Arc<Mutex<String>>,
-        reader: Option<JoinHandle<()>>,
-    }
+    struct Session(child::Terminal);
 
     impl Session {
         fn start(fixture: &Fixture) -> Self {
-            let (mut master, mut slave) = (-1, -1);
-            // SAFETY: openpty initializes both descriptors; no optional configuration pointers.
-            assert_eq!(
-                unsafe {
-                    libc::openpty(
-                        &mut master,
-                        &mut slave,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                },
-                0
-            );
-            // SAFETY: each successful descriptor is owned by exactly one File.
-            let master = unsafe { fs::File::from_raw_fd(master) };
-            let mut reader_master = master.try_clone().unwrap();
-            let transcript = Arc::new(Mutex::new(String::new()));
-            let observed = Arc::clone(&transcript);
-            let reader = thread::spawn(move || {
-                let mut buffer = [0; 4096];
-                loop {
-                    match reader_master.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(count) => observed
-                            .lock()
-                            .unwrap()
-                            .push_str(&String::from_utf8_lossy(&buffer[..count])),
-                        Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(error) => panic!("read terminal output: {error}"),
-                    }
-                }
-            });
-            // SAFETY: the slave descriptor is transferred to stdin/stderr below.
-            let slave = unsafe { fs::File::from_raw_fd(slave) };
-            let mut command = Command::new(env!("CARGO_BIN_EXE_loadout"));
-            command
-                .current_dir(fixture.path("cwd"))
-                .env("HOME", fixture.path("home"))
-                .env("USERPROFILE", fixture.path("home"))
-                .env("XDG_CONFIG_HOME", fixture.path("config"))
-                .env("XDG_STATE_HOME", fixture.path("state"))
-                .env("APPDATA", fixture.path("config"))
-                .env("LOCALAPPDATA", fixture.path("state"))
-                .args(["apply", "--config", "../portable/config.yaml"])
-                .stdout(Stdio::piped())
-                .stdin(Stdio::from(slave.try_clone().unwrap()))
-                .stderr(Stdio::from(slave));
-            let child = command.spawn().unwrap();
-            Self {
-                child,
-                master,
-                transcript,
-                reader: Some(reader),
-            }
+            let mut command = fixture.command();
+            command.args(["apply", "--config", "../portable/config.yaml"]);
+            Self(child::Terminal::start(command, &fixture.root, true, true))
         }
 
         fn prompt(&mut self) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                if self.transcript.lock().unwrap().contains("Apply this plan?") {
-                    return;
-                }
-                assert!(Instant::now() < deadline, "prompt timeout");
-                assert!(
-                    self.child.try_wait().unwrap().is_none(),
-                    "exited before prompt"
-                );
-                thread::sleep(Duration::from_millis(10));
-            }
+            self.0.wait_for_prompt("Apply this plan?");
         }
 
-        fn answer_and_finish(&mut self, answer: &str) -> (i32, String) {
-            self.master.write_all(answer.as_bytes()).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let status = loop {
-                if let Some(status) = self.child.try_wait().unwrap() {
-                    break status;
-                }
-                assert!(Instant::now() < deadline, "child timeout");
-                thread::sleep(Duration::from_millis(10));
-            };
-            self.reader.take().unwrap().join().unwrap();
-            let mut output = self.transcript.lock().unwrap().clone();
-            self.child
-                .stdout
-                .take()
-                .unwrap()
-                .read_to_string(&mut output)
-                .unwrap();
-            (status.code().unwrap(), output)
-        }
-    }
-
-    impl Drop for Session {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            if let Some(reader) = self.reader.take() {
-                let _ = reader.join();
-            }
+        fn answer_and_finish(mut self, answer: &str) -> (i32, String) {
+            self.0.answer(answer.as_bytes());
+            let (output, mut transcript) = self.0.finish();
+            transcript.push_str(&String::from_utf8_lossy(&output.stdout));
+            (output.status.code().unwrap(), transcript)
         }
     }
 

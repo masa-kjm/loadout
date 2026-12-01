@@ -1,3 +1,6 @@
+#[path = "support/child.rs"]
+mod child;
+
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -74,7 +77,9 @@ impl Fixture {
     }
 
     fn run(&self, arguments: &[&str]) -> Output {
-        self.command().args(arguments).output().unwrap()
+        let mut command = self.command();
+        command.args(arguments);
+        child::run(command, &self.root)
     }
 
     fn snapshot(&self) -> BTreeMap<PathBuf, Vec<u8>> {

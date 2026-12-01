@@ -15,7 +15,7 @@ use crate::{
             TaskExecution, TaskInterpreter, TaskProcess, TaskRun, TaskScript, TaskShell, TaskStdin,
         },
     },
-    executor::task::{self, PreparedTask, TaskRole, TaskRunOutcome},
+    executor::task::{self, PreparedTask, RecheckedTask, TaskRole, TaskRunOutcome},
     inspection::task_approval::ApprovalSet,
     state::{
         task_artifact::verify_task_artifact,
@@ -46,6 +46,9 @@ pub(crate) trait TaskActionBackend {
         artifact_root: &Path,
     ) -> Result<TaskObservationResultRecord, TaskObserveError>;
     fn mark_launch_attempted(&mut self, action: &TaskActionRecord) -> Result<(), Self::Error>;
+    fn run_process(&mut self, task: RecheckedTask) -> TaskRunOutcome {
+        task.launch()
+    }
     fn process_output(&mut self, _outcome: &TaskRunOutcome) {}
     fn record_verified_outcome(
         &mut self,
@@ -221,7 +224,7 @@ pub(crate) fn execute_recorded_action<B: TaskActionBackend>(
     action
         .mark_launch_attempted()
         .map_err(|error| TaskCoordinatorError::InvalidAction(format!("{error:?}")))?;
-    let result = rechecked.launch();
+    let result = backend.run_process(rechecked);
     backend.process_output(&result);
     let TaskRunOutcome::Success { managed_data, .. } = result else {
         return mark_uncertain(&mut action, backend);

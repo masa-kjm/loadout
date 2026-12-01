@@ -98,126 +98,33 @@ fn compiled_binary_creates_an_owned_file_link_and_commits_known_state() {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use std::{
-        io::{Read, Write},
-        os::fd::FromRawFd,
-        process::{Child, Stdio},
-        sync::{Arc, Mutex},
-        thread::{self, JoinHandle},
-        time::{Duration, Instant},
-    };
-    struct Session {
-        child: Child,
-        master: fs::File,
-        transcript: Arc<Mutex<String>>,
-        reader: Option<JoinHandle<()>>,
-    }
+    struct Session(child::Terminal);
+
     impl Session {
         fn start(f: &Fixture, stdin_terminal: bool, stderr_terminal: bool, extra: &[&str]) -> Self {
-            let (mut master, mut slave) = (-1, -1);
-            // SAFETY: openpty initializes both descriptors; no optional configuration pointers.
-            assert_eq!(
-                unsafe {
-                    libc::openpty(
-                        &mut master,
-                        &mut slave,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                },
-                0
-            );
-            // SAFETY: each successful openpty descriptor is owned exactly once.
-            let master = unsafe { fs::File::from_raw_fd(master) };
-            let mut reader_master = master.try_clone().unwrap();
-            let transcript = Arc::new(Mutex::new(String::new()));
-            let reader_transcript = Arc::clone(&transcript);
-            let reader = thread::spawn(move || {
-                let mut bytes = [0; 4096];
-                loop {
-                    match reader_master.read(&mut bytes) {
-                        Ok(0) => break,
-                        Ok(count) => reader_transcript
-                            .lock()
-                            .unwrap()
-                            .push_str(&String::from_utf8_lossy(&bytes[..count])),
-                        Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(error) => panic!("read terminal output: {error}"),
-                    }
-                }
-            });
-            let slave = unsafe { fs::File::from_raw_fd(slave) };
             let mut command = f.command();
-            command.args(ARGS).args(extra).stdout(Stdio::piped());
-            command.stdin(if stdin_terminal {
-                Stdio::from(slave.try_clone().unwrap())
-            } else {
-                Stdio::null()
-            });
-            command.stderr(if stderr_terminal {
-                Stdio::from(slave)
-            } else {
-                Stdio::piped()
-            });
-            let child = command.spawn().unwrap();
-            Self {
-                child,
-                master,
-                transcript,
-                reader: Some(reader),
-            }
+            command.args(ARGS).args(extra);
+            Self(child::Terminal::start(
+                command,
+                &f.root,
+                stdin_terminal,
+                stderr_terminal,
+            ))
         }
+
         fn prompt(&mut self) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !self.transcript.lock().unwrap().contains("Apply this plan?") {
-                assert!(
-                    Instant::now() < deadline,
-                    "prompt timeout: {}",
-                    self.transcript.lock().unwrap()
-                );
-                std::thread::sleep(Duration::from_millis(10));
-                assert!(
-                    self.child.try_wait().unwrap().is_none(),
-                    "exited before confirmation: {}",
-                    self.transcript.lock().unwrap()
-                );
-            }
+            self.0.wait_for_prompt("Apply this plan?");
         }
+
         fn answer(&mut self, answer: &str) {
-            self.master.write_all(answer.as_bytes()).unwrap();
+            self.0.answer(answer.as_bytes());
         }
-        fn finish(&mut self) -> (i32, String) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let status = loop {
-                if let Some(status) = self.child.try_wait().unwrap() {
-                    break status;
-                }
-                assert!(Instant::now() < deadline, "child timeout");
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            self.reader.take().unwrap().join().unwrap();
-            let mut output = self.transcript.lock().unwrap().clone();
-            self.child
-                .stdout
-                .take()
-                .unwrap()
-                .read_to_string(&mut output)
-                .unwrap();
-            if let Some(mut stderr) = self.child.stderr.take() {
-                stderr.read_to_string(&mut output).unwrap();
-            }
-            (status.code().unwrap(), output)
-        }
-    }
-    impl Drop for Session {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            if let Some(reader) = self.reader.take() {
-                let _ = reader.join();
-            }
+
+        fn finish(self) -> (i32, String) {
+            let (output, mut transcript) = self.0.finish();
+            transcript.push_str(&String::from_utf8_lossy(&output.stdout));
+            transcript.push_str(&String::from_utf8_lossy(&output.stderr));
+            (output.status.code().unwrap(), transcript)
         }
     }
 
@@ -333,7 +240,7 @@ mod unix {
     fn confirmation_requires_both_terminals_and_yes_bypasses_only_confirmation() {
         for (input, error) in [(true, false), (false, true), (false, false)] {
             let f = Fixture::new();
-            let mut session = Session::start(&f, input, error, &[]);
+            let session = Session::start(&f, input, error, &[]);
             let (code, text) = session.finish();
             assert_eq!(code, 2, "{text}");
             assert!(text.contains("requires --yes"));
@@ -436,7 +343,7 @@ mod unix {
         for flags in [vec!["--yes"], vec!["--dry-run"], vec!["--dry-run", "--yes"]] {
             let f = Fixture::new();
             let before = f.snapshot();
-            let mut session = Session::start(&f, true, true, &flags);
+            let session = Session::start(&f, true, true, &flags);
             let (code, text) = session.finish();
             assert_eq!(code, 0, "{text}");
             assert!(!text.contains("Apply this plan?"), "{text}");

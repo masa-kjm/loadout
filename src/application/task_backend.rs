@@ -77,6 +77,8 @@ where
         approvals: TaskApprovalPolicy::Checked(approvals),
         source_proofs: BTreeMap::new(),
         last_process_output: None,
+        #[cfg(test)]
+        process_outcome_for_test: None,
         locked,
     };
     let schedule = backend
@@ -214,6 +216,8 @@ fn recover_locked_mixed_operation(
         approvals: TaskApprovalPolicy::Checked(approvals),
         source_proofs: BTreeMap::new(),
         last_process_output: None,
+        #[cfg(test)]
+        process_outcome_for_test: None,
         locked,
     };
     let schedule = backend
@@ -1068,6 +1072,8 @@ pub(crate) struct TaskRepositoryBackend<O> {
     approvals: TaskApprovalPolicy,
     source_proofs: BTreeMap<String, Vec<TaskSourceProof>>,
     last_process_output: Option<crate::executor::task::TaskRunOutcome>,
+    #[cfg(test)]
+    process_outcome_for_test: Option<crate::executor::task::TaskRunOutcome>,
 }
 
 enum TaskApprovalPolicy {
@@ -1133,6 +1139,8 @@ where
             approvals: TaskApprovalPolicy::Checked(ApprovalSet::new(&[])),
             source_proofs: BTreeMap::new(),
             last_process_output: None,
+            #[cfg(test)]
+            process_outcome_for_test: None,
         }
     }
 
@@ -1595,6 +1603,16 @@ where
             return Err(TaskObserveError::Unapproved);
         }
         (self.observe)(action, source, artifact_root)
+    }
+
+    #[cfg(test)]
+    fn run_process(
+        &mut self,
+        task: crate::executor::task::RecheckedTask,
+    ) -> crate::executor::task::TaskRunOutcome {
+        self.process_outcome_for_test
+            .take()
+            .unwrap_or_else(|| task.launch())
     }
 
     fn process_output(&mut self, outcome: &crate::executor::task::TaskRunOutcome) {
@@ -3831,14 +3849,16 @@ mod tests {
 
     #[test]
     fn nonzero_and_timeout_remain_uncertain_without_relaunch_after_reopen() {
-        for (suffix, timeout) in [("exit 7", 15), ("sleep 2", 1)] {
+        use crate::executor::task::{TaskOutput, TaskOutputPrefix, TaskRunOutcome};
+
+        for timeout in [false, true] {
             let root = Fixture::new();
             let state_path = root.path().join("state");
             let log = root.path().join("launches");
             let (action, graph) = command_action(
                 root.path(),
-                format!("printf 'x\\n' >> '{}'; {suffix}", log.display()),
-                timeout,
+                format!("printf 'x\\n' >> '{}'; exit 7", log.display()),
+                15,
             );
             let artifact = state_path.join(&action.artifact.path);
             let mut backend = TaskRepositoryBackend::new_approved_for_test(
@@ -3849,6 +3869,18 @@ mod tests {
                 |_, _, _| Ok(TaskObservationResultRecord::Unsatisfied),
             )
             .unwrap();
+            if timeout {
+                let empty = TaskOutputPrefix {
+                    bytes: Vec::new(),
+                    truncated: false,
+                };
+                backend.process_outcome_for_test = Some(TaskRunOutcome::Timeout {
+                    output: TaskOutput {
+                        stdout: empty.clone(),
+                        stderr: empty,
+                    },
+                });
+            }
             assert_eq!(
                 execute_actions(&state_path, &[action], &mut backend).unwrap(),
                 vec![TaskActionResult::Uncertain]
@@ -3865,10 +3897,22 @@ mod tests {
                 )
                 .unwrap()
             );
-            assert_eq!(std::fs::read_to_string(&log).unwrap(), "x\n");
+            if timeout {
+                assert!(!log.exists());
+            } else {
+                assert_eq!(std::fs::read_to_string(&log).unwrap(), "x\n");
+            }
             let reopened =
                 TaskLockedDocument::open(ResolvedPath::new(&state_path).unwrap()).unwrap();
-            assert!(reopened.document().operation().is_some());
+            let action = reopened
+                .document()
+                .operation()
+                .unwrap()
+                .task_action("base/job")
+                .unwrap();
+            assert_eq!(action.status, TaskActionStatusRecord::Uncertain);
+            assert!(action.launch_attempted);
+            assert!(action.verified_outcome.is_none());
         }
     }
 

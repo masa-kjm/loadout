@@ -15,6 +15,9 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Stdio},
 };
 
+#[path = "support/child.rs"]
+mod child;
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
@@ -96,7 +99,9 @@ impl Fixture {
     }
     fn run(&self, args: &[&str]) -> Output {
         let before = self.snapshot();
-        let output = self.command().args(args).output().unwrap();
+        let mut command = self.command();
+        command.args(args);
+        let output = child::run(command, &self.root);
         assert_eq!(
             self.snapshot(),
             before,
@@ -2237,38 +2242,12 @@ mod apply;
 #[cfg(unix)]
 #[test]
 fn contended_task_apply_never_prompts_saves_approval_or_launches_observe() {
-    use std::{io::Read, os::fd::FromRawFd};
-
     let interactive_apply = |fixture: &Fixture| {
-        let (mut master, mut slave) = (-1, -1);
-        // SAFETY: openpty initializes both descriptors, with default terminal settings.
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
-        // SAFETY: the successful call returned two independently owned descriptors.
-        let (mut master, slave) =
-            unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
-        master.write_all(b"always\n").unwrap();
-        let output = fixture
-            .command()
-            .args(["apply", "--yes", "--config", "../portable/config.yaml"])
-            .stdin(slave.try_clone().unwrap())
-            .stderr(slave)
-            .output()
-            .unwrap();
-        let mut terminal = Vec::new();
-        // Linux reports EIO at the end of a closed pseudo-terminal.
-        let _ = master.read_to_end(&mut terminal);
-        (output, String::from_utf8_lossy(&terminal).into_owned())
+        let mut command = fixture.command();
+        command.args(["apply", "--yes", "--config", "../portable/config.yaml"]);
+        let mut terminal = child::Terminal::start(command, &fixture.root, true, true);
+        terminal.answer(b"always\n");
+        terminal.finish()
     };
     let fixture = Fixture::new();
     let home = fixture.path("home");

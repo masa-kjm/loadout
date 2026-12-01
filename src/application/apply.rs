@@ -1404,6 +1404,7 @@ pub(crate) enum ApplyError {
     },
     Preflight(CreateLinkExecutionError),
     CopyPreflight(CopyPreflightError),
+    DirectoryLinkPreflight(crate::executor::directory_link::DirectoryLinkExecutionError),
     ResourceExecution(super::dispatch::ResourceExecutionError),
     SliceSixRequiresSingleReplaceAction {
         action_kinds: Vec<ActionKind>,
@@ -1444,6 +1445,7 @@ impl fmt::Display for ApplyError {
             ),
             Self::Preflight(error) => error.fmt(formatter),
             Self::CopyPreflight(error) => error.fmt(formatter),
+            Self::DirectoryLinkPreflight(error) => error.fmt(formatter),
             Self::ResourceExecution(error) => error.fmt(formatter),
             Self::SliceSixRequiresSingleReplaceAction { action_kinds } => write!(
                 formatter,
@@ -1477,6 +1479,7 @@ impl std::error::Error for ApplyError {
             Self::InitialInspection(error) => Some(error),
             Self::Preflight(error) => Some(error),
             Self::CopyPreflight(error) => Some(error),
+            Self::DirectoryLinkPreflight(error) => Some(error),
             Self::ResourceExecution(error) => Some(error),
             Self::ReplacePreflight(error) => Some(error),
             Self::RelocatePreflight(error) => Some(error),

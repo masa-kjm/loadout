@@ -111,7 +111,7 @@ If it cannot prove that preservation for the input document, it rejects without 
 
 ## Authoring Publication Protocol
 
-The write commands are outside Desired/Known/Actual and do not acquire the apply lock, write state, modify a store, inspect or modify a resource target, or adopt ownership.
+The write commands are outside Desired/Known/Actual and do not acquire the apply lock, write state, modify a store, inspect or modify a resource target, or adopt ownership. Permanent task-observe approval follows the [runtime configuration restoration rules](configuration.md#runtime-configuration).
 
 Before publication, Loadout must:
 

@@ -861,14 +861,6 @@ pub(crate) fn execute_locked_mixed_plan(
                 task_records.insert(action_id.clone(), record);
             }
             _ => {
-                crate::application::dispatch::preflight(
-                    &link_executor,
-                    &copy_executor,
-                    &directory_executor,
-                    action,
-                    resolved,
-                )
-                .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
                 file_actions.push((action_id.clone(), (*action).clone()));
             }
         }
@@ -885,6 +877,18 @@ pub(crate) fn execute_locked_mixed_plan(
             &mut |id, source, result| (reporter.borrow_mut())(id, source, result),
         )
         .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+    for action in plan.resource_actions() {
+        if !matches!(action, PlannedResourceAction::Task(_)) {
+            crate::application::dispatch::preflight(
+                &link_executor,
+                &copy_executor,
+                &directory_executor,
+                action,
+                resolved,
+            )
+            .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+        }
+    }
     let files = backend
         .locked_mut()
         .build_file_records(&file_actions)

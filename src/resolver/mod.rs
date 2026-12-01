@@ -149,7 +149,7 @@ pub(crate) fn discovered_roots(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
 ) -> Result<Vec<ProfileId>, ResolverError> {
-    let profiles = discover_profiles(context, environment)?;
+    let profiles = discover_profiles_impl(context, environment, true)?;
     resolve_stores(context, environment)?;
     Ok(profiles
         .into_iter()
@@ -754,8 +754,7 @@ fn resolve_for_apply_impl(
     })
 }
 
-/// Resolves task declarations for internal task-contract tests while the CLI entrance remains closed.
-#[allow(dead_code)]
+/// Resolves a selected root and verifies its file and task sources without executing resources.
 pub(crate) fn resolve_with_tasks(
     context: &ResolverContext,
     environment: &EnvironmentConfig,

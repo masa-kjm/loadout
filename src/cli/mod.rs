@@ -2126,6 +2126,255 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn failed_permanent_approval_sync_is_reported_and_does_not_authorize_later_observe() {
+        assert_failed_permanent_approval(
+            crate::authoring::config_use::fail_next_approval_sync_for_test,
+            "injected approval sync EIO",
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_publication_marker_removal_restores_previous_runtime_before_retry() {
+        for (attempts, marker_remains) in [(1, false), (2, true)] {
+            assert_failed_permanent_approval(
+                || crate::filesystem::runtime::fail_marker_removals_for_test(attempts),
+                "finish runtime publication",
+                marker_remains,
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn permanent_approval_fixture() -> (Fixture, MachinePaths, DeclarationRequest, PathBuf) {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.root.join("profiles/base.yaml"),
+            r#"schema_version: 7
+id: base
+resources:
+  job:
+    type: task
+    properties:
+      observe:
+        run: { process: { executable: /bin/sh, arguments: [-c, "printf observed > observed; exit 1"] } }
+        working_directory: ~/
+      apply:
+        run: { process: { executable: /bin/true, arguments: [] } }
+        working_directory: ~/
+      persistent: true
+"#,
+        )
+        .unwrap();
+        let machine = fixture.machine();
+        let runtime = machine.runtime_directory.as_path().join("loadout.yaml");
+        fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        let original =
+            "# preserve the previous selection\nschema_version: 1\nconfig_path: old.yaml\n";
+        fs::write(&runtime, original).unwrap();
+        let request = DeclarationRequest {
+            context: machine
+                .select(Some(fixture.root.join("config.yaml").as_os_str()))
+                .unwrap(),
+            root: None,
+        };
+        (fixture, machine, request, runtime)
+    }
+
+    #[cfg(unix)]
+    fn assert_failed_permanent_approval(
+        inject_fault: impl FnOnce(),
+        expected_error: &str,
+        marker_remains: bool,
+    ) {
+        let (fixture, machine, request, runtime) = permanent_approval_fixture();
+        let original = fs::read(&runtime).unwrap();
+        inject_fault();
+        let (code, err) = attempt_permanent_approval(&machine, &request);
+        assert_eq!(code, 1);
+        assert!(err.contains(expected_error), "{err}");
+        assert_eq!(fs::read(&runtime).unwrap(), original);
+        let marker = runtime.with_file_name(".loadout-runtime-publication");
+        let pending = runtime.with_file_name(".loadout-runtime-publication-pending");
+        assert_eq!(marker.exists(), marker_remains);
+        assert_eq!(pending.exists(), marker_remains);
+        if marker_remains {
+            assert_eq!(
+                crate::filesystem::runtime::read(&runtime)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            fs::remove_file(marker).unwrap();
+            fs::remove_file(pending).unwrap();
+        }
+        assert_eq!(fs::read_dir(runtime.parent().unwrap()).unwrap().count(), 1);
+        assert!(!fixture.root.join("home/observed").exists());
+        assert!(!fixture.root.join("state").exists());
+
+        let mut out = Vec::new();
+        assert_eq!(
+            run_task_plan(
+                &request,
+                &machine,
+                false,
+                false,
+                &mut io::empty(),
+                false,
+                &mut out,
+                &mut Vec::new()
+            )
+            .unwrap(),
+            2
+        );
+        assert!(String::from_utf8(out).unwrap().contains("Unobserved"));
+        assert!(!fixture.root.join("home/observed").exists());
+    }
+
+    #[cfg(unix)]
+    fn attempt_permanent_approval(
+        machine: &MachinePaths,
+        request: &DeclarationRequest,
+    ) -> (u8, String) {
+        let mut err = Vec::new();
+        let code = run_task_plan(
+            request,
+            machine,
+            false,
+            false,
+            &mut io::Cursor::new(b"always\n"),
+            true,
+            &mut Vec::new(),
+            &mut err,
+        )
+        .unwrap();
+        (code, String::from_utf8(err).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_final_marker_sync_never_authorizes_concurrent_or_later_plans() {
+        for has_original in [false, true] {
+            let (fixture, machine, request, runtime) = permanent_approval_fixture();
+            let original = has_original.then(|| fs::read(&runtime).unwrap());
+            if !has_original {
+                fs::remove_file(&runtime).unwrap();
+            }
+            let competing_machine = fixture.machine();
+            let competing_request = DeclarationRequest {
+                context: request.context.clone(),
+                root: None,
+            };
+            let pending_runtime = runtime.clone();
+            crate::authoring::config_use::fail_next_marker_sync_for_test(move || {
+                let marker = pending_runtime.with_file_name(".loadout-runtime-publication");
+                assert!(!marker.exists());
+                assert!(
+                    pending_runtime
+                        .with_file_name(".loadout-runtime-publication-pending")
+                        .is_file()
+                );
+                assert!(
+                    fs::read_to_string(&pending_runtime)
+                        .unwrap()
+                        .contains("base/job")
+                );
+                assert_eq!(
+                    crate::filesystem::runtime::Publication::begin(&pending_runtime)
+                        .err()
+                        .unwrap()
+                        .kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                let (code, _, err) = std::thread::spawn(move || {
+                    plan_without_approval(&competing_machine, &competing_request)
+                })
+                .join()
+                .unwrap();
+                assert_eq!(code, 1);
+                assert!(err.contains("runtime publication is in progress"), "{err}");
+            });
+            let (code, err) = attempt_permanent_approval(&machine, &request);
+            assert_eq!(code, 1);
+            assert!(
+                err.contains("synchronize runtime publication marker removal"),
+                "{err}"
+            );
+            assert!(!fixture.root.join("home/observed").exists());
+            assert!(!fixture.root.join("state").exists());
+            if let Some(original) = original {
+                assert_eq!(fs::read(&runtime).unwrap(), original);
+            } else {
+                assert!(!runtime.exists());
+            }
+            assert_eq!(
+                fs::read_dir(runtime.parent().unwrap()).unwrap().count(),
+                usize::from(has_original)
+            );
+            let (code, out, _) = plan_without_approval(&machine, &request);
+            assert_eq!(code, 2);
+            assert!(out.contains("Unobserved"), "{out}");
+            assert!(!fixture.root.join("home/observed").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_final_marker_sync_blocks_access_if_restoration_is_unsafe() {
+        let (fixture, machine, request, runtime) = permanent_approval_fixture();
+        let original = fs::read(&runtime).unwrap();
+        let changed_runtime = runtime.clone();
+        let external = "schema_version: 1\nconfig_path: external.yaml\n";
+        crate::authoring::config_use::fail_next_marker_sync_for_test(move || {
+            fs::write(changed_runtime, external).unwrap();
+        });
+        let (code, err) = attempt_permanent_approval(&machine, &request);
+        assert_eq!(code, 1);
+        assert!(err.contains("approval rollback failed"), "{err}");
+        assert_eq!(fs::read_to_string(&runtime).unwrap(), external);
+        let marker = runtime.with_file_name(".loadout-runtime-publication-pending");
+        assert!(marker.is_file());
+        let backup = fs::read_dir(runtime.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path != &runtime && path != &marker)
+            .unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert!(err.contains(backup.to_str().unwrap()), "{err}");
+        let (code, _, err) = plan_without_approval(&machine, &request);
+        assert_eq!(code, 1);
+        assert!(err.contains("runtime publication is in progress"), "{err}");
+        assert!(!fixture.root.join("home/observed").exists());
+    }
+
+    #[cfg(unix)]
+    fn plan_without_approval(
+        machine: &MachinePaths,
+        request: &DeclarationRequest,
+    ) -> (u8, String, String) {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_task_plan(
+            request,
+            machine,
+            false,
+            false,
+            &mut io::empty(),
+            false,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn task_outcome_publication_error_reaches_stderr_without_buffered_output() {
         use crate::state::repository::{
             MigrationPublicationFault, fail_migration_publication_after_for_test,

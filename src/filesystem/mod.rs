@@ -16,6 +16,8 @@ pub(crate) use unix::execution::ExecutionTarget;
 // S6 retains the Windows context while executor integration remains fail-closed.
 pub(crate) use windows::execution::ExecutionTarget;
 
+pub(crate) mod runtime;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

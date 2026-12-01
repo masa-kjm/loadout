@@ -1,12 +1,10 @@
 //! Manual task resolution presentation and confirmation.
 
-use std::fs;
 use std::io::{self, BufRead, Write};
 
 use crate::application::task::{
     TaskObserveError, observe_recorded_task_with, recorded_observe_approval,
 };
-use crate::declaration::runtime_config::RuntimeConfig;
 use crate::inspection::task_approval::{ApprovalChoice, ApprovalSet};
 use crate::loader::MachinePaths;
 use crate::state::task_document::{
@@ -270,24 +268,9 @@ fn error_exit_code(error: &TaskDocumentError) -> u8 {
 }
 
 fn saved_approvals(path: &std::path::Path) -> io::Result<ApprovalSet> {
-    let saved = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            let document = fs::read_to_string(path)?;
-            RuntimeConfig::parse(&document)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-                .approvals()
-                .to_vec()
-        }
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid runtime file",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error),
-    };
-    Ok(ApprovalSet::new(&saved))
+    Ok(ApprovalSet::new(
+        &super::task_observe::read_saved_approvals(path)?,
+    ))
 }
 
 fn authorize_once(
@@ -334,6 +317,7 @@ fn authorize_once(
         prompt,
         "The author must make observe side-effect-free and accurate; Loadout cannot isolate external effects or detect secrets."
     )?;
+    super::task_observe::describe_observation_scope(prompt)?;
     if allow_observe {
         approvals.grant(&[approval], ApprovalChoice::Once);
         return Ok(());

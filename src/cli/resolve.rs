@@ -17,6 +17,7 @@ use crate::state::task_record::{
 };
 
 use super::args::{ResolutionChoice as CliChoice, ResolveCommand};
+use super::render;
 
 pub(super) fn run(
     command: &ResolveCommand,
@@ -34,7 +35,11 @@ pub(super) fn run(
     ) {
         Ok(document) => document,
         Err(error) => {
-            writeln!(err, "invalid resolution target: {error}")?;
+            writeln!(
+                err,
+                "invalid resolution target: {}",
+                render::task_state_error(&error)
+            )?;
             return Ok(error_exit_code(&error));
         }
     };
@@ -119,7 +124,11 @@ pub(super) fn run(
     ) {
         Ok(locked) => locked,
         Err(error) => {
-            writeln!(err, "resolution state changed or cannot be locked: {error}")?;
+            writeln!(
+                err,
+                "resolution state changed or cannot be locked: {}",
+                render::task_state_error(&error)
+            )?;
             return Ok(error_exit_code(&error));
         }
     };

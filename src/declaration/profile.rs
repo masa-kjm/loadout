@@ -28,6 +28,40 @@ pub(crate) struct ProfileDeclaration {
     task_resources: BTreeMap<String, TaskResourceDeclaration>,
 }
 
+#[derive(Debug)]
+pub(crate) enum ProfileParseError {
+    UnsupportedSchema { actual: u32 },
+    Yaml(serde_yaml::Error),
+}
+
+impl std::fmt::Display for ProfileParseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedSchema { actual } => write!(
+                formatter,
+                "unsupported schema_version {actual}; expected {}",
+                crate::schema_generation::CURRENT_MANAGED_GENERATION
+            ),
+            Self::Yaml(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for ProfileParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Yaml(error) => Some(error),
+            Self::UnsupportedSchema { .. } => None,
+        }
+    }
+}
+
+impl From<serde_yaml::Error> for ProfileParseError {
+    fn from(error: serde_yaml::Error) -> Self {
+        Self::Yaml(error)
+    }
+}
+
 fn deserialize_optional_stages<'de, D>(
     deserializer: D,
 ) -> Result<Option<BTreeMap<String, StageDeclaration>>, D::Error>
@@ -44,8 +78,16 @@ where
 }
 
 impl ProfileDeclaration {
-    pub(crate) fn parse(yaml: &str) -> Result<Self, serde_yaml::Error> {
+    pub(crate) fn parse(yaml: &str) -> Result<Self, ProfileParseError> {
         let mut value: Value = serde_yaml::from_str(yaml)?;
+        if let Some(actual) = value
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .and_then(|version| u32::try_from(version).ok())
+            && actual != crate::schema_generation::CURRENT_MANAGED_GENERATION
+        {
+            return Err(ProfileParseError::UnsupportedSchema { actual });
+        }
         let mut task_resources = BTreeMap::new();
         if let Some(resources) = value
             .as_mapping_mut()

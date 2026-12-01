@@ -4,6 +4,7 @@ use crate::application::queries::{
     StatusActual, StatusDesired, StatusRelationship, StatusReport, StatusUnavailable,
     TaskInspectionReport, ValidationReport,
 };
+use crate::declaration::profile::ProfileParseError;
 use crate::domain::task::TaskActual;
 use crate::domain::{
     actual::{ActualResource, CopyTargetObservation, TargetObservation},
@@ -11,7 +12,10 @@ use crate::domain::{
     diagnostic::{Diagnostic, OrderingBlockReason},
     plan::{ActionKind, ActionReason, Plan},
 };
+use crate::resolver::ResolverError;
 use crate::state::operation::ActionStatus;
+use crate::state::repository::{StateDecodeError, StateRepositoryError};
+use crate::state::task_document::TaskDocumentError;
 use std::{
     io::{self, Write},
     path::Path,
@@ -235,7 +239,7 @@ pub(super) fn validation(
         match result {
             Ok(()) => writeln!(out, "valid profile: {profile}")?,
             Err(error) => {
-                writeln!(err, "invalid profile {profile}: {error}")?;
+                writeln!(err, "invalid profile {profile}: {}", resolver_error(error))?;
                 code = if code == 1 || super::resolver_exit_code(error) == 1 {
                     1
                 } else {
@@ -922,9 +926,9 @@ pub(super) fn query_error(error: &QueryError) -> String {
             format!("cannot read configuration {path}: {source}")
         }
         QueryError::Configuration(error) => format!("invalid environment configuration: {error}"),
-        QueryError::Resolution(error) => error.to_string(),
-        QueryError::State(error) => error.to_string(),
-        QueryError::TaskState(error) => error.to_string(),
+        QueryError::Resolution(error) => resolver_error(error),
+        QueryError::State(error) => state_error(error),
+        QueryError::TaskState(error) => task_state_error(error),
         QueryError::TaskRequest(error) => error.to_string(),
         QueryError::TaskOperationActive(operation_id) => {
             format!("task operation {operation_id} needs recovery or manual resolution")
@@ -934,6 +938,43 @@ pub(super) fn query_error(error: &QueryError) -> String {
             format!("directory-link planning is not implemented for {resource_id}")
         }
         QueryError::ConfigField(field) => format!("unsupported configuration field: {field}"),
+    }
+}
+
+fn resolver_error(error: &ResolverError) -> String {
+    match error {
+        ResolverError::InvalidProfileSchema {
+            source: ProfileParseError::UnsupportedSchema { actual },
+            ..
+        } => schema_error(error, *actual),
+        _ => error.to_string(),
+    }
+}
+
+pub(super) fn state_error(error: &StateRepositoryError) -> String {
+    match error {
+        StateRepositoryError::InvalidState {
+            source: StateDecodeError::UnsupportedSchemaVersion { actual },
+            ..
+        } => schema_error(error, *actual),
+        _ => error.to_string(),
+    }
+}
+
+pub(super) fn task_state_error(error: &TaskDocumentError) -> String {
+    match error {
+        TaskDocumentError::UnsupportedSchema { actual } => schema_error(error, *actual),
+        _ => error.to_string(),
+    }
+}
+
+fn schema_error(error: &impl std::fmt::Display, actual: u32) -> String {
+    if matches!(actual, 3..=6) {
+        format!(
+            "{error}\nTo check migration, run loadout migrate --config <config-path> with the path to your environment configuration."
+        )
+    } else {
+        error.to_string()
     }
 }
 

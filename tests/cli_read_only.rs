@@ -503,9 +503,12 @@ fn plan_conflict_and_runtime_state_error_have_distinct_exit_status() {
         2,
         &["blocked", "conflict", "base/item", "target", "other_entry"],
     );
-    for state in [
-        "invalid",
-        "{\"schema_version\":1,\"resources\":{},\"active_operation\":null}",
+    for (state, exit_code) in [
+        ("invalid", 1),
+        (
+            "{\"schema_version\":1,\"resources\":{},\"active_operation\":null}",
+            2,
+        ),
     ] {
         f.write("state/loadout/state.json", state);
         for command in ["plan", "diff"] {
@@ -516,13 +519,90 @@ fn plan_conflict_and_runtime_state_error_have_distinct_exit_status() {
             };
             let result = f.run(&args);
             assert!(!text(&result).contains("conflict"));
-            expect(result, 1, &["state"]);
+            expect(result, exit_code, &["state"]);
         }
         expect(
             f.run(&["validate", "--config", "../portable/config.yaml"]),
             0,
             &["base"],
         );
+    }
+}
+
+#[test]
+fn migration_hint_is_limited_to_supported_legacy_profile_versions() {
+    let f = Fixture::new();
+    let hint = "loadout migrate --config <config-path>";
+    for (version, has_hint) in [
+        ("3", true),
+        ("6", true),
+        ("1", false),
+        ("99", false),
+        ("'6'", false),
+    ] {
+        f.write(
+            "portable/profiles/base.yaml",
+            &format!("schema_version: {version}\nid: base\nresources: {{}}\n"),
+        );
+        for command in ["validate", "status", "apply"] {
+            let output = f.run(&[command, "--config", "../portable/config.yaml"]);
+            let report = text(&output);
+            assert_eq!(report.contains(hint), has_hint, "{report}");
+            expect(output, 2, &["invalid profile schema"]);
+        }
+    }
+
+    f.write("portable/config.yaml", "schema_version: 6\n");
+    let output = f.run(&["validate", "--config", "../portable/config.yaml"]);
+    assert!(!text(&output).contains(hint));
+    expect(output, 2, &["invalid environment configuration"]);
+}
+
+#[test]
+fn migration_hint_identifies_legacy_state_before_decoding_the_body() {
+    let f = Fixture::new();
+    let hint = "loadout migrate --config <config-path>";
+    for (version, has_hint) in [("6", true), ("99", false)] {
+        f.write(
+            "state/loadout/state.json",
+            &format!(
+                r#"{{"schema_version":{version},"resources":{{}},"applied_lifecycle_topology":{{"current":[],"historical":[]}},"active_operation":null}}"#
+            ),
+        );
+        for args in [
+            &["plan", "--config", "../portable/config.yaml"][..],
+            &["apply", "--config", "../portable/config.yaml", "--yes"],
+            &["diff"],
+            &["resolve", "test-op", "test-action"],
+        ] {
+            let output = f.run(args);
+            let report = text(&output);
+            assert_eq!(report.contains(hint), has_hint, "{report}");
+            assert!(!report.contains("manual_resolutions"), "{report}");
+            expect(output, 2, &["unsupported"]);
+        }
+    }
+}
+
+#[test]
+fn migration_hint_requires_a_named_state_schema_version() {
+    let f = Fixture::new();
+    for state in [
+        "[6]",
+        r#"[6,{},{"current":[],"historical":[]},null,[]]"#,
+        r#"{"nested":{"schema_version":6}}"#,
+        r#"{"schema_version":"6"}"#,
+    ] {
+        f.write("state/loadout/state.json", state);
+        for (args, exit_code) in [
+            (&["diff"][..], 1),
+            (&["resolve", "test-op", "test-action"], 2),
+        ] {
+            let output = f.run(args);
+            let report = text(&output);
+            assert!(!report.contains("loadout migrate"), "{state}: {report}");
+            expect(output, exit_code, &[]);
+        }
     }
 }
 
@@ -2175,7 +2255,7 @@ fn copy_schema_rejection_precedes_target_observation_or_lifecycle_mutation() {
     );
     expect(
         state_fixture.run(&["plan", "--config", "../portable/config.yaml"]),
-        1,
+        2,
         &["state"],
     );
     assert!(fs::symlink_metadata(state_fixture.path("home/.copy-target")).is_err());

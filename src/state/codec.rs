@@ -34,6 +34,18 @@ use crate::state::operation::{
 };
 use crate::state::repository::{CommitError, PersistedState};
 
+pub(super) fn decode_schema_version(bytes: &[u8]) -> Result<u32, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct SchemaHeader {
+        schema_version: u32,
+    }
+
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(serde::de::Error::custom("state must be a JSON object"));
+    }
+    serde_json::from_slice::<SchemaHeader>(bytes).map(|header| header.schema_version)
+}
+
 /// A strict on-disk representation of `state.json`.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

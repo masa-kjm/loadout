@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 
 use crate::declaration::environment_config::EnvironmentConfig;
 use crate::declaration::profile::{
-    FileKind, FileOperation, ParameterValue, ProfileDeclaration, ValueOrReference, parse_kind,
-    parse_operation,
+    FileKind, FileOperation, ParameterValue, ProfileDeclaration, ProfileParseError,
+    ValueOrReference, parse_kind, parse_operation,
 };
 use crate::domain::desired::{
     ResolvedDesired, ResolvedDesiredError, ResolvedOrchestration, ResolvedResource,
@@ -2139,7 +2139,7 @@ pub(crate) enum ResolverError {
     },
     InvalidProfileSchema {
         path: PathBuf,
-        source: serde_yaml::Error,
+        source: ProfileParseError,
     },
     TaskNotEnabled {
         path: PathBuf,

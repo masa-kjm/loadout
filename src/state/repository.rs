@@ -12,8 +12,9 @@ use crate::domain::hashes::{CanonicalHashError, DesiredHash};
 use crate::domain::known::{KnownFileLink, KnownState, KnownStateError};
 use crate::domain::paths::ResolvedPath;
 use crate::domain::plan::{ActionKind, PlannedAction, PlannedActionGraph, PlannedResourceAction};
+use crate::schema_generation::CURRENT_MANAGED_GENERATION;
 pub(crate) use crate::state::codec::StateDecodeError;
-use crate::state::codec::StateDocument;
+use crate::state::codec::{StateDocument, decode_schema_version};
 use crate::state::operation::{
     ActionId, ActionStatus, OperationId, OperationRecord, OperationRecordError, RecordedAction,
     RecordedKnownStateUpdate, SkipReason,
@@ -1544,6 +1545,17 @@ fn read_state_file(path: &Path) -> Result<PersistedState, StateRepositoryError> 
             source,
         }
     })?;
+    let actual =
+        decode_schema_version(&bytes).map_err(|source| StateRepositoryError::InvalidStateJson {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if actual != CURRENT_MANAGED_GENERATION {
+        return Err(StateRepositoryError::InvalidState {
+            path: path.to_path_buf(),
+            source: StateDecodeError::UnsupportedSchemaVersion { actual },
+        });
+    }
     let document = serde_json::from_slice::<StateDocument>(&bytes).map_err(|source| {
         StateRepositoryError::InvalidStateJson {
             path: path.to_path_buf(),

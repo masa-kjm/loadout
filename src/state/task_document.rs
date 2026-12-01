@@ -13,9 +13,10 @@ use crate::domain::known::{
     TopologyBarrierReplacement, TopologyDelta,
 };
 use crate::domain::plan::{ActionKind, ActionRole, PlannedActionGraph, PlannedResourceAction};
+use crate::schema_generation::CURRENT_MANAGED_GENERATION;
 use crate::state::codec::{
     PersistedKnownResource, PersistedOperationGraph, PersistedRecordedAction, PersistedTopology,
-    PersistedTopologyDelta, delta_to_persisted, persisted_to_delta,
+    PersistedTopologyDelta, decode_schema_version, delta_to_persisted, persisted_to_delta,
 };
 use crate::state::operation::{
     ActionId, ActionStatus, OperationId, OperationRecord, RecordedAction, RecordedKnownStateUpdate,
@@ -47,18 +48,11 @@ pub(crate) struct TaskStateDocument {
     manual_resolutions: Vec<ManualResolutionRecord>,
 }
 
-#[derive(Deserialize)]
-struct TaskSchemaHeader {
-    schema_version: u32,
-}
-
 fn check_task_schema(bytes: &[u8]) -> Result<(), TaskDocumentError> {
-    let header: TaskSchemaHeader = serde_json::from_slice(bytes)
+    let actual = decode_schema_version(bytes)
         .map_err(|error| TaskDocumentError::Decode(error.to_string()))?;
-    if header.schema_version != 7 {
-        return Err(TaskDocumentError::UnsupportedSchema {
-            actual: header.schema_version,
-        });
+    if actual != CURRENT_MANAGED_GENERATION {
+        return Err(TaskDocumentError::UnsupportedSchema { actual });
     }
     crate::strict_json::reject_duplicate_keys(bytes)
         .map_err(|error| TaskDocumentError::Decode(error.to_string()))?;

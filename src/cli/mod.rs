@@ -812,19 +812,34 @@ fn load_error(err: &mut impl Write, error: LoadError) -> io::Result<u8> {
 
 fn query_exit_code(error: &QueryError) -> u8 {
     match error {
-        QueryError::ConfigurationRead { .. } | QueryError::State(_) | QueryError::Inspection(_) => {
-            1
-        }
-        QueryError::TaskState(
-            crate::state::task_document::TaskDocumentError::UnsupportedSchema { .. },
-        ) => 2,
-        QueryError::TaskState(_) => 1,
+        QueryError::ConfigurationRead { .. } | QueryError::Inspection(_) => 1,
+        QueryError::State(error) => state_exit_code(error),
+        QueryError::TaskState(error) => task_state_exit_code(error),
         QueryError::Resolution(error) => resolver_exit_code(error),
         QueryError::Configuration(_)
         | QueryError::ConfigField(_)
         | QueryError::TaskRequest(_)
         | QueryError::TaskOperationActive(_) => 2,
         QueryError::DirectoryLinkPlanningNotImplemented { .. } => 2,
+    }
+}
+
+fn state_exit_code(error: &crate::state::repository::StateRepositoryError) -> u8 {
+    use crate::state::repository::{StateDecodeError, StateRepositoryError};
+    match error {
+        StateRepositoryError::InvalidState {
+            source: StateDecodeError::UnsupportedSchemaVersion { .. },
+            ..
+        } => 2,
+        _ => 1,
+    }
+}
+
+fn task_state_exit_code(error: &crate::state::task_document::TaskDocumentError) -> u8 {
+    use crate::state::task_document::TaskDocumentError;
+    match error {
+        TaskDocumentError::UnsupportedSchema { .. } => 2,
+        _ => 1,
     }
 }
 
@@ -2599,9 +2614,12 @@ resources:
         fs::create_dir(fixture.root.join("state")).unwrap();
         let _read_only = test_support::forbid_mutation();
         let _no_targets = test_support::forbid_target_inspection();
-        for state in [
-            "corrupt",
-            "{\"schema_version\":9,\"resources\":{},\"active_operation\":null}",
+        for (state, exit_code) in [
+            ("corrupt", 1),
+            (
+                "{\"schema_version\":9,\"resources\":{},\"active_operation\":null}",
+                2,
+            ),
         ] {
             fs::write(fixture.root.join("state/state.json"), state).unwrap();
             for command in [
@@ -2627,7 +2645,7 @@ resources:
                         &mut Vec::new()
                     )
                     .unwrap(),
-                    1
+                    exit_code
                 );
             }
         }

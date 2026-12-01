@@ -134,6 +134,9 @@ fn failure_exit_code(failure: &ApplyFailure) -> u8 {
     }
     match (&failure.stage, &failure.cause) {
         (_, ApplyFailureCause::Input(error)) => super::query_exit_code(error),
+        (ApplyStage::LockAndState, ApplyFailureCause::Lifecycle(ApplyError::State(error))) => {
+            super::state_exit_code(error)
+        }
         (ApplyStage::Recovery, ApplyFailureCause::Lifecycle(ApplyError::RecoveryRequired)) => 2,
         (ApplyStage::Preflight, _) => 2,
         _ => 1,
@@ -143,6 +146,7 @@ fn failure_exit_code(failure: &ApplyFailure) -> u8 {
 fn failure_output(err: &mut impl Write, failure: &ApplyFailure) -> io::Result<()> {
     let cause = match &failure.cause {
         ApplyFailureCause::Input(error) => render::query_error(error),
+        ApplyFailureCause::Lifecycle(ApplyError::State(error)) => render::state_error(error),
         ApplyFailureCause::Lifecycle(error) => error.to_string(),
     };
     writeln!(err, "apply failed during {:?}: {cause}", failure.stage)?;
@@ -483,8 +487,12 @@ fn render_task_preparation_error(
         }
         TaskApplyPreparationError::Query(error) => super::render_result(Err(error), err),
         TaskApplyPreparationError::Lock(error) => {
-            writeln!(err, "apply could not acquire state lock: {error}")?;
-            Ok(1)
+            writeln!(
+                err,
+                "apply could not acquire state lock: {}",
+                render::task_state_error(&error)
+            )?;
+            Ok(super::task_state_exit_code(&error))
         }
         TaskApplyPreparationError::Recovery(error) => {
             writeln!(err, "prior operation recovery failed: {error:?}")?;

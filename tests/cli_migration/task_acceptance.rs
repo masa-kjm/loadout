@@ -149,6 +149,96 @@ fn configuration_commands_accept_task_profiles_without_running_them() {
 }
 
 #[test]
+fn mixed_resource_lists_report_task_and_file_facts_without_observation() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    fs::create_dir(fixture.root.join("store")).unwrap();
+    fs::write(fixture.root.join("store/source"), b"source bytes").unwrap();
+    fs::write(
+        fixture.root.join("portable/config.yaml"),
+        "schema_version: 2\ndefault_profile: base\nprofile_discovery: {paths: [profiles]}\nstores: {files: {type: local, properties: {path: ../store}}}\n",
+    )
+    .unwrap();
+    let mut job = task(
+        &fixture,
+        (
+            "printf observed >> observed; test -f effect",
+            &["write", "observed", "observed", "exists", "effect"],
+        ),
+        (
+            "printf done > effect",
+            &["write", "effect", "done", "exit", "0"],
+        ),
+    );
+    job["properties"]["effect_key"] = json!("list-test");
+    profile(
+        &fixture,
+        json!({
+            "a-job": job,
+            "z-copy": {
+                "type": "file",
+                "properties": {
+                    "kind": "file", "operation": "copy",
+                    "source": {"store": "files", "path": "source"}, "target": "~/copied",
+                },
+            },
+        }),
+    );
+
+    let list = |args: &[&str], view: &str| {
+        let before = fixture.snapshot();
+        let implicit = fixture.run(args);
+        let explicit = fixture.run(&[args, &["--format", "text"]].concat());
+        assert_eq!(implicit.status.code(), Some(0), "{}", text(&implicit));
+        assert_eq!(explicit.status.code(), Some(0), "{}", text(&explicit));
+        assert_eq!(implicit.stdout, explicit.stdout);
+        assert!(implicit.stderr.is_empty());
+        assert!(explicit.stderr.is_empty());
+        let lines = std::str::from_utf8(&implicit.stdout).unwrap();
+        assert!(
+            lines.find("base/a-job: task").unwrap() < lines.find("base/z-copy: file copy").unwrap()
+        );
+
+        let output = fixture.run(&[args, &["--format", "json"]].concat());
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["format_version"], 1);
+        assert_eq!(report["view"], view);
+        let resources = report["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 2);
+        assert_eq!(resources[1]["resource_id"], "base/z-copy");
+        assert_eq!(resources[1]["kind"], "file_copy");
+        assert_eq!(fixture.snapshot(), before);
+        resources[0].clone()
+    };
+
+    let desired = list(&["resource", "list", "--config", CONFIG], "desired");
+    let hash = desired["definition_hash"].as_str().unwrap();
+    assert_eq!(
+        desired,
+        json!({
+            "resource_id": "base/a-job", "kind": "task", "definition_hash": hash,
+            "effect_key": "list-test", "phase": null, "depends_on": [],
+        }),
+    );
+    assert!(!fixture.root.join("home/observed").exists());
+
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+    let state: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join(STATE)).unwrap()).unwrap();
+    assert_eq!(state["resources"]["base/a-job"]["definition_hash"], hash);
+    let known = list(&["resource", "list", "--known"], "known");
+    assert_eq!(
+        known,
+        json!({
+            "resource_id": "base/a-job", "kind": "task", "definition_hash": hash,
+            "effect_key": "list-test", "origin": "execution",
+        }),
+    );
+}
+
+#[test]
 fn native_task_process_bounds_output_and_publishes_verified_known() {
     let fixture = Fixture::new();
     fixture.state(7);

@@ -1,3 +1,6 @@
+mod json;
+
+use super::args::OutputFormat;
 use crate::application::queries::{
     ConfigurationReport, ConfigurationValue, DesiredResourcesReport, DiffReport,
     KnownResourcesReport, PlanReport, ProfileListReport, ProfileShowReport, QueryError,
@@ -10,17 +13,21 @@ use crate::domain::{
     actual::{ActualResource, CopyTargetObservation, TargetObservation},
     desired::ResolvedResourceOrchestration,
     diagnostic::{Diagnostic, OrderingBlockReason},
+    known::KnownResource,
     plan::{ActionKind, ActionReason, Plan},
 };
 use crate::resolver::ResolverError;
 use crate::state::operation::ActionStatus;
 use crate::state::repository::{StateDecodeError, StateRepositoryError};
 use crate::state::task_document::TaskDocumentError;
+use crate::state::task_record::TaskKnownMember;
 use std::{
     collections::BTreeMap,
     io::{self, Write},
     path::Path,
 };
+
+const LOCAL_STORE_KIND: &str = "local";
 
 pub(super) struct MigrationRenderDocument {
     pub(super) path: String,
@@ -294,7 +301,14 @@ pub(super) fn diff(out: &mut impl Write, report: &DiffReport) -> io::Result<u8> 
     Ok(0)
 }
 
-pub(super) fn profile_list(out: &mut impl Write, report: &ProfileListReport) -> io::Result<()> {
+pub(super) fn profile_list(
+    out: &mut impl Write,
+    report: &ProfileListReport,
+    format: OutputFormat,
+) -> io::Result<()> {
+    if format == OutputFormat::Json {
+        return json::profile_list(out, report);
+    }
     writeln!(out, "Profiles: {}", report.profiles.len())?;
     for profile in &report.profiles {
         writeln!(out, "{}", profile.id())?;
@@ -335,7 +349,11 @@ pub(super) fn profile_show(out: &mut impl Write, report: &ProfileShowReport) -> 
 pub(super) fn desired_resources(
     out: &mut impl Write,
     report: &DesiredResourcesReport,
+    format: OutputFormat,
 ) -> io::Result<()> {
+    if format == OutputFormat::Json {
+        return json::desired_resources(out, report);
+    }
     writeln!(
         out,
         "Desired resources for {}: {}",
@@ -397,20 +415,49 @@ pub(super) fn render_orchestration(
     Ok(())
 }
 
+enum KnownListEntry<'a> {
+    File(&'a KnownResource),
+    Task {
+        id: &'a str,
+        task: &'a TaskKnownMember,
+    },
+}
+
+impl<'a> KnownListEntry<'a> {
+    fn resource_id(&self) -> &'a str {
+        match self {
+            Self::File(resource) => resource.resource_id().as_str(),
+            Self::Task { id, .. } => id,
+        }
+    }
+}
+
 pub(super) fn known_resources(
     out: &mut impl Write,
     report: &KnownResourcesReport,
+    format: OutputFormat,
 ) -> io::Result<()> {
-    writeln!(
-        out,
-        "Known resources: {}",
-        report.resources.len() + report.tasks.len()
-    )?;
-    for resource in &report.resources {
-        render_known_resource(out, resource)?;
+    let mut entries = report
+        .resources
+        .iter()
+        .map(KnownListEntry::File)
+        .chain(
+            report
+                .tasks
+                .iter()
+                .map(|(id, task)| KnownListEntry::Task { id, task }),
+        )
+        .collect::<Vec<_>>();
+    entries.sort_unstable_by_key(KnownListEntry::resource_id);
+    if format == OutputFormat::Json {
+        return json::known_resources(out, &entries);
     }
-    for (id, task) in &report.tasks {
-        known_task(out, id, task)?;
+    writeln!(out, "Known resources: {}", entries.len())?;
+    for entry in entries {
+        match entry {
+            KnownListEntry::File(resource) => render_known_resource(out, resource)?,
+            KnownListEntry::Task { id, task } => known_task(out, id, task)?,
+        }
     }
     Ok(())
 }
@@ -1036,13 +1083,21 @@ pub(super) fn config_path(out: &mut impl Write, path: &Path) -> io::Result<u8> {
     Ok(0)
 }
 
-pub(super) fn config_list(out: &mut impl Write, report: &ConfigurationReport) -> io::Result<u8> {
+pub(super) fn config_list(
+    out: &mut impl Write,
+    report: &ConfigurationReport,
+    format: OutputFormat,
+) -> io::Result<u8> {
+    if format == OutputFormat::Json {
+        return json::config_list(out, report).map(|()| 0);
+    }
     writeln!(out, "configuration: {}", report.configuration_path)?;
     match &report.default_profile {
         Some(profile) => writeln!(out, "default_profile: {profile}")?,
         None => writeln!(out, "default_profile: <unset>")?,
     }
     for (store_id, path) in &report.stores {
+        writeln!(out, "stores.{store_id}.type: {LOCAL_STORE_KIND}")?;
         writeln!(out, "stores.{store_id}.properties.path: {path}")?;
     }
     Ok(0)

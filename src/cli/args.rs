@@ -44,6 +44,24 @@ pub(super) enum Command {
     Resource(ResourceCommand),
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub(super) enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+#[derive(Args)]
+struct FormatArgs {
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        help = "Select the report output format."
+    )]
+    format: OutputFormat,
+}
+
 #[derive(Parser)]
 #[command(
     name = "loadout",
@@ -165,6 +183,14 @@ struct ConfigSelectionArgs {
 }
 
 #[derive(Args)]
+struct ConfigListArgs {
+    #[command(flatten)]
+    selection: ConfigSelectionArgs,
+    #[command(flatten)]
+    output: FormatArgs,
+}
+
+#[derive(Args)]
 struct ConfigPathArgs {
     #[command(flatten)]
     selection: ConfigSelectionArgs,
@@ -232,7 +258,7 @@ struct MigrationArgs {
 
 #[derive(Subcommand)]
 enum ParsedProfileCommand {
-    List(ConfigSelectionArgs),
+    List(ConfigListArgs),
     Show {
         #[command(flatten)]
         selection: ConfigSelectionArgs,
@@ -251,6 +277,8 @@ enum ParsedResourceCommand {
 struct ResourceListArgs {
     #[command(flatten)]
     profile: ProfileArgs,
+    #[command(flatten)]
+    output: FormatArgs,
     #[arg(
         long,
         conflicts_with = "config",
@@ -272,7 +300,7 @@ struct ResourceShowArgs {
 #[derive(Subcommand)]
 enum ParsedConfigCommand {
     Path(ConfigPathArgs),
-    List(ConfigSelectionArgs),
+    List(ConfigListArgs),
     Get {
         #[command(flatten)]
         config: ConfigSelectionArgs,
@@ -305,6 +333,7 @@ pub(super) enum ConfigCommand {
     },
     List {
         config: Option<OsString>,
+        format: OutputFormat,
     },
     Get {
         config: Option<OsString>,
@@ -333,6 +362,7 @@ pub(super) struct MigrationCommand {
 pub(super) enum ProfileCommand {
     List {
         config: Option<OsString>,
+        format: OutputFormat,
     },
     Show {
         config: Option<OsString>,
@@ -345,13 +375,16 @@ pub(super) enum ResourceCommand {
     DesiredList {
         config: Option<OsString>,
         root: Option<String>,
+        format: OutputFormat,
     },
     DesiredShow {
         config: Option<OsString>,
         root: Option<String>,
         resource_id: String,
     },
-    KnownList,
+    KnownList {
+        format: OutputFormat,
+    },
     KnownShow {
         resource_id: String,
     },
@@ -399,7 +432,8 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
                 system: args.system,
             },
             ParsedConfigCommand::List(args) => ConfigCommand::List {
-                config: args.config,
+                config: args.selection.config,
+                format: args.output.format,
             },
             ParsedConfigCommand::Get { config, field } => ConfigCommand::Get {
                 config: config.config,
@@ -442,7 +476,8 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         }),
         ParsedCommand::Profile { command } => Command::Profile(match command {
             ParsedProfileCommand::List(args) => ProfileCommand::List {
-                config: args.config,
+                config: args.selection.config,
+                format: args.output.format,
             },
             ParsedProfileCommand::Show {
                 selection,
@@ -454,7 +489,9 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         }),
         ParsedCommand::Resource { command } => Command::Resource(match command {
             ParsedResourceCommand::List(args) if args.known && args.profile.root.is_none() => {
-                ResourceCommand::KnownList
+                ResourceCommand::KnownList {
+                    format: args.output.format,
+                }
             }
             ParsedResourceCommand::List(args) if args.known => {
                 return Err(Error::raw(
@@ -465,6 +502,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             ParsedResourceCommand::List(args) => ResourceCommand::DesiredList {
                 config: args.profile.config,
                 root: args.profile.root,
+                format: args.output.format,
             },
             ParsedResourceCommand::Show(args) if args.known && args.ids.len() == 1 => {
                 ResourceCommand::KnownShow {
@@ -521,14 +559,14 @@ impl Command {
             | Self::Status { config, .. } => config.as_ref(),
             Self::Config(command) => command.config(),
             Self::Migrate(command) => Some(&command.config),
-            Self::Profile(ProfileCommand::List { config })
+            Self::Profile(ProfileCommand::List { config, .. })
             | Self::Profile(ProfileCommand::Show { config, .. }) => config.as_ref(),
             Self::Resource(ResourceCommand::DesiredList { config, .. })
             | Self::Resource(ResourceCommand::DesiredShow { config, .. }) => config.as_ref(),
             Self::Init { .. }
             | Self::Resolve(_)
             | Self::Diff { .. }
-            | Self::Resource(ResourceCommand::KnownList)
+            | Self::Resource(ResourceCommand::KnownList { .. })
             | Self::Resource(ResourceCommand::KnownShow { .. }) => None,
         }
     }
@@ -537,7 +575,7 @@ impl Command {
 impl ConfigCommand {
     fn config(&self) -> Option<&OsString> {
         match self {
-            Self::Path { config, .. } | Self::List { config } | Self::Get { config, .. } => {
+            Self::Path { config, .. } | Self::List { config, .. } | Self::Get { config, .. } => {
                 config.as_ref()
             }
             Self::Use { .. } => None,

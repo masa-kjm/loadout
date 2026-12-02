@@ -1100,6 +1100,286 @@ fn dangling_runtime_selection_is_an_error_and_does_not_fall_back() {
     );
 }
 
+fn list_json(output: Output) -> Value {
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(output.stderr.is_empty(), "{}", text(&output));
+    assert!(output.stdout.ends_with(b"\n"));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn check_list(fixture: &Fixture, args: &[&str], text_rows: &[&str], expected: Value) {
+    let implicit = fixture.run(args);
+    let explicit = fixture.run(&[args, &["--format", "text"]].concat());
+    assert_eq!(explicit.status.code(), Some(0), "{}", text(&explicit));
+    assert_eq!(implicit.stdout, explicit.stdout);
+    assert_eq!(implicit.stderr, explicit.stderr);
+    assert!(implicit.stderr.is_empty(), "{}", text(&implicit));
+    expect(implicit, 0, text_rows);
+    assert_eq!(
+        list_json(fixture.run(&[args, &["--format", "json"]].concat())),
+        expected,
+    );
+}
+
+#[test]
+fn list_formats_report_all_profiles_file_resources_and_configuration() {
+    let f = Fixture::new();
+    f.profile("work", "work-item", "~/work-target");
+    f.write("store/directory/file", "directory contents");
+    f.write(
+        "portable/profiles/base.yaml",
+        r#"schema_version: 7
+id: base
+stages:
+  managed: {after: []}
+resources:
+  link:
+    type: file
+    stage: managed
+    depends_on: [copy]
+    properties:
+      kind: file
+      operation: link
+      source: {store: files, path: source}
+      target: ~/link
+  directory:
+    type: file
+    properties:
+      kind: directory
+      operation: link
+      source: {store: files, path: directory}
+      target: ~/directory
+  copy:
+    type: file
+    properties:
+      kind: file
+      operation: copy
+      source: {store: files, path: source}
+      target: ~/copy
+"#,
+    );
+    let path = |name| json!({"display": f.path(name).display().to_string()});
+    let config = "../portable/config.yaml";
+    let copy_fingerprint = format!("sha256:{:x}", Sha256::digest(b"content\n"));
+    let mut copy = json!({
+        "resource_id": "base/copy", "kind": "file_copy",
+        "source_path": path("store/source"), "target_path": path("home/copy"),
+        "content_fingerprint": copy_fingerprint,
+    });
+    let directory = json!({
+        "resource_id": "base/directory", "kind": "directory_link",
+        "source_path": path("store/directory"), "target_path": path("home/directory"),
+        "link_target": path("store/directory"),
+    });
+    let link = json!({
+        "resource_id": "base/link", "kind": "file_link",
+        "source_path": path("store/source"), "target_path": path("home/link"),
+        "link_target": path("store/source"),
+    });
+    let with_orchestration = |mut row: Value, phase, depends_on| {
+        row["phase"] = phase;
+        row["depends_on"] = depends_on;
+        row
+    };
+
+    f.write("state/loadout/state.json", "invalid state");
+    check_list(
+        &f,
+        &["profile", "list", "--config", config],
+        &["Profiles: 2", "base\nwork\n"],
+        json!({
+            "format_version": 1, "view": "declarations",
+            "profiles": [{"profile_id": "base"}, {"profile_id": "work"}],
+        }),
+    );
+    check_list(
+        &f,
+        &["resource", "list", "--config", config],
+        &[
+            "Desired resources for base: 3",
+            "base/copy: file copy",
+            "base/directory: directory link",
+            "base/link: file link",
+        ],
+        json!({
+            "format_version": 1, "view": "desired", "profile_id": "base",
+            "resources": [
+                with_orchestration(copy.clone(), Value::Null, json!([])),
+                with_orchestration(directory.clone(), Value::Null, json!([])),
+                with_orchestration(
+                    link.clone(),
+                    json!({"phase_id": "stage/base/managed", "source": "profile=base; include_path=base; resource=link; field=stage"}),
+                    json!([{"resource_id": "base/copy", "source": "profile=base; include_path=base; resource=link; field=depends_on"}]),
+                ),
+            ],
+        }),
+    );
+
+    for default in [Some("base"), None] {
+        f.environment(default);
+        let display = default.unwrap_or("<unset>");
+        check_list(
+            &f,
+            &["config", "list", "--config", config],
+            &[
+                &format!(
+                    "configuration: {}",
+                    f.path("portable/config.yaml").display()
+                ),
+                &format!("default_profile: {display}"),
+                "stores.files.type: local",
+                &format!(
+                    "stores.files.properties.path: {}",
+                    f.path("store").display()
+                ),
+            ],
+            json!({
+                "format_version": 1, "view": "configuration",
+                "configuration_path": path("portable/config.yaml"), "default_profile": default,
+                "stores": [{"store_id": "files", "kind": "local", "path": path("store")}],
+            }),
+        );
+    }
+
+    f.state(
+        json!({
+            "base/link": f.known("link"), "base/copy": f.known_copy("copy", b"previous"),
+            "base/directory": f.known_directory_link("store/directory", "directory"),
+        }),
+        Value::Null,
+    );
+    f.write("portable/config.yaml", "invalid configuration");
+    copy["content_fingerprint"] = json!(format!("sha256:{:x}", Sha256::digest(b"previous")));
+    check_list(
+        &f,
+        &["resource", "list", "--known"],
+        &[
+            "Known resources: 3",
+            "base/copy: file copy",
+            "base/directory: directory link",
+            "base/link: file link",
+        ],
+        json!({"format_version": 1, "view": "known", "resources": [copy, directory, link]}),
+    );
+    f.state(json!({}), Value::Null);
+    check_list(
+        &f,
+        &["resource", "list", "--known"],
+        &["Known resources: 0"],
+        json!({"format_version": 1, "view": "known", "resources": []}),
+    );
+}
+
+#[test]
+fn format_options_are_scoped_and_rejected_before_data_access() {
+    let f = Fixture::new();
+    let unavailable_locations = |args: &[&str]| {
+        let mut command = f.command();
+        command
+            .args(args)
+            .env_remove("HOME")
+            .env_remove("USERPROFILE");
+        child::run(command, &f.root)
+    };
+    let before = f.snapshot();
+
+    for command in [
+        &["profile", "list"][..],
+        &["resource", "list"],
+        &["config", "list"],
+    ] {
+        let help = unavailable_locations(&[command, &["--help"]].concat());
+        expect(help, 0, &["--format", "text", "json"]);
+        let invalid = unavailable_locations(&[command, &["--format", "yaml"]].concat());
+        assert!(invalid.stdout.is_empty(), "{}", text(&invalid));
+        expect(invalid, 2, &["invalid value", "yaml", "--format"]);
+    }
+    let known = unavailable_locations(&["resource", "list", "--known", "--format", "yaml"]);
+    assert!(known.stdout.is_empty(), "{}", text(&known));
+    expect(known, 2, &["invalid value", "yaml", "--format"]);
+
+    for command in [
+        &["init"][..],
+        &["validate"],
+        &["plan"],
+        &["apply"],
+        &["apply", "--dry-run"],
+        &["status"],
+        &["diff"],
+        &["migrate"],
+        &["resolve"],
+        &["profile", "show"],
+        &["resource", "show"],
+        &["config", "path"],
+        &["config", "get"],
+        &["config", "use"],
+        &["config", "set"],
+    ] {
+        let help = unavailable_locations(&[command, &["--help"]].concat());
+        assert_eq!(help.status.code(), Some(0), "{}", text(&help));
+        assert!(!text(&help).contains("--format"), "{}", text(&help));
+        let rejected = unavailable_locations(&[command, &["--format", "json"]].concat());
+        assert!(rejected.stdout.is_empty(), "{}", text(&rejected));
+        expect(rejected, 2, &["unexpected argument", "--format"]);
+    }
+    for command in ["status", "diff"] {
+        let help = unavailable_locations(&[command, "--help"]);
+        assert!(!text(&help).contains("--verbose"), "{}", text(&help));
+        let rejected = unavailable_locations(&[command, "--verbose"]);
+        assert!(rejected.stdout.is_empty(), "{}", text(&rejected));
+        expect(rejected, 2, &["unexpected argument", "--verbose"]);
+    }
+    assert_eq!(f.snapshot(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn config_list_preserves_a_non_utf8_path_in_text_and_json() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let f = Fixture::new();
+    let configuration = f
+        .path("portable")
+        .join(std::ffi::OsStr::from_bytes(b"config-\xff.yaml"));
+    fs::rename(f.path("portable/config.yaml"), &configuration).unwrap();
+    let before = f.snapshot();
+    let run = |format| {
+        let mut command = f.command();
+        command
+            .args(["config", "list", "--config"])
+            .arg(&configuration);
+        command.args(["--format", format]);
+        child::run(command, &f.root)
+    };
+    let text = run("text");
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    assert!(text.stderr.is_empty(), "{text:?}");
+    let stdout = std::str::from_utf8(&text.stdout).unwrap();
+    let displayed = stdout
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("configuration: ")
+        .unwrap();
+    assert!(displayed.contains('\u{fffd}'), "{displayed}");
+    let json = list_json(run("json"));
+    assert_eq!(json["format_version"], 1);
+    let path = &json["configuration_path"];
+    assert_eq!(path["display"], displayed);
+    assert_eq!(path["native"]["encoding"], "unix_bytes");
+    let hex = path["native"]["hex"].as_str().unwrap();
+    assert!(
+        hex.bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
+    let decoded = (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(decoded, configuration.as_os_str().as_bytes());
+    assert_eq!(f.snapshot(), before);
+}
+
 #[test]
 fn config_read_commands_report_selected_values_without_mutation() {
     let f = Fixture::new();

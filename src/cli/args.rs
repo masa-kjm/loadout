@@ -19,6 +19,7 @@ pub(super) enum Command {
         root: Option<String>,
         allow_observe: bool,
         verbose: bool,
+        format: OutputFormat,
     },
     Apply {
         config: Option<OsString>,
@@ -81,7 +82,7 @@ enum ParsedCommand {
     #[command(about = "Validate declarations without inspecting managed targets.")]
     Validate(ValidateArgs),
     #[command(about = "Show the actions needed to converge a profile.")]
-    Plan(PlanArgs),
+    Plan(FormattedPlanArgs),
     #[command(about = "Converge a profile after safety checks and confirmation.")]
     Apply(ApplyArgs),
     #[command(about = "Inspect the selected Loadout configuration without writing it.")]
@@ -216,6 +217,14 @@ struct PlanArgs {
     profile: ProfileArgs,
     #[arg(long, help = "Show unchanged resources and full plan details.")]
     verbose: bool,
+}
+
+#[derive(Args)]
+struct FormattedPlanArgs {
+    #[command(flatten)]
+    plan: PlanArgs,
+    #[command(flatten)]
+    output: FormatArgs,
 }
 
 #[derive(Args)]
@@ -411,12 +420,21 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             config: args.config,
             root: args.root,
         },
-        ParsedCommand::Plan(args) => Command::Plan {
-            config: args.profile.config,
-            root: args.profile.root,
-            allow_observe: args.profile.allow_observe,
-            verbose: args.verbose,
-        },
+        ParsedCommand::Plan(args) => {
+            if args.plan.verbose && args.output.format == OutputFormat::Json {
+                return Err(Error::raw(
+                    ErrorKind::ArgumentConflict,
+                    "--format json cannot be combined with --verbose",
+                ));
+            }
+            Command::Plan {
+                config: args.plan.profile.config,
+                root: args.plan.profile.root,
+                allow_observe: args.plan.profile.allow_observe,
+                verbose: args.plan.verbose,
+                format: args.output.format,
+            }
+        }
         ParsedCommand::Apply(args) => Command::Apply {
             config: args.plan.profile.config,
             root: args.plan.profile.root,
@@ -649,6 +667,7 @@ mod tests {
                 root: Some("base".into()),
                 allow_observe: false,
                 verbose: false,
+                format: OutputFormat::Text,
             }
         );
         assert_eq!(

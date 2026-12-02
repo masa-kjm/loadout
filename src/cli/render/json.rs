@@ -1,4 +1,8 @@
 mod native_path;
+mod observations;
+mod plan;
+
+pub(super) use plan::render as plan;
 
 use serde::Serialize;
 use std::{
@@ -113,6 +117,12 @@ struct ResourceEntry<'a> {
 struct DesiredEntry<'a> {
     #[serde(flatten)]
     resource: ResourceEntry<'a>,
+    #[serde(flatten)]
+    orchestration: Orchestration<'a>,
+}
+
+#[derive(Serialize)]
+struct Orchestration<'a> {
     phase: Option<PhaseAssignment<'a>>,
     depends_on: Vec<Dependency<'a>>,
 }
@@ -265,6 +275,14 @@ impl<'a> DesiredEntry<'a> {
                 resource_id: resource.resource_id().as_str(),
                 facts: resource.into(),
             },
+            orchestration: orchestration.into(),
+        }
+    }
+}
+
+impl<'a> From<&'a ResolvedResourceOrchestration> for Orchestration<'a> {
+    fn from(orchestration: &'a ResolvedResourceOrchestration) -> Self {
+        Self {
             phase: orchestration.stage().map(|phase_id| PhaseAssignment {
                 phase_id,
                 source: orchestration

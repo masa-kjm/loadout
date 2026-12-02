@@ -5,7 +5,9 @@ use std::{fs, io};
 use crate::declaration::environment_config::{EnvironmentConfig, EnvironmentConfigError};
 use crate::declaration::runtime_config::TaskObserveApproval;
 use crate::domain::actual::ActualResource;
-use crate::domain::desired::{ResolvedDesired, ResolvedResource, ResolvedResourceOrchestration};
+use crate::domain::desired::{
+    ResolvedDesired, ResolvedResource, ResolvedResourceOrchestration, ResolvedStage,
+};
 use crate::domain::hashes::{DefinitionHash, task_definition_hash, task_observe_hash};
 use crate::domain::ids::{FullyQualifiedResourceId, ProfileId};
 use crate::domain::known::KnownResource;
@@ -58,6 +60,7 @@ pub(crate) struct DiffReport {
 pub(crate) struct PlanReport {
     pub(crate) profile: ProfileId,
     pub(crate) plan: Plan,
+    pub(crate) phases: Vec<ResolvedStage>,
     pub(crate) resources: Vec<ResolvedResourceOrchestration>,
 }
 
@@ -359,6 +362,7 @@ pub(crate) fn plan_task_request(
     let desired = resolved.desired();
     Ok(PlanReport {
         profile: desired.root_profile().clone(),
+        phases: desired.orchestration().stages().to_vec(),
         resources: desired.orchestration().resources().to_vec(),
         plan,
     })
@@ -1317,6 +1321,7 @@ pub(crate) fn plan_request(request: &DeclarationRequest) -> Result<PlanReport, Q
         .map_err(QueryError::Inspection)?;
     Ok(PlanReport {
         profile: desired.root_profile().clone(),
+        phases: desired.orchestration().stages().to_vec(),
         resources: desired.orchestration().resources().to_vec(),
         plan: crate::planner::plan_with_directory_links(
             &desired,

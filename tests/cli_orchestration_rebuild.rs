@@ -393,13 +393,38 @@ fn recorded_order_rebuild_removes_every_member_and_old_fact_before_reapplying() 
         ],
     );
     assert!(conflict.contains("stage/base/"));
+    let output = fixture.run(&[&["plan"], CONFIG, &["--format", "json"]].concat());
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["executable"], false);
+    assert_eq!(report["actions"], serde_json::json!([]));
+    let diagnostic = &report["diagnostics"][0];
+    assert_eq!(diagnostic["kind"], "recorded_order_conflict");
+    for (direction, before, after) in [
+        ("recorded", "base/first-item", "base/second-item"),
+        ("proposed", "base/second-item", "base/first-item"),
+    ] {
+        assert_eq!(diagnostic[direction]["before"], before);
+        assert_eq!(diagnostic[direction]["after"], after);
+        assert!(
+            !diagnostic[direction]["sources"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        diagnostic["rebuild_set"],
+        serde_json::json!(["base/first-item", "base/second-item"])
+    );
     expect(
         fixture.run(&[&["apply"], CONFIG, &["--dry-run"]].concat()),
         2,
         &["rebuild set: base/first-item, base/second-item"],
     );
     expect(
-        fixture.run(&[&["apply"], CONFIG, &["--yes"]].concat()),
+        fixture.run(&[&["apply"], CONFIG, &["--yes", "--verbose"]].concat()),
         2,
         &["rebuild set: base/first-item, base/second-item"],
     );

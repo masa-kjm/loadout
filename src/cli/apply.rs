@@ -262,6 +262,7 @@ pub(super) fn run_tasks(
         &prepared.required,
         options.allow_observe,
         options.interactive,
+        super::task_observe::ScopeNotice::PromptOnly,
         input,
         err,
     ) {

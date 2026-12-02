@@ -230,6 +230,7 @@ fn apply_request_with_hooks_and_after_planning(
         visible_plan = Some(PlanReport {
             profile: resolved.desired().root_profile().clone(),
             plan: fresh_plan.clone(),
+            phases: resolved.desired().orchestration().stages().to_vec(),
             resources: resolved.desired().orchestration().resources().to_vec(),
         });
         stage = ApplyStage::Preflight;

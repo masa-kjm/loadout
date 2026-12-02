@@ -280,6 +280,44 @@ fn native_task_process_bounds_output_and_publishes_verified_known() {
     run(&fixture, "validate", &[], 0);
     run(&fixture, "apply", &["--dry-run"], 2);
     assert_eq!(fixture.snapshot(), before);
+    let denied_text = fixture.run(&["plan", "--config", CONFIG, "--format", "text"]);
+    let denied = fixture.run(&["plan", "--config", CONFIG, "--format", "json"]);
+    for output in [&denied_text, &denied] {
+        assert_eq!(output.status.code(), Some(2), "{}", text(output));
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        for notice in [
+            "Loadout's observation writes are limited to saving an explicitly permanent approval in machine-local runtime configuration.",
+            "Observe commands can have external effects, including file writes.",
+            "The approval hash excludes current environment variable values and current external executable contents.",
+        ] {
+            assert_eq!(stderr.matches(notice).count(), 1, "{stderr}");
+            assert!(!stdout.contains(notice), "{stdout}");
+        }
+        assert!(!stderr.contains("Allow observations?"), "{stderr}");
+    }
+    assert_contains(
+        std::str::from_utf8(&denied_text.stdout).unwrap(),
+        &["task observe base/job", "Unobserved", "blocked plan"],
+    );
+    assert_eq!(fixture.snapshot(), before);
+    let report: Value = serde_json::from_slice(&denied.stdout).unwrap();
+    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["executable"], false);
+    assert_eq!(
+        report["diagnostics"],
+        json!([{
+            "kind": "task_blocked", "resource_id": "base/job", "reason": "unobserved",
+        }])
+    );
+    assert_eq!(
+        report["task_observations"],
+        json!([{
+            "resource_id": "base/job", "comparison": "desired_to_actual", "kind": "task",
+            "result": {"status": "unobserved"}, "exit_code": null,
+            "stdout_truncated": false, "stderr_truncated": false,
+        }])
+    );
     let dry = run(
         &fixture,
         "apply",
@@ -361,10 +399,156 @@ fn native_task_process_bounds_output_and_publishes_verified_known() {
     assert!(!compact.contains("noop base/job"), "{compact}");
     let verbose = run(&fixture, "plan", &["--allow-observe", "--verbose"], 0);
     assert_contains(&verbose, &["Desired resource: base/job", "noop base/job"]);
+    let plan_text = fixture.run(&["plan", "--config", CONFIG, "--allow-observe"]);
+    let explicit = fixture.run(&[
+        "plan",
+        "--config",
+        CONFIG,
+        "--allow-observe",
+        "--format",
+        "text",
+    ]);
+    assert_eq!(plan_text.stdout, explicit.stdout);
+    assert_eq!(plan_text.stderr, explicit.stderr);
+    let output = fixture.run(&[
+        "plan",
+        "--config",
+        CONFIG,
+        "--allow-observe",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_contains(
+        &stderr,
+        &[
+            "Task observations requesting permission",
+            "Observe commands can have external effects",
+        ],
+    );
+    assert_eq!(
+        stderr
+            .matches("Observe commands can have external effects")
+            .count(),
+        1
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["executable"], true);
+    assert_eq!(
+        report["actions"],
+        json!([{
+            "resource_id": "base/job", "kind": "noop", "reason": "already_satisfied", "target_paths": [],
+        }])
+    );
+    assert_eq!(
+        report["task_observations"],
+        json!([{
+            "resource_id": "base/job", "comparison": "desired_to_actual", "kind": "task",
+            "result": {"status": "satisfied"}, "exit_code": 0,
+            "stdout_truncated": true, "stderr_truncated": false,
+        }])
+    );
     let diff = run(&fixture, "diff", &["--allow-observe"], 0);
     assert_contains(&diff, &["base/job", "satisfied", "exit: Some(0)"]);
     assert!(!diff.contains("stdout: observe-prefix"));
     assert_eq!(fixture.snapshot(), before);
+
+    profile(
+        &fixture,
+        json!({"new": task(&fixture, ("exit 2", &["exit", "2"]), apply)}),
+    );
+    let before = fixture.snapshot();
+    let output = fixture.run(&[
+        "plan",
+        "--config",
+        CONFIG,
+        "--allow-observe",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["diagnostics"],
+        json!([{
+            "kind": "task_blocked", "resource_id": "base/new", "reason": "inspection_error", "inspection_error": "conflict",
+        }])
+    );
+    assert_eq!(
+        report["task_observations"],
+        json!([
+            {"resource_id": "base/job", "comparison": "known_to_actual", "kind": "task", "result": {"status": "satisfied"}, "exit_code": 0, "stdout_truncated": true, "stderr_truncated": false},
+            {"resource_id": "base/new", "comparison": "desired_to_actual", "kind": "task", "result": {"status": "inspection_error", "reason": "conflict"}, "exit_code": 2, "stdout_truncated": false, "stderr_truncated": false},
+        ])
+    );
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn missing_known_task_artifact_leaves_plan_stdout_empty() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    profile(
+        &fixture,
+        json!({"old": task(
+            &fixture,
+            ("test -f effect", &["exists", "effect"]),
+            ("printf done > effect", &["write", "effect", "done", "exit", "0"]),
+        )}),
+    );
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+    let state: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join(STATE)).unwrap()).unwrap();
+    let artifact = state["resources"]["base/old"]["effect"]["artifact"]["path"]
+        .as_str()
+        .unwrap();
+    let manifest = format!("../state/loadout/{artifact}/manifest.json");
+    let manifest_path = fixture.root.join("home").join(&manifest);
+    let manifest_bytes = fs::read(&manifest_path).unwrap();
+    let args = ["plan", "--config", CONFIG, "--allow-observe", "--format"];
+    let assert_failure = |format| {
+        let output = fixture.run(&[&args[..], &[format]].concat());
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        assert!(output.stdout.is_empty(), "{}", text(&output));
+        assert_contains(&String::from_utf8_lossy(&output.stderr), &["artifact"]);
+    };
+
+    // The newer Desired observation completes before planning re-verifies the stale Known artifact.
+    let remove = format!("printf observed > observed; /bin/rm -- '{manifest}' && exit 1");
+    let marker = fixture.root.join("home/observed");
+    profile(
+        &fixture,
+        json!({"new": task(
+            &fixture,
+            (&remove, &["write", "observed", "observed", "remove", &manifest, "exit", "1"]),
+            ("exit 0", &["exit", "0"]),
+        )}),
+    );
+    for format in ["text", "json"] {
+        let mut expected = fixture.snapshot();
+        assert_failure(format);
+        assert!(!manifest_path.exists());
+        assert_eq!(fs::read(&marker).unwrap(), b"observed");
+        fs::remove_file(&marker).unwrap();
+        expected.remove(
+            Path::new("state/loadout")
+                .join(artifact)
+                .join("manifest.json")
+                .as_path(),
+        );
+        assert_eq!(fixture.snapshot(), expected);
+        fs::write(&manifest_path, &manifest_bytes).unwrap();
+    }
+
+    fs::remove_file(&manifest_path).unwrap();
+    let before = fixture.snapshot();
+    for format in ["text", "json"] {
+        assert_failure(format);
+        assert!(!marker.exists());
+        assert_eq!(fixture.snapshot(), before);
+    }
 }
 
 #[test]

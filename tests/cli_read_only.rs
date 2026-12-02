@@ -464,10 +464,55 @@ fn selected_root_reports_phase_and_dependency_provenance_without_mutation() {
         0,
         &["valid profile: base", "checked closure: base, base/child"],
     );
+    let plan = f.run(&["plan", "--config", config]);
+    let explicit = f.run(&["plan", "--config", config, "--format", "text"]);
+    assert_eq!(plan.stdout, explicit.stdout);
+    assert_eq!(plan.stderr, explicit.stderr);
+    expect(
+        plan,
+        0,
+        &[
+            "create_link base/item",
+            "target missing",
+            "Planned actions: 2. Already satisfied: 0.",
+        ],
+    );
+    let json = successful_json_report(f.run(&["plan", "--config", config, "--format", "json"]));
+    assert_eq!(json["format_version"], 1);
+    assert_eq!(json["profile_id"], "base");
+    assert_eq!(json["executable"], true);
+    assert_eq!(json["diagnostics"], json!([]));
+    assert_eq!(json["task_observations"], json!([]));
+    assert_eq!(
+        json["phases"],
+        json!([
+            {"phase_id": "stage/base/early", "after": []},
+            {"phase_id": "stage/base/late", "after": ["stage/base/early"]},
+        ])
+    );
+    assert_eq!(
+        json["actions"],
+        json!([
+            {"resource_id": "base/child/item", "kind": "create_link", "reason": "target_missing", "target_paths": [{"display": f.path("home/child-target").display().to_string()}]},
+            {"resource_id": "base/item", "kind": "create_link", "reason": "target_missing", "target_paths": [{"display": f.path("home/target").display().to_string()}]},
+        ])
+    );
+    assert_eq!(json["resources"][1]["resource_id"], "base/item");
+    assert_eq!(json["resources"][1]["phase"]["phase_id"], "stage/base/late");
+    assert_eq!(
+        json["resources"][1]["depends_on"][0]["resource_id"],
+        "base/child/item"
+    );
+    assert!(
+        json["resources"][1]["depends_on"][0]["source"]
+            .as_str()
+            .unwrap()
+            .contains("field=resource_dependencies")
+    );
     for args in [
         vec!["resource", "list", "--config", config],
-        vec!["plan", "--config", config],
-        vec!["apply", "--config", config, "--dry-run"],
+        vec!["plan", "--config", config, "--verbose"],
+        vec!["apply", "--config", config, "--dry-run", "--verbose"],
     ] {
         let output = f.run(&args);
         expect(
@@ -502,6 +547,25 @@ fn plan_conflict_and_runtime_state_error_have_distinct_exit_status() {
         f.run(&["plan", "--config", "../portable/config.yaml"]),
         2,
         &["blocked", "conflict", "base/item", "target", "other_entry"],
+    );
+    let output = f.run(&[
+        "plan",
+        "--config",
+        "../portable/config.yaml",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["executable"], false);
+    assert_eq!(
+        report["diagnostics"],
+        json!([{
+            "kind": "unexpected_target", "resource_id": "base/item",
+            "target_path": {"display": f.path("home/target").display().to_string()},
+            "observation": {"status": "other_entry", "entry_kind": "regular_file"},
+        }])
     );
     for (state, exit_code) in [
         ("invalid", 1),
@@ -1100,7 +1164,7 @@ fn dangling_runtime_selection_is_an_error_and_does_not_fall_back() {
     );
 }
 
-fn list_json(output: Output) -> Value {
+fn successful_json_report(output: Output) -> Value {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     assert!(output.stderr.is_empty(), "{}", text(&output));
     assert!(output.stdout.ends_with(b"\n"));
@@ -1116,7 +1180,7 @@ fn check_list(fixture: &Fixture, args: &[&str], text_rows: &[&str], expected: Va
     assert!(implicit.stderr.is_empty(), "{}", text(&implicit));
     expect(implicit, 0, text_rows);
     assert_eq!(
-        list_json(fixture.run(&[args, &["--format", "json"]].concat())),
+        successful_json_report(fixture.run(&[args, &["--format", "json"]].concat())),
         expected,
     );
 }
@@ -1297,11 +1361,23 @@ fn format_options_are_scoped_and_rejected_before_data_access() {
     let known = unavailable_locations(&["resource", "list", "--known", "--format", "yaml"]);
     assert!(known.stdout.is_empty(), "{}", text(&known));
     expect(known, 2, &["invalid value", "yaml", "--format"]);
+    expect(
+        unavailable_locations(&["plan", "--help"]),
+        0,
+        &["--format", "text", "json", "--verbose"],
+    );
+    for (options, diagnostic) in [
+        (&["--format", "yaml"][..], "invalid value"),
+        (&["--format", "json", "--verbose"][..], "cannot be combined"),
+    ] {
+        let rejected = unavailable_locations(&[&["plan"][..], options].concat());
+        assert!(rejected.stdout.is_empty(), "{}", text(&rejected));
+        expect(rejected, 2, &[diagnostic, "--format"]);
+    }
 
     for command in [
         &["init"][..],
         &["validate"],
-        &["plan"],
         &["apply"],
         &["apply", "--dry-run"],
         &["status"],
@@ -1362,7 +1438,7 @@ fn config_list_preserves_a_non_utf8_path_in_text_and_json() {
         .strip_prefix("configuration: ")
         .unwrap();
     assert!(displayed.contains('\u{fffd}'), "{displayed}");
-    let json = list_json(run("json"));
+    let json = successful_json_report(run("json"));
     assert_eq!(json["format_version"], 1);
     let path = &json["configuration_path"];
     assert_eq!(path["display"], displayed);

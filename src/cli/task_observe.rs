@@ -9,7 +9,7 @@ use crate::{
     application::queries::TaskObserveRequest,
     authoring::config_use,
     declaration::runtime_config::{RuntimeConfig, TaskObserveApproval},
-    domain::task::TaskObservationSource,
+    domain::task::{TaskActual, TaskObservationSource},
     inspection::task::{ObservationReporter, TaskObservation},
     inspection::task_approval::{ApprovalChoice, ApprovalSet},
 };
@@ -41,6 +41,48 @@ impl RequiredObserve {
     }
 }
 
+pub(super) struct ObservationSummary {
+    pub(super) resource_id: String,
+    pub(super) source: TaskObservationSource,
+    pub(super) actual: TaskActual,
+    pub(super) exit_code: Option<i32>,
+    pub(super) stdout_truncated: bool,
+    pub(super) stderr_truncated: bool,
+}
+
+impl ObservationSummary {
+    pub(super) fn new(
+        id: &str,
+        source: TaskObservationSource,
+        observation: &TaskObservation,
+    ) -> Self {
+        Self {
+            resource_id: id.to_owned(),
+            source,
+            actual: observation.actual,
+            exit_code: observation.exit_code,
+            stdout_truncated: observation.stdout.truncated,
+            stderr_truncated: observation.stderr.truncated,
+        }
+    }
+
+    pub(super) fn render_text(&self, out: &mut impl Write) -> io::Result<()> {
+        let comparison = match self.source {
+            TaskObservationSource::Desired => "desired-to-actual",
+            TaskObservationSource::Old => "known-to-actual",
+        };
+        writeln!(
+            out,
+            "task observe {} ({comparison}): {:?}, exit: {:?}, stdout truncated: {}, stderr truncated: {}",
+            self.resource_id,
+            self.actual,
+            self.exit_code,
+            self.stdout_truncated,
+            self.stderr_truncated,
+        )
+    }
+}
+
 /// Shows only retained prefixes after an explicit output request.
 pub(crate) fn render_output(
     out: &mut impl Write,
@@ -49,18 +91,7 @@ pub(crate) fn render_output(
     observation: &TaskObservation,
     show_task_output: bool,
 ) -> io::Result<()> {
-    let comparison = match source {
-        TaskObservationSource::Desired => "desired-to-actual",
-        TaskObservationSource::Old => "known-to-actual",
-    };
-    writeln!(
-        out,
-        "task observe {resource_id} ({comparison}): {:?}, exit: {:?}, stdout truncated: {}, stderr truncated: {}",
-        observation.actual,
-        observation.exit_code,
-        observation.stdout.truncated,
-        observation.stderr.truncated
-    )?;
+    ObservationSummary::new(resource_id, source, observation).render_text(out)?;
     describe_observation_scope(out)?;
     if show_task_output {
         writeln!(
@@ -115,11 +146,18 @@ pub(super) fn read_saved_approvals(path: &Path) -> io::Result<Vec<TaskObserveApp
     Ok(runtime.approvals().to_vec())
 }
 
-pub(crate) fn authorize(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScopeNotice {
+    PromptOnly,
+    ForAllRequests,
+}
+
+fn authorize(
     runtime_path: &Path,
     required: &[RequiredObserve],
     allow_observe: bool,
     interactive: bool,
+    scope_notice: ScopeNotice,
     input: &mut impl BufRead,
     prompt: &mut impl Write,
 ) -> io::Result<ApprovalSet> {
@@ -129,10 +167,11 @@ pub(crate) fn authorize(
     let saved = read_saved_approvals(runtime_path)?;
     let mut permissions = ApprovalSet::new(&saved);
     let missing = permissions.missing(required.iter().map(|item| &item.approval));
-    if missing.is_empty() {
-        return Ok(permissions);
-    }
-    if !interactive && !allow_observe {
+    if missing.is_empty() || (!interactive && !allow_observe) {
+        if scope_notice == ScopeNotice::ForAllRequests {
+            describe_observation_scope(prompt)?;
+            prompt.flush()?;
+        }
         return Ok(permissions);
     }
     writeln!(prompt, "Task observations requesting permission:")?;
@@ -195,11 +234,12 @@ pub(crate) fn authorize(
 }
 
 /// Presents application-assembled old and new requests in one approval decision.
-pub(crate) fn authorize_requests(
+pub(super) fn authorize_requests(
     runtime_path: &Path,
     requests: &[TaskObserveRequest],
     allow_observe: bool,
     interactive: bool,
+    scope_notice: ScopeNotice,
     input: &mut impl BufRead,
     prompt: &mut impl Write,
 ) -> io::Result<ApprovalSet> {
@@ -217,6 +257,7 @@ pub(crate) fn authorize_requests(
         &required,
         allow_observe,
         interactive,
+        scope_notice,
         input,
         prompt,
     )
@@ -290,6 +331,7 @@ mod tests {
             &rows,
             false,
             true,
+            ScopeNotice::PromptOnly,
             &mut Cursor::new(b"deny\n"),
             &mut prompt,
         )
@@ -301,6 +343,7 @@ mod tests {
             &rows,
             false,
             true,
+            ScopeNotice::PromptOnly,
             &mut Cursor::new(b"once\n"),
             &mut Vec::new(),
         )
@@ -313,6 +356,7 @@ mod tests {
             &rows,
             true,
             false,
+            ScopeNotice::PromptOnly,
             &mut Cursor::new(b""),
             &mut explicit_prompt,
         )
@@ -329,6 +373,7 @@ mod tests {
             &rows,
             false,
             false,
+            ScopeNotice::PromptOnly,
             &mut Cursor::new(b""),
             &mut Vec::new(),
         )
@@ -340,6 +385,7 @@ mod tests {
             &rows,
             false,
             true,
+            ScopeNotice::PromptOnly,
             &mut Cursor::new(b"always\n"),
             &mut Vec::new(),
         )
@@ -349,16 +395,26 @@ mod tests {
         assert!(written.contains("schema_version: 2"));
         assert!(!written.contains("config_path:"));
         assert_eq!(RuntimeConfig::parse(&written).unwrap().approvals().len(), 2);
+        let mut saved_notice = Vec::new();
         let again = authorize(
             &runtime,
             &rows,
             false,
             false,
+            ScopeNotice::ForAllRequests,
             &mut Cursor::new(b""),
-            &mut Vec::new(),
+            &mut saved_notice,
         )
         .unwrap();
         assert!(again.is_allowed(&one));
+        let saved_notice = String::from_utf8(saved_notice).unwrap();
+        assert_eq!(
+            saved_notice
+                .matches("Observe commands can have external effects")
+                .count(),
+            1
+        );
+        assert!(!saved_notice.contains("Allow observations?"));
         assert!(prompt.windows(9).any(|part| part == b"saved: no"));
     }
 
@@ -375,6 +431,7 @@ mod tests {
             &row,
             false,
             true,
+            ScopeNotice::PromptOnly,
             &mut Cursor::new(b"a\n"),
             &mut Vec::new(),
         )
@@ -410,6 +467,7 @@ mod tests {
             &requests,
             false,
             true,
+            ScopeNotice::PromptOnly,
             &mut Cursor::new(b"once\n"),
             &mut prompt,
         )
@@ -431,6 +489,7 @@ mod tests {
             &[],
             false,
             false,
+            ScopeNotice::PromptOnly,
             &mut Cursor::new(b""),
             &mut Vec::new(),
         )
@@ -464,6 +523,7 @@ mod tests {
             &row,
             false,
             true,
+            ScopeNotice::PromptOnly,
             &mut Cursor::new(b"always\n"),
             &mut Vec::new(),
         )
@@ -514,7 +574,18 @@ mod tests {
             response: Cursor::new(b"always\n"),
         };
         let mut prompt = Vec::new();
-        assert!(authorize(&runtime, &row, false, true, &mut input, &mut prompt).is_err());
+        assert!(
+            authorize(
+                &runtime,
+                &row,
+                false,
+                true,
+                ScopeNotice::PromptOnly,
+                &mut input,
+                &mut prompt
+            )
+            .is_err()
+        );
         assert!(
             String::from_utf8(prompt)
                 .unwrap()

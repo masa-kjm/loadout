@@ -154,8 +154,10 @@ fn run_command(
                         &request,
                         machine,
                         allow_observe,
-                        show_task_output,
-                        verbose,
+                        TaskPlanOutput::DryRun {
+                            show_task_output,
+                            verbose,
+                        },
                         &mut input,
                         interactive,
                         out,
@@ -196,6 +198,7 @@ fn run_command(
             root,
             allow_observe,
             verbose,
+            format,
         } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
@@ -207,15 +210,17 @@ fn run_command(
                     &request,
                     machine,
                     allow_observe,
-                    false,
-                    verbose,
+                    TaskPlanOutput::Plan { format, verbose },
                     &mut io::stdin().lock(),
                     io::stdin().is_terminal() && io::stderr().is_terminal(),
                     out,
                     err,
                 );
             }
-            queries::plan_request(&request).map(|report| render::plan(out, err, &report, verbose))
+            queries::plan_request(&request).map(|report| match format {
+                args::OutputFormat::Text => render::plan(out, err, &report, verbose),
+                args::OutputFormat::Json => render::plan_json(out, &report, &[]),
+            })
         }
         Command::Status {
             config,
@@ -264,6 +269,17 @@ fn run_command(
     render_result(result, err)
 }
 
+enum TaskPlanOutput {
+    Plan {
+        format: args::OutputFormat,
+        verbose: bool,
+    },
+    DryRun {
+        show_task_output: bool,
+        verbose: bool,
+    },
+}
+
 /// Presents the task plan and obtains any required observation permission.
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
@@ -271,8 +287,7 @@ fn run_task_plan(
     request: &DeclarationRequest,
     machine: &MachinePaths,
     allow_observe: bool,
-    show_task_output: bool,
-    verbose: bool,
+    output: TaskPlanOutput,
     input: &mut impl BufRead,
     interactive: bool,
     out: &mut impl Write,
@@ -291,6 +306,10 @@ fn run_task_plan(
         &required,
         allow_observe,
         interactive,
+        match output {
+            TaskPlanOutput::Plan { .. } => task_observe::ScopeNotice::ForAllRequests,
+            TaskPlanOutput::DryRun { .. } => task_observe::ScopeNotice::PromptOnly,
+        },
         input,
         err,
     ) {
@@ -300,16 +319,43 @@ fn run_task_plan(
             return Ok(1);
         }
     };
-    if show_task_output && !required.is_empty() {
-        task_observe::warn_raw_output(out)?;
+    match output {
+        TaskPlanOutput::DryRun {
+            show_task_output,
+            verbose,
+        } => {
+            if show_task_output && !required.is_empty() {
+                task_observe::warn_raw_output(out)?;
+            }
+            let report = task_observe::with_observation_output(out, show_task_output, |observe| {
+                queries::plan_task_request(request, &approvals, observe)
+            })?;
+            render_result(
+                report.map(|report| render::plan(out, err, &report, verbose)),
+                err,
+            )
+        }
+        TaskPlanOutput::Plan { format, verbose } => {
+            let mut observations = Vec::new();
+            let report =
+                queries::plan_task_request(request, &approvals, &mut |id, source, observed| {
+                    observations.push(task_observe::ObservationSummary::new(id, source, &observed));
+                });
+            let report = match report {
+                Ok(report) => report,
+                Err(error) => return render_result(Err(error), err),
+            };
+            match format {
+                args::OutputFormat::Text => {
+                    for observation in &observations {
+                        observation.render_text(out)?;
+                    }
+                    render::plan(out, err, &report, verbose)
+                }
+                args::OutputFormat::Json => render::plan_json(out, &report, &observations),
+            }
+        }
     }
-    let report = task_observe::with_observation_output(out, show_task_output, |observe| {
-        queries::plan_task_request(request, &approvals, observe)
-    })?;
-    render_result(
-        report.map(|report| render::plan(out, err, &report, verbose)),
-        err,
-    )
 }
 
 /// Presents task and file status with any permitted observations.
@@ -336,6 +382,7 @@ fn run_task_status(
         &required,
         allow_observe,
         interactive,
+        task_observe::ScopeNotice::PromptOnly,
         input,
         err,
     ) {
@@ -377,6 +424,7 @@ fn run_task_diff(
         &required,
         allow_observe,
         interactive,
+        task_observe::ScopeNotice::PromptOnly,
         input,
         err,
     ) {
@@ -920,8 +968,10 @@ mod tests {
                 &request,
                 &machine,
                 false,
-                false,
-                false,
+                TaskPlanOutput::Plan {
+                    format: args::OutputFormat::Text,
+                    verbose: false
+                },
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
                 &mut out,
@@ -939,8 +989,10 @@ mod tests {
                 &request,
                 &machine,
                 true,
-                false,
-                false,
+                TaskPlanOutput::Plan {
+                    format: args::OutputFormat::Text,
+                    verbose: false
+                },
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
                 &mut out,
@@ -2281,8 +2333,10 @@ resources:
                 &request,
                 &machine,
                 false,
-                false,
-                false,
+                TaskPlanOutput::Plan {
+                    format: args::OutputFormat::Text,
+                    verbose: false
+                },
                 &mut io::empty(),
                 false,
                 &mut out,
@@ -2305,8 +2359,10 @@ resources:
             request,
             machine,
             false,
-            false,
-            false,
+            TaskPlanOutput::Plan {
+                format: args::OutputFormat::Text,
+                verbose: false,
+            },
             &mut io::Cursor::new(b"always\n"),
             true,
             &mut Vec::new(),
@@ -2423,8 +2479,10 @@ resources:
             request,
             machine,
             false,
-            false,
-            false,
+            TaskPlanOutput::Plan {
+                format: args::OutputFormat::Text,
+                verbose: false,
+            },
             &mut io::empty(),
             false,
             &mut out,
@@ -2689,6 +2747,7 @@ resources:
                     root: None,
                     allow_observe: false,
                     verbose: false,
+                    format: args::OutputFormat::Text,
                 },
                 Command::Status {
                     config: Some(fixture.root.join("config.yaml").into_os_string()),

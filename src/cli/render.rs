@@ -811,6 +811,15 @@ pub(super) fn plan(
     )
 }
 
+pub(super) fn plan_json(
+    out: &mut impl Write,
+    report: &PlanReport,
+    observations: &[super::task_observe::ObservationSummary],
+) -> io::Result<u8> {
+    json::plan(out, report, observations)?;
+    Ok(if report.plan.is_executable() { 0 } else { 2 })
+}
+
 pub(super) fn plan_with_resources(
     out: &mut impl Write,
     err: &mut impl Write,

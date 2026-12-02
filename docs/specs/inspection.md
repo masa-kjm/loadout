@@ -26,20 +26,21 @@ They MUST NOT parse raw YAML, normalize a path, or inspect a target through a se
 ## Command Surface
 
 ```text
-loadout status [--config <path>] [<profile-id>] [--allow-observe]
+loadout status [--config <path>] [<profile-id>] [--allow-observe] [--format text|json] [--verbose]
 
-loadout profile list [--config <path>]
+loadout profile list [--config <path>] [--format text|json]
 loadout profile show [--config <path>] <profile-id>
 
-loadout resource list [--config <path>] [<profile-id>]
+loadout resource list [--config <path>] [<profile-id>] [--format text|json]
 loadout resource show [--config <path>] [<profile-id>] <resource-id>
-loadout resource list --known
+loadout resource list --known [--format text|json]
 loadout resource show --known <resource-id>
 ```
 
 `--config` selects the portable environment configuration under the rules in [Configuration](configuration.md).
 For `status` and Desired-resource commands, the optional `<profile-id>` selects one discovered root profile; when it is absent, `default_profile` is REQUIRED.
 `--known` conflicts with `--config` and a positional profile ID.
+See [CLI Output](cli.md#output) for text and JSON reports and the `diff` format options.
 
 `profile show` and desired `resource show` require an exact ID.
 Profile IDs and fully qualified resource IDs use the grammar and identity rules in [Profiles](profiles.md).
@@ -78,7 +79,12 @@ They do not invoke any other source check that is required only for a later file
 
 `resource list` reports resources in lexicographic fully qualified resource-ID order.
 `resource show` reports one exact fully qualified resource ID from the selected Resolved Desired set.
-The output identifies the root profile and the resource's fully qualified identity, type, and applicable type-specific fields. File resources report resolved source path, target path, and operation; tasks have no target path and report their normalized execution definition without implying ownership. It also identifies the effective phase or absence of one; its source as the resource declaration or the winning include-alias path; and normalized direct dependencies with their declaration sources. Source locations use stable profile ID, include-alias path, and resource ID, never YAML position or include order as identity. These are Desired facts and do not establish ownership.
+The output identifies the root profile and the resource's fully qualified identity and type.
+File resources report the resolved source path, target path, and operation.
+Tasks have no target path. For a task, `resource show` reports the normalized execution definition, and the [JSON list](cli.md#list-reports) identifies that definition by its hash.
+Both commands report the effective phase or its absence, the phase assignment source (the resource declaration or winning include-alias path), and normalized direct dependencies with their declaration sources.
+Source locations use stable profile ID, include-alias path, and resource ID.
+These are Desired facts and do not establish ownership.
 
 ### Known Resources
 
@@ -98,9 +104,9 @@ An unknown Known resource ID is an input error.
 It reports any active operation from the validated state document, including every action whose status is `pending`, `running`, or `uncertain`.
 Displaying an active operation does not recover or modify it.
 
-The command reads state before target observation.
-If state cannot be read and validated, `status` MUST fail without inspecting a target.
-If state is valid but selected-declaration loading or resolution fails, `status` MUST report the active operation when one exists, report that Desired state is unavailable, return the applicable failure status, and MUST NOT inspect a target.
+The command selects the configuration path before validating state. Selection uses the runtime configuration when required and can fail before a report is available.
+If state cannot be read and validated, `status` MUST fail before producing a report or observing a target or task.
+After successful selection and state validation, a failure to load or resolve the selected declaration MUST produce a partial report indicating that Desired state is unavailable and showing the active operation when one exists. This report is required even when no operation exists. The command returns the applicable failure status without observing a target or task.
 
 When both Desired and Known state are available, `status` compares the union of their fully qualified resource IDs in lexicographic order.
 For every file Known resource it performs the effect-specific no-follow target and parent observation required by [File Links](file-link.md), [File Copies](file-copy.md), or [Directory Links](directory-link.md), using that record's ownership evidence.
@@ -121,13 +127,14 @@ At minimum, it reports these categories:
 | `desired_only` | a Desired identity with no Known identity |
 | `known_only` | a Known identity with no selected Desired identity |
 | `definition_changed` | the same identity exists in both sets but their definitions differ |
-| `recorded_and_expected` | equal Desired and Known definitions plus the expected effect-specific Known-to-Actual observation |
-| `drifted` | a Known resource with missing, different link or regular-file content, other entry, unsafe path, or unavailable Actual observation |
+| `recorded_and_expected` | equal Desired and Known definitions plus expected results for all required Actual observations |
+| `drifted` | a completed Known observation reports a missing target, different link or regular-file content, other entry, unsafe path, or unsatisfied task |
+| unavailable observation | a required Actual observation could not complete or was unapproved |
 | `desired_target_observation` | Actual observation of a Desired-only resource, explicitly labeled as non-ownership evidence |
 | `active_operation` | a persisted operation and unfinished action statuses |
 | `desired_unavailable` | valid state but an unavailable or invalid selected declaration before target observation |
 
-The exact human-readable wording and layout are not a machine-readable contract.
+The default text summarizes expected rows. See [CLI Output](cli.md#output) for the text detail and JSON report contracts.
 Every displayed category MUST retain enough identity, path, observation, or diagnostic context for an operator to identify its subject.
 
 ## Failure and Exit Status
@@ -144,7 +151,7 @@ If an observation cannot be established because of an I/O failure, the report id
 
 ## Non-Goals
 
-Inspection does not provide configuration editing, state repair, operation recovery, migration, import, target adoption, forceful takeover, a repair form of `diff`, a saved plan, or machine-readable output.
+Inspection does not provide configuration editing, state repair, operation recovery, migration, import, target adoption, forceful takeover, a repair form of `diff`, a saved plan, or machine-readable output for `profile show` or `resource show`.
 
 ## Schema Gate
 

@@ -10,7 +10,7 @@ They are not lifecycle commands and do not materialize resources.
 
 ~~~
 loadout config path [--config <path> | --system]
-loadout config list [--config <path>]
+loadout config list [--config <path>] [--format text|json]
 loadout config get [--config <path>] <field>
 loadout config use <path> [--yes]
 loadout config set [--config <path>] <field> <value> [--yes]
@@ -25,6 +25,7 @@ Its output is a machine-readable path contract and is suitable for shell command
 
 config list and config get read the effective portable environment configuration, or the --config path when supplied.
 They parse and validate the complete document before reporting values.
+See [CLI Output](cli.md#output) for the text and JSON formats of config list.
 config get accepts only a field path defined by [Field Paths](#field-paths-and-values).
 
 config use changes only the machine-local runtime configuration.

@@ -17,6 +17,7 @@ use crate::state::operation::ActionStatus;
 use crate::state::repository::{StateDecodeError, StateRepositoryError};
 use crate::state::task_document::TaskDocumentError;
 use std::{
+    collections::BTreeMap,
     io::{self, Write},
     path::Path,
 };
@@ -751,26 +752,65 @@ pub(super) fn plan(
     out: &mut impl Write,
     err: &mut impl Write,
     report: &PlanReport,
+    verbose: bool,
 ) -> io::Result<u8> {
-    writeln!(
+    plan_with_resources(
         out,
-        "profile {}: {} plan",
-        report.profile,
-        if report.plan.is_executable() {
-            "executable"
-        } else {
-            "blocked"
-        }
-    )?;
-    for facts in &report.resources {
-        writeln!(out, "Desired resource: {}", facts.resource_id())?;
-        render_orchestration(out, facts)?;
-    }
-    planned(out, err, &report.plan)
+        err,
+        Some(&report.profile),
+        &report.plan,
+        &report.resources,
+        verbose,
+    )
 }
 
-pub(super) fn planned(out: &mut impl Write, err: &mut impl Write, plan: &Plan) -> io::Result<u8> {
+pub(super) fn plan_with_resources(
+    out: &mut impl Write,
+    err: &mut impl Write,
+    profile: Option<&crate::domain::ids::ProfileId>,
+    plan: &Plan,
+    resources: &[ResolvedResourceOrchestration],
+    verbose: bool,
+) -> io::Result<u8> {
+    if let Some(profile) = profile {
+        write!(out, "profile {profile}: ")?;
+    }
+    let status = if plan.is_executable() {
+        "executable"
+    } else {
+        "blocked"
+    };
+    writeln!(out, "{status} plan")?;
+    planned(out, err, plan, resources, verbose)
+}
+
+pub(super) fn planned(
+    out: &mut impl Write,
+    err: &mut impl Write,
+    plan: &Plan,
+    resources: &[ResolvedResourceOrchestration],
+    verbose: bool,
+) -> io::Result<u8> {
+    let mut orchestration = BTreeMap::new();
+    for facts in resources {
+        if verbose {
+            writeln!(out, "Desired resource: {}", facts.resource_id())?;
+            render_orchestration(out, facts)?;
+        } else if facts.stage().is_some() || !facts.depends_on().is_empty() {
+            orchestration.insert(facts.resource_id(), facts);
+        }
+    }
+    let mut satisfied = 0;
+    let mut changes = 0;
     for action in plan.resource_actions() {
+        if action.kind() == ActionKind::Noop {
+            satisfied += 1;
+            if !verbose {
+                continue;
+            }
+        } else {
+            changes += 1;
+        }
         let paths = action
             .preconditions()
             .iter()
@@ -781,13 +821,26 @@ pub(super) fn planned(out: &mut impl Write, err: &mut impl Write, plan: &Plan) -
             Some(old) => format!("{old} -> {}", action.resource_id()),
             None => action.resource_id().to_string(),
         };
-        writeln!(
-            out,
-            "{} {}: {paths}: {}",
-            action_name(action.kind()),
-            identity,
-            reason(action.reason())
-        )?;
+        let kind = action_name(action.kind());
+        let reason = reason(action.reason());
+        if paths.is_empty() {
+            writeln!(out, "{kind} {identity}: {reason}")?;
+        } else {
+            writeln!(out, "{kind} {identity}: {paths}: {reason}")?;
+        }
+        if let Some(facts) = orchestration.get(action.resource_id()) {
+            render_orchestration(out, facts)?;
+        }
+    }
+    if plan.is_executable() {
+        if changes == 0 {
+            writeln!(out, "No changes. Already satisfied: {satisfied}.")?;
+        } else {
+            writeln!(
+                out,
+                "Planned actions: {changes}. Already satisfied: {satisfied}."
+            )?;
+        }
     }
     for diagnostic in plan.diagnostics() {
         match diagnostic {
@@ -1107,7 +1160,10 @@ mod tests {
         .unwrap();
         let mut output = Vec::new();
         let mut errors = Vec::new();
-        assert_eq!(planned(&mut output, &mut errors, &plan).unwrap(), 2);
+        assert_eq!(
+            planned(&mut output, &mut errors, &plan, &[], false).unwrap(),
+            2
+        );
         let errors = String::from_utf8(errors).unwrap();
         assert!(errors.contains("root/item: recorded ordering predecessor cannot be proved"));
         assert!(!errors.contains("unsupported noop"));
@@ -1128,7 +1184,11 @@ mod tests {
         let plan = Plan::new([], [conflict]).unwrap();
         let mut output = Vec::new();
         let mut errors = Vec::new();
-        assert_eq!(planned(&mut output, &mut errors, &plan).unwrap(), 2);
+        assert_eq!(
+            planned(&mut output, &mut errors, &plan, &[], false).unwrap(),
+            2
+        );
+        assert!(!String::from_utf8(output).unwrap().contains("No changes"));
         let errors = String::from_utf8(errors).unwrap();
         assert!(errors.contains("recorded order root/a -> root/b (recorded direct"));
         assert!(errors.contains("proposed order root/b -> root/a (profile=root"));

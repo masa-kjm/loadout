@@ -139,6 +139,7 @@ fn run_command(
             dry_run,
             allow_observe,
             show_task_output,
+            verbose,
         } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
@@ -154,6 +155,7 @@ fn run_command(
                         machine,
                         allow_observe,
                         show_task_output,
+                        verbose,
                         &mut input,
                         interactive,
                         out,
@@ -168,6 +170,7 @@ fn run_command(
                             allow_observe,
                             interactive,
                             show_task_output,
+                            verbose,
                         },
                         &mut input,
                         out,
@@ -177,10 +180,13 @@ fn run_command(
             }
             return apply::run(
                 &request,
-                yes,
-                dry_run,
+                apply::ApplyOptions {
+                    yes,
+                    dry_run,
+                    interactive: io::stdin().is_terminal() && io::stderr().is_terminal(),
+                    verbose,
+                },
                 &mut io::stdin().lock(),
-                io::stdin().is_terminal() && io::stderr().is_terminal(),
                 out,
                 err,
             );
@@ -189,6 +195,7 @@ fn run_command(
             config,
             root,
             allow_observe,
+            verbose,
         } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
@@ -201,13 +208,14 @@ fn run_command(
                     machine,
                     allow_observe,
                     false,
+                    verbose,
                     &mut io::stdin().lock(),
                     io::stdin().is_terminal() && io::stderr().is_terminal(),
                     out,
                     err,
                 );
             }
-            queries::plan_request(&request).map(|report| render::plan(out, err, &report))
+            queries::plan_request(&request).map(|report| render::plan(out, err, &report, verbose))
         }
         Command::Status {
             config,
@@ -264,6 +272,7 @@ fn run_task_plan(
     machine: &MachinePaths,
     allow_observe: bool,
     show_task_output: bool,
+    verbose: bool,
     input: &mut impl BufRead,
     interactive: bool,
     out: &mut impl Write,
@@ -297,7 +306,10 @@ fn run_task_plan(
     let report = task_observe::with_observation_output(out, show_task_output, |observe| {
         queries::plan_task_request(request, &approvals, observe)
     })?;
-    render_result(report.map(|report| render::plan(out, err, &report)), err)
+    render_result(
+        report.map(|report| render::plan(out, err, &report, verbose)),
+        err,
+    )
 }
 
 /// Presents task and file status with any permitted observations.
@@ -904,6 +916,7 @@ mod tests {
                 &machine,
                 false,
                 false,
+                false,
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
                 &mut out,
@@ -921,6 +934,7 @@ mod tests {
                 &request,
                 &machine,
                 true,
+                false,
                 false,
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
@@ -2092,6 +2106,7 @@ mod tests {
                         dry_run: true,
                         allow_observe: false,
                         show_task_output: false,
+                        verbose: false,
                     },
                     &fixture.machine(),
                     &mut Vec::new(),
@@ -2235,6 +2250,7 @@ resources:
                 &machine,
                 false,
                 false,
+                false,
                 &mut io::empty(),
                 false,
                 &mut out,
@@ -2256,6 +2272,7 @@ resources:
         let code = run_task_plan(
             request,
             machine,
+            false,
             false,
             false,
             &mut io::Cursor::new(b"always\n"),
@@ -2375,6 +2392,7 @@ resources:
             machine,
             false,
             false,
+            false,
             &mut io::empty(),
             false,
             &mut out,
@@ -2434,6 +2452,7 @@ resources:
                 allow_observe: true,
                 interactive: false,
                 show_task_output: true,
+                verbose: false,
             },
             &mut io::empty(),
             &mut out,
@@ -2487,10 +2506,13 @@ resources:
         };
         let error = apply::run(
             &request,
-            true,
-            false,
+            apply::ApplyOptions {
+                yes: true,
+                dry_run: false,
+                interactive: false,
+                verbose: false,
+            },
             &mut io::empty(),
-            false,
             &mut Unwritable,
             &mut Vec::new(),
         )
@@ -2630,6 +2652,7 @@ resources:
                     config: Some(fixture.root.join("config.yaml").into_os_string()),
                     root: None,
                     allow_observe: false,
+                    verbose: false,
                 },
                 Command::Status {
                     config: Some(fixture.root.join("config.yaml").into_os_string()),

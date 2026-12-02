@@ -156,7 +156,7 @@ Their complete contract is defined by [Inspection](inspection.md).
 ### `loadout plan`
 
 ```text
-loadout plan [--config <path>] [<profile-id>] [--allow-observe]
+loadout plan [--config <path>] [<profile-id>] [--allow-observe] [--verbose]
 ```
 
 The command resolves the selected root profile, loads Known state, inspects relevant targets, and produces a Plan.
@@ -168,7 +168,7 @@ It does not acquire the exclusive state lock, write state, create an operation r
 ### `loadout apply`
 
 ```text
-loadout apply [--config <path>] [<profile-id>] [--yes] [--dry-run] [--allow-observe] [--show-task-output]
+loadout apply [--config <path>] [<profile-id>] [--yes] [--dry-run] [--allow-observe] [--show-task-output] [--verbose]
 ```
 
 Without a positional profile ID, the environment configuration MUST provide `default_profile`.
@@ -201,14 +201,17 @@ This explanation adds no confirmation step and does not change `--yes` semantics
 The default output is human-readable text.
 Its wording and column layout are not a machine-readable output contract in current version.
 
-For `plan` and `apply`, output identifies:
+For `plan` and `apply` (including `--dry-run`), the Plan output identifies:
 
 - whether the plan is executable or blocked;
-- every planned action and its fully qualified resource ID;
+- every planned action other than `noop` and its fully qualified resource ID;
 - each action's target when applicable and its reason; and
 - every blocking diagnostic with the affected resource or path when available.
 
-The report also identifies each Desired resource's effective phase and whether its source is its own declaration or the winning include path, and each normalized direct dependency with its declaration source. A recorded-order conflict identifies both directions and sources, the conservative rebuild set, and the full stale-removal and reapply procedure. This applies when the Plan has no resource actions.
+The default report summarizes executable Plans with the counts of planned changes and already satisfied resources, and explicitly reports when there are no changes.
+It shows the effective phase and normalized direct dependencies with their sources for listed actions with those Desired facts.
+With `--verbose`, it also lists every `noop` and reports effective phase and normalized direct dependencies with their sources for every Desired resource.
+A recorded-order conflict identifies both directions and sources, the conservative rebuild set, and the full stale-removal and reapply procedure in either display mode, including when the Plan has no resource actions.
 When ordering blocks a plan, the diagnostic identifies the affected resource and distinguishes unsupported action roles, an unproved direct predecessor, an unproved recorded predecessor, an unproved topology publication, and a dependency cycle. It does not describe these conditions as an unsupported resource action.
 
 For `validate`, output identifies the selected root and its checked closure and every diagnostic.

@@ -263,6 +263,14 @@ fn native_task_process_bounds_output_and_publishes_verified_known() {
     assert!(!fixture.root.join("runtime-config").exists());
 
     let before = fixture.snapshot();
+    let compact = run(&fixture, "plan", &["--allow-observe"], 0);
+    assert_contains(
+        &compact,
+        &["task observe base/job", "No changes. Already satisfied: 1"],
+    );
+    assert!(!compact.contains("noop base/job"), "{compact}");
+    let verbose = run(&fixture, "plan", &["--allow-observe", "--verbose"], 0);
+    assert_contains(&verbose, &["Desired resource: base/job", "noop base/job"]);
     let diff = run(&fixture, "diff", &["--allow-observe"], 0);
     assert_contains(&diff, &["base/job", "satisfied", "exit: Some(0)"]);
     assert!(!diff.contains("stdout: observe-prefix"));

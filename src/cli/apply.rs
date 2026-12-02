@@ -7,35 +7,42 @@ use crate::application::{
 use crate::state::repository::{CommitFailureEffect, OperationOutcome};
 use std::io::{self, BufRead, Write};
 
+pub(super) struct ApplyOptions {
+    pub(super) yes: bool,
+    pub(super) dry_run: bool,
+    pub(super) interactive: bool,
+    pub(super) verbose: bool,
+}
+
 pub(super) fn run(
     request: &DeclarationRequest,
-    yes: bool,
-    dry_run: bool,
+    options: ApplyOptions,
     input: &mut impl BufRead,
-    interactive: bool,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<u8> {
-    if dry_run {
+    if options.dry_run {
         return super::render_result(
-            apply::dry_run(request).map(|report| render::plan(out, err, &report)),
+            apply::dry_run(request).map(|report| render::plan(out, err, &report, options.verbose)),
             err,
         );
     }
     let mut confirmation_error = None;
     let result = apply::apply_request_with_desired(request, |plan, desired| {
         let confirmation = (|| -> io::Result<bool> {
-            writeln!(out, "executable plan")?;
-            for facts in desired.orchestration().resources() {
-                writeln!(out, "Desired resource: {}", facts.resource_id())?;
-                render::render_orchestration(out, facts)?;
-            }
-            render::planned(out, err, plan)?;
+            render::plan_with_resources(
+                out,
+                err,
+                None,
+                plan,
+                desired.orchestration().resources(),
+                options.verbose,
+            )?;
             out.flush()?;
-            if yes {
+            if options.yes {
                 return Ok(true);
             }
-            if !interactive {
+            if !options.interactive {
                 writeln!(
                     err,
                     "confirmation unavailable: non-interactive apply requires --yes"
@@ -82,12 +89,7 @@ pub(super) fn run(
             recovery,
         }) => {
             render_recovery(out, recovery.as_ref())?;
-            writeln!(out, "blocked plan")?;
-            for facts in &resources {
-                writeln!(out, "Desired resource: {}", facts.resource_id())?;
-                render::render_orchestration(out, facts)?;
-            }
-            render::planned(out, err, &plan)
+            render::plan_with_resources(out, err, None, &plan, &resources, options.verbose)
         }
         Ok(ApplyReport::Declined { recovery, .. }) => {
             render_recovery(out, recovery.as_ref())?;
@@ -96,7 +98,7 @@ pub(super) fn run(
         }
         Err(failure) => {
             render_recovery(err, failure.recovery.as_ref())?;
-            failure_output(err, &failure)?;
+            failure_output(err, &failure, options.verbose)?;
             Ok(failure_exit_code(&failure))
         }
     }
@@ -143,7 +145,7 @@ fn failure_exit_code(failure: &ApplyFailure) -> u8 {
     }
 }
 
-fn failure_output(err: &mut impl Write, failure: &ApplyFailure) -> io::Result<()> {
+fn failure_output(err: &mut impl Write, failure: &ApplyFailure, verbose: bool) -> io::Result<()> {
     let cause = match &failure.cause {
         ApplyFailureCause::Input(error) => render::query_error(error),
         ApplyFailureCause::Lifecycle(ApplyError::State(error)) => render::state_error(error),
@@ -163,11 +165,11 @@ fn failure_output(err: &mut impl Write, failure: &ApplyFailure) -> io::Result<()
                 .unwrap_or_default()
         )?;
     }
-    if let Some(plan) = &failure.plan {
+    if let Some(report) = &failure.plan {
         writeln!(
             err,
             "plan: {}; actions at failure:",
-            if plan.is_executable() {
+            if report.plan.is_executable() {
                 "executable"
             } else {
                 "blocked"
@@ -175,7 +177,13 @@ fn failure_output(err: &mut impl Write, failure: &ApplyFailure) -> io::Result<()
         )?;
         // Use a separate buffer so diagnostics and actions can share stderr in order.
         let mut diagnostics = Vec::new();
-        render::planned(err, &mut diagnostics, plan)?;
+        render::planned(
+            err,
+            &mut diagnostics,
+            &report.plan,
+            &report.resources,
+            verbose,
+        )?;
         err.write_all(&diagnostics)?;
     }
     writeln!(err, "committed actions: {}", failure.committed.len())?;
@@ -231,6 +239,7 @@ pub(super) struct TaskOptions {
     pub(super) allow_observe: bool,
     pub(super) interactive: bool,
     pub(super) show_task_output: bool,
+    pub(super) verbose: bool,
 }
 
 pub(super) fn run_tasks(
@@ -299,8 +308,9 @@ pub(super) fn run_tasks(
         return Err(error);
     }
     let out = output.into_inner();
+    let resources = resolved.desired().orchestration().resources();
     if !plan.is_executable() {
-        return render::planned(out, err, &plan);
+        return render::plan_with_resources(out, err, None, &plan, resources, options.verbose);
     }
     let mut confirmation_error = None;
     let mut process_output_error = None;
@@ -318,12 +328,7 @@ pub(super) fn run_tasks(
             }
             let result = (|| -> io::Result<bool> {
                 let out = &mut **output.borrow_mut();
-                writeln!(out, "executable plan")?;
-                for facts in resolved.desired().orchestration().resources() {
-                    writeln!(out, "Desired resource: {}", facts.resource_id())?;
-                    render::render_orchestration(out, facts)?;
-                }
-                render::planned(out, err, &plan)?;
+                render::plan_with_resources(out, err, None, &plan, resources, options.verbose)?;
                 writeln!(
                     out,
                     "Task authors are responsible for external effects. Loadout cannot isolate them or detect secrets."
@@ -587,7 +592,7 @@ mod tests {
                 };
                 assert_eq!(failure_exit_code(&failure), 1);
                 let mut output = Vec::new();
-                failure_output(&mut output, &failure).unwrap();
+                failure_output(&mut output, &failure, false).unwrap();
                 let text = String::from_utf8(output).unwrap();
                 for expected in [
                     needle,

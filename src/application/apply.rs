@@ -27,6 +27,8 @@ use crate::state::repository::{
     StateRepositoryError,
 };
 
+use super::queries::PlanReport;
+
 /// Failure stage is independent of error type (notably recovery vs execution uncertainty).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ApplyStage {
@@ -64,7 +66,7 @@ pub(crate) struct ApplyFailure {
     pub(crate) commit_failure: Option<CommitFailureEffect>,
     /// Only actions whose success commit returned successfully.
     pub(crate) committed: Vec<FullyQualifiedResourceId>,
-    pub(crate) plan: Option<Plan>,
+    pub(crate) plan: Option<PlanReport>,
     pub(crate) recovery: Option<RecoveryReport>,
 }
 
@@ -217,7 +219,6 @@ fn apply_request_with_hooks_and_after_planning(
             &actual,
             &directory_actual,
         );
-        visible_plan = Some(fresh_plan.clone());
         after_planning(&fresh_plan);
         if !fresh_plan.is_executable() {
             return Ok(ApplyReport::Blocked {
@@ -226,6 +227,11 @@ fn apply_request_with_hooks_and_after_planning(
                 recovery: recovery.clone(),
             });
         }
+        visible_plan = Some(PlanReport {
+            profile: resolved.desired().root_profile().clone(),
+            plan: fresh_plan.clone(),
+            resources: resolved.desired().orchestration().resources().to_vec(),
+        });
         stage = ApplyStage::Preflight;
         let executor = FileLinkExecutor::new(request.context.home_directory().as_ref())
             .map_err(|error| lifecycle(ApplyError::InitialInspection(error)))?;

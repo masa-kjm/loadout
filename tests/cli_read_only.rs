@@ -1073,24 +1073,25 @@ fn read_only_processes_do_not_acquire_the_exclusive_state_lock() {
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
         0
     );
-    expect(f.run(&["diff"]), 0, &["Known resources: 0"]);
-    for command in ["validate", "plan"] {
-        expect(
-            f.run(&[command, "--config", "../portable/config.yaml"]),
-            0,
-            &["base"],
+    let config = "../portable/config.yaml";
+    f.state(json!({"base/item": f.known("target")}), Value::Null);
+    expect(f.run(&["validate", "--config", config]), 0, &["base"]);
+    for (args, array) in [
+        (&["plan", "--config", config][..], "actions"),
+        (&["status", "--config", config], "resources"),
+        (&["diff"], "resources"),
+        (&["profile", "list", "--config", config], "profiles"),
+        (&["resource", "list", "--config", config], "resources"),
+        (&["resource", "list", "--known"], "resources"),
+        (&["config", "list", "--config", config], "stores"),
+    ] {
+        let output = cross_format_output(&f, args, 0);
+        assert_eq!(
+            json_report(output, 0)[array].as_array().unwrap().len(),
+            1,
+            "{args:?}"
         );
     }
-    expect(
-        f.run(&["status", "--config", "../portable/config.yaml"]),
-        0,
-        &["status profile: base"],
-    );
-    expect(
-        f.run(&["resource", "list", "--known"]),
-        0,
-        &["Known resources: 0"],
-    );
 }
 
 #[cfg(unix)]
@@ -1413,6 +1414,137 @@ fn check_list(fixture: &Fixture, args: &[&str], text_rows: &[&str], expected: Va
         successful_json_report(fixture.run(&[args, &["--format", "json"]].concat())),
         expected,
     );
+}
+
+fn cross_format_output(fixture: &Fixture, args: &[&str], code: i32) -> Output {
+    let default = fixture.run(args);
+    let explicit = fixture.run(&[args, &["--format", "text"]].concat());
+    assert_eq!(
+        default.status.code(),
+        Some(code),
+        "{args:?}: {}",
+        text(&default)
+    );
+    assert_eq!(explicit.status.code(), default.status.code());
+    assert_eq!(explicit.stdout, default.stdout);
+    assert_eq!(explicit.stderr, default.stderr);
+
+    let structured = fixture.run(&[args, &["--format", "json"]].concat());
+    assert_eq!(
+        structured.status.code(),
+        default.status.code(),
+        "{args:?}: {}",
+        text(&structured)
+    );
+    if default.stdout.is_empty() {
+        assert!(
+            structured.stdout.is_empty(),
+            "{args:?}: {}",
+            text(&structured)
+        );
+        assert!(!default.stderr.is_empty(), "{args:?}");
+        assert!(!structured.stderr.is_empty(), "{args:?}");
+    }
+    structured
+}
+
+#[test]
+fn empty_reports_share_their_text_exit_status_and_json_envelope() {
+    let f = Fixture::new();
+    let config = "../portable/config.yaml";
+    f.write(
+        "portable/profiles/base.yaml",
+        "schema_version: 7\nid: base\nresources: {}\n",
+    );
+
+    for (args, field) in [
+        (&["plan", "--config", config][..], "actions"),
+        (&["status", "--config", config], "resources"),
+        (&["resource", "list", "--config", config], "resources"),
+        (&["resource", "list", "--known"], "resources"),
+        (&["diff"], "resources"),
+    ] {
+        let output = cross_format_output(&f, args, 0);
+        assert_eq!(json_report(output, 0)[field], json!([]), "{args:?}");
+    }
+
+    fs::remove_file(f.path("portable/profiles/base.yaml")).unwrap();
+    f.write(
+        "portable/config.yaml",
+        "schema_version: 2\nprofile_discovery: {paths: [profiles]}\nstores: {}\n",
+    );
+    let profiles = cross_format_output(&f, &["profile", "list", "--config", config], 0);
+    assert_eq!(json_report(profiles, 0)["profiles"], json!([]));
+    let settings = cross_format_output(&f, &["config", "list", "--config", config], 0);
+    assert_eq!(json_report(settings, 0)["stores"], json!([]));
+    assert!(!f.path("state/loadout").exists());
+}
+
+#[test]
+fn failure_formats_preserve_exit_classes_and_report_boundaries() {
+    let f = Fixture::new();
+    let config = "../portable/config.yaml";
+    f.write("home/target", "unmanaged target");
+    let blocked = cross_format_output(&f, &["plan", "--config", config], 2);
+    assert_eq!(json_report(blocked, 2)["executable"], false);
+
+    f.write("state/loadout/state.json", "invalid state");
+    for args in [
+        &["plan", "--config", config][..],
+        &["status", "--config", config],
+        &["diff"],
+        &["resource", "list", "--known"],
+    ] {
+        assert!(
+            cross_format_output(&f, args, 1).stdout.is_empty(),
+            "{args:?}"
+        );
+    }
+
+    for args in [
+        &["profile", "list", "--config", config][..],
+        &["resource", "list", "--config", config],
+        &["config", "list", "--config", config],
+    ] {
+        json_report(cross_format_output(&f, args, 0), 0);
+    }
+
+    f.state(json!({}), Value::Null);
+    f.write("portable/config.yaml", "invalid configuration");
+    for args in [
+        &["profile", "list", "--config", config][..],
+        &["resource", "list", "--config", config],
+        &["config", "list", "--config", config],
+    ] {
+        assert!(
+            cross_format_output(&f, args, 2).stdout.is_empty(),
+            "{args:?}"
+        );
+    }
+    let status = cross_format_output(&f, &["status", "--config", config], 2);
+    assert_eq!(
+        json_report(status, 2)["diagnostics"][0]["kind"],
+        "desired_unavailable"
+    );
+    f.write("config/loadout/loadout.yaml", "invalid runtime");
+    for args in [&["resource", "list", "--known"][..], &["diff"]] {
+        assert_eq!(
+            json_report(cross_format_output(&f, args, 0), 0)["resources"],
+            json!([])
+        );
+    }
+}
+
+#[test]
+fn config_list_distinguishes_a_missing_document_from_io() {
+    let f = Fixture::new();
+    let path = "../portable/missing.yaml";
+    let args = ["config", "list", "--config", path];
+    let missing = cross_format_output(&f, &args, 2);
+    assert!(missing.stdout.is_empty());
+    fs::create_dir(f.path("portable/missing.yaml")).unwrap();
+    let io_failure = cross_format_output(&f, &args, 1);
+    assert!(io_failure.stdout.is_empty());
 }
 
 #[test]

@@ -179,8 +179,40 @@ loadout diff
 loadout profile list
 loadout resource list
 loadout resource list --known
+loadout config list
 ```
 
-`status` compares desired, recorded, and observed resources. `diff` reports drift for recorded resources without reading the selected profile. The list commands show profile declarations, desired resources, or recorded resources. These commands do not repair targets; review a fresh `plan` before applying changes. See [Inspection](specs/inspection.md).
+`status` compares the selected Desired definitions, Known records, and Actual observations. `diff` reports drift against Known records without reading portable configuration or profiles. Both display differences, unavailable observations, and unfinished operations. `status` counts healthy resources, and `diff` counts expected observations. Review a fresh `plan` before applying changes. See [Inspection](specs/inspection.md).
+
+A copied file can count as healthy in `status` when its definition matches and its target still matches the recorded content. `plan` compares the current source with that recorded content to determine whether to replace the copy.
+
+`profile list` lists discovered declarations. `resource list` lists the selected root's resolved resources, and `resource list --known` lists recorded resources. `config list` shows the selected configuration path, default profile, and configured stores. Each list includes all entries in its view.
+
+### Choose a report format
+
+| Command | Default text | `--verbose` text |
+| --- | --- | --- |
+| `plan` | Executability, planned changes and reasons, and blocking diagnostics. An executable plan counts changes and satisfied resources. | Include no-op actions and phase and dependency details for every Desired resource. |
+| `status` | Definition differences, resources on one side only, drift, unavailable observations, and unfinished operations. | Include healthy resources and their observations. |
+| `diff` | Drift, unavailable observations, and unfinished operations. | Include expected observations for Known resources. |
+| `profile list`, `resource list` (Desired or `--known`), `config list` | All entries with identifying details. | |
+
+For example, run `loadout status --verbose` to see observations that the default summary counts. All the commands in the table also accept `--format text` for the default text. Use `--format json` for a complete report you can save or filter in a script.
+
+```sh
+loadout plan --format json
+loadout status --format json
+loadout diff --format json
+loadout profile list --format json
+loadout resource list --format json
+loadout resource list --known --format json
+loadout config list --format json
+```
+
+JSON includes every row, so use `--verbose` only with text. Read the command's exit status alongside stdout. A blocked plan returns `2` with a report, and an unavailable observation can return `1` with a partial `status` or `diff` report. A failure before a report is available leaves stdout empty. When a report is available, stdout contains one JSON object with `format_version` set to `1`. Prompts and warnings go to stderr.
+
+Task observation permissions apply in either format. In an interactive terminal, deny, allow once, or save approval permanently. For a non-interactive run, use `--allow-observe` to grant permission for that invocation. Only the permanent choice saves approval, and Loadout saves it before the observe command starts. See [CLI Output](specs/cli.md#output) and [Task Observation](specs/task.md#hashes-and-observation).
+
+### Migrate older configurations
 
 If your existing profile or state files use an older supported schema, run `loadout migrate --config <path>` before normal lifecycle commands. Migration previews the complete document inventory and any broader phase ordering before confirmation. A schema-5 state can advance to schema 6 only without an active operation or recorded topology. If it rejects nonempty topology, finish old-schema removal and recovery until both recorded topology arrays are empty; do not edit state by hand. If it rejects ambiguous child phases or qualified dependencies, reorganize the affected root phases or parent dependency declarations, then rerun migration. See [Migration](specs/migration.md).

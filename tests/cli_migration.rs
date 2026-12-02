@@ -625,7 +625,7 @@ fn schema_seven_task_cli_requires_observation_permission_and_resolves_uncertaint
         .unwrap();
     assert_eq!(action["status"], "uncertain");
     let before_recovery = fixture.snapshot();
-    let partial = run("status", &[]);
+    let partial = run("status", &["--verbose"]);
     let report = text(&partial);
     for expected in [
         "base/item",
@@ -638,6 +638,21 @@ fn schema_seven_task_cli_requires_observation_permission_and_resolves_uncertaint
         assert!(report.contains(expected), "{report}");
     }
     check(partial, 1);
+    let partial = run("status", &["--format", "json"]);
+    assert_eq!(partial.status.code(), Some(1), "{}", text(&partial));
+    let report: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(report["active_operation"]["operation_id"], operation_id);
+    let actions = report["active_operation"]["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["resource_id"], "base/item");
+    assert_eq!(actions[0]["status"], "succeeded");
+    assert_eq!(
+        actions[0]["target_path"]["display"],
+        work.join("linked-target").display().to_string()
+    );
+    assert_eq!(actions[1]["action_id"], action_id.as_str());
+    assert_eq!(actions[1]["status"], "uncertain");
+    assert!(actions[1].get("target_path").is_none());
     check(run("apply", &["--yes"]), 2);
     assert_eq!(fixture.snapshot(), before_recovery);
     check(fixture.run(&["resolve", operation_id, action_id]), 0);
@@ -710,7 +725,7 @@ fn schema_seven_task_cli_requires_observation_permission_and_resolves_uncertaint
     assert!(!text(&successful).contains("captured-marker"));
     check(successful, 0);
     check(fixture.run(&["diff"]), 1);
-    let diff = fixture.run(&["diff", "--allow-observe"]);
+    let diff = fixture.run(&["diff", "--allow-observe", "--verbose"]);
     assert!(text(&diff).contains("satisfied"));
     check(diff, 0);
     let known = fixture.run(&["resource", "show", "--known", "base/job"]);

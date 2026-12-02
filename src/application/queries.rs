@@ -52,7 +52,8 @@ pub(crate) struct ValidationReport {
 
 #[derive(Debug)]
 pub(crate) struct DiffReport {
-    pub(crate) resources: Vec<(FullyQualifiedResourceId, ActualResource)>,
+    pub(crate) resources: Vec<StatusResource>,
+    pub(crate) inspection_initialization_error: Option<TargetInspectionError>,
     pub(crate) active_operation: Option<OperationRecord>,
 }
 
@@ -109,16 +110,30 @@ pub(crate) struct TaskInspectionReport {
     pub(crate) task_resources: Vec<TaskStatusResource>,
     pub(crate) active_operation: Option<TaskOperationDocument>,
     pub(crate) has_unavailable_observation: bool,
+    pub(crate) inspection_initialization_error: Option<TargetInspectionError>,
 }
 
 #[derive(Debug)]
 pub(crate) struct TaskStatusResource {
     pub(crate) resource_id: FullyQualifiedResourceId,
-    pub(crate) desired: bool,
-    pub(crate) known: bool,
+    pub(crate) desired: Option<InspectionTaskDefinition>,
+    pub(crate) known: Option<InspectionKnownTask>,
     pub(crate) definitions_match: Option<bool>,
     pub(crate) desired_actual: Option<TaskActual>,
     pub(crate) known_actual: Option<TaskActual>,
+}
+
+#[derive(Debug)]
+pub(crate) struct InspectionTaskDefinition {
+    pub(crate) definition_hash: String,
+    pub(crate) effect_key: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct InspectionKnownTask {
+    pub(crate) definition: InspectionTaskDefinition,
+    pub(crate) origin: crate::state::task_record::TaskKnownOrigin,
+    pub(crate) resolution_id: Option<String>,
 }
 
 /// The declaration portion of a status report.
@@ -164,6 +179,10 @@ pub(crate) enum StatusRelationship {
 }
 
 impl StatusResource {
+    pub(crate) fn is_unavailable(&self) -> bool {
+        matches!(self.actual, StatusActual::Unavailable(_))
+    }
+
     /// Classifies Desired/Known association without deriving an action or ownership decision.
     pub(crate) fn relationship(&self) -> StatusRelationship {
         match (&self.desired, &self.known) {
@@ -279,10 +298,29 @@ pub(crate) fn planner_known_tasks(
 
 /// Keeps existing file-only command contracts while routing task state and declarations together.
 pub(crate) fn task_command_required(request: &DeclarationRequest) -> bool {
+    task_declarations_present(request) || task_state_present(request.context.state_directory())
+}
+
+fn task_declarations_present(request: &DeclarationRequest) -> bool {
     matches!(
         validate_current_profile_schemas(request),
         Err(QueryError::Resolution(ResolverError::TaskNotEnabled { .. }))
-    ) || task_state_present(request.context.state_directory())
+    )
+}
+
+/// Validates state before probing the selected declaration for task support.
+pub(crate) fn status_task_command_required(
+    request: &DeclarationRequest,
+    repository: &StateRepository,
+) -> Result<bool, QueryError> {
+    match TaskStateDocument::load(repository.state_directory()) {
+        Ok(state) if state.contains_task_history() => return Ok(true),
+        Ok(_) => (),
+        Err(_) => {
+            repository.load().map_err(QueryError::State)?;
+        }
+    }
+    Ok(task_declarations_present(request))
 }
 
 pub(crate) fn task_state_present(state_directory: &crate::domain::paths::ResolvedPath) -> bool {
@@ -782,11 +820,10 @@ pub(crate) fn task_status(
         };
     let desired = resolved.desired();
     let known = state.file_known().map_err(QueryError::TaskState)?;
-    let (file_resources, mut unavailable) = task_file_status_resources(
-        Some(desired),
-        &known,
-        request.context.home_directory().as_path(),
-    );
+    let (file_resources, inspection_initialization_error) =
+        file_status_resources(Some(desired), &known, || {
+            FileLinkInspector::new(request.context.home_directory().as_path())
+        });
     let environment_config = request
         .context
         .environment_config_path()
@@ -805,12 +842,13 @@ pub(crate) fn task_status(
         approvals,
         report_observation,
     );
-    unavailable |= task_resources.iter().any(|resource| {
-        [resource.desired_actual, resource.known_actual]
-            .into_iter()
-            .flatten()
-            .any(|actual| !matches!(actual, TaskActual::Satisfied | TaskActual::Unsatisfied))
-    });
+    let unavailable = file_resources.iter().any(StatusResource::is_unavailable)
+        || task_resources.iter().any(|resource| {
+            [resource.desired_actual, resource.known_actual]
+                .into_iter()
+                .flatten()
+                .any(|actual| !matches!(actual, TaskActual::Satisfied | TaskActual::Unsatisfied))
+        });
     Ok(TaskInspectionReport {
         root_profile: Some(desired.root_profile().clone()),
         desired_error: None,
@@ -818,6 +856,7 @@ pub(crate) fn task_status(
         task_resources,
         active_operation,
         has_unavailable_observation: unavailable,
+        inspection_initialization_error,
     })
 }
 
@@ -858,8 +897,8 @@ pub(crate) fn task_diff(
 ) -> Result<TaskInspectionReport, QueryError> {
     let state = TaskStateDocument::load(state_directory).map_err(QueryError::TaskState)?;
     let known = state.file_known().map_err(QueryError::TaskState)?;
-    let (file_resources, mut unavailable) =
-        task_file_status_resources(None, &known, home.as_path());
+    let (file_resources, inspection_initialization_error) =
+        file_status_resources(None, &known, || FileLinkInspector::new(home.as_path()));
     let task_resources = task_status_resources(
         None,
         &state,
@@ -870,11 +909,12 @@ pub(crate) fn task_diff(
         approvals,
         report_observation,
     );
-    unavailable |= task_resources.iter().any(|resource| {
-        resource.known_actual.is_some_and(|actual| {
-            !matches!(actual, TaskActual::Satisfied | TaskActual::Unsatisfied)
-        })
-    });
+    let unavailable = file_resources.iter().any(StatusResource::is_unavailable)
+        || task_resources.iter().any(|resource| {
+            resource.known_actual.is_some_and(|actual| {
+                !matches!(actual, TaskActual::Satisfied | TaskActual::Unsatisfied)
+            })
+        });
     Ok(TaskInspectionReport {
         root_profile: None,
         desired_error: None,
@@ -882,6 +922,7 @@ pub(crate) fn task_diff(
         task_resources,
         active_operation: state.operation().cloned(),
         has_unavailable_observation: unavailable,
+        inspection_initialization_error,
     })
 }
 
@@ -905,14 +946,15 @@ fn unavailable_task_report(
         task_resources: Vec::new(),
         active_operation,
         has_unavailable_observation: false,
+        inspection_initialization_error: None,
     }
 }
 
-fn task_file_status_resources(
+fn file_status_resources(
     desired: Option<&ResolvedDesired>,
     known: &KnownState,
-    home: &std::path::Path,
-) -> (Vec<StatusResource>, bool) {
+    initialize_inspector: impl FnOnce() -> Result<FileLinkInspector, TargetInspectionError>,
+) -> (Vec<StatusResource>, Option<TargetInspectionError>) {
     let mut desired_by_id = desired
         .into_iter()
         .flat_map(ResolvedDesired::variants)
@@ -930,14 +972,16 @@ fn task_file_status_resources(
         .chain(known_by_id.keys())
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    let inspector = FileLinkInspector::new(home).ok();
-    let mut unavailable = false;
+    if ids.is_empty() {
+        return (Vec::new(), None);
+    }
+    let inspector = initialize_inspector();
     let mut resources = Vec::new();
     for id in ids {
         let desired_resource = desired_by_id.remove(&id);
         let known_resource = known_by_id.remove(&id);
         let actual = match &inspector {
-            Some(inspector) => {
+            Ok(inspector) => {
                 let result = match (&known_resource, &desired_resource) {
                     (Some(KnownResource::FileLink(known)), _) => inspector
                         .inspect_target_for_expected_link(known.target_path(), known.link_target())
@@ -973,16 +1017,10 @@ fn task_file_status_resources(
                 };
                 match result {
                     Ok(actual) => StatusActual::Available(actual),
-                    Err(error) => {
-                        unavailable = true;
-                        StatusActual::Unavailable(StatusUnavailable::Observation(error))
-                    }
+                    Err(error) => StatusActual::Unavailable(StatusUnavailable::Observation(error)),
                 }
             }
-            None => {
-                unavailable = true;
-                StatusActual::Unavailable(StatusUnavailable::InspectorInitialization)
-            }
+            Err(_) => StatusActual::Unavailable(StatusUnavailable::InspectorInitialization),
         };
         resources.push(StatusResource {
             resource_id: id,
@@ -991,7 +1029,7 @@ fn task_file_status_resources(
             actual,
         });
     }
-    (resources, unavailable)
+    (resources, inspector.err())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1077,13 +1115,28 @@ fn task_status_resources(
                     _ => TaskActual::InspectionError(TaskInspectionError::Unavailable),
                 }
             });
+            let desired = desired_task.map(|task| InspectionTaskDefinition {
+                definition_hash: task_definition_hash(task).as_str().to_owned(),
+                effect_key: task.effect_key().map(str::to_owned),
+            });
+            let known = known_task.map(|task| InspectionKnownTask {
+                definition: InspectionTaskDefinition {
+                    definition_hash: task.definition_hash.clone(),
+                    effect_key: task.effect.effect_key.clone(),
+                },
+                origin: task.effect.origin,
+                resolution_id: task.effect.resolution_id.clone(),
+            });
             TaskStatusResource {
                 resource_id,
-                desired: desired_task.is_some(),
-                known: known_task.is_some(),
-                definitions_match: desired_task.zip(known_task).map(|(desired, known)| {
-                    task_definition_hash(desired).as_str() == known.definition_hash
-                }),
+                definitions_match: desired
+                    .as_ref()
+                    .zip(known.as_ref())
+                    .map(|(desired, known)| {
+                        desired.definition_hash == known.definition.definition_hash
+                    }),
+                desired,
+                known,
                 desired_actual,
                 known_actual,
             }
@@ -1111,85 +1164,11 @@ fn status_with_inspector(
             });
         }
     };
-    let (inspector, inspection_initialization_error) =
-        match initialize_inspector(request.context.home_directory().as_ref()) {
-            Ok(inspector) => (Some(inspector), None),
-            Err(error) => (None, Some(error)),
-        };
-    let mut desired_by_id = desired
-        .variants()
-        .iter()
-        .cloned()
-        .map(|resource| (resource.resource_id().clone(), resource))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let mut known_by_id = state
-        .known()
-        .variants()
-        .cloned()
-        .map(|resource| (resource.resource_id().clone(), resource))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let resource_ids = desired_by_id
-        .keys()
-        .chain(known_by_id.keys())
-        .cloned()
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut resources = Vec::new();
-    let mut has_unavailable_observation = false;
-    for resource_id in resource_ids {
-        let desired_resource = desired_by_id.remove(&resource_id);
-        let known_resource = known_by_id.remove(&resource_id);
-        let actual = if let Some(inspector) = &inspector {
-            let observation = match (&known_resource, &desired_resource) {
-                (Some(KnownResource::FileLink(known)), _) => inspector
-                    .inspect_target_for_expected_link(known.target_path(), known.link_target())
-                    .map(ActualResource::from),
-                (Some(KnownResource::FileCopy(known)), _) => inspector
-                    .inspect_target_for_expected_copy(
-                        known.target_path(),
-                        known.content_fingerprint(),
-                    )
-                    .map(ActualResource::from),
-                (None, Some(ResolvedResource::FileLink(desired))) => inspector
-                    .inspect_target_for_desired_link(desired.target_path(), desired.link_target())
-                    .map(ActualResource::from),
-                (None, Some(ResolvedResource::FileCopy(desired))) => inspector
-                    .inspect_target_for_desired_copy(desired.target_path())
-                    .map(ActualResource::from),
-                (Some(KnownResource::DirectoryLink(known)), _) => inspector
-                    .inspect_target_for_expected_directory_link(
-                        known.target_path(),
-                        known.link_target(),
-                    )
-                    .map(ActualResource::from),
-                (None, Some(ResolvedResource::DirectoryLink(desired))) => inspector
-                    .inspect_target_for_desired_directory_link(
-                        desired.target_path(),
-                        desired.link_target(),
-                    )
-                    .map(ActualResource::from),
-                (None, Some(ResolvedResource::Task(_))) => {
-                    unreachable!("task observations are not enabled")
-                }
-                (None, None) => unreachable!("the union key has one source"),
-            };
-            match observation {
-                Ok(actual) => StatusActual::Available(actual),
-                Err(error) => {
-                    has_unavailable_observation = true;
-                    StatusActual::Unavailable(StatusUnavailable::Observation(error))
-                }
-            }
-        } else {
-            has_unavailable_observation = true;
-            StatusActual::Unavailable(StatusUnavailable::InspectorInitialization)
-        };
-        resources.push(StatusResource {
-            resource_id,
-            desired: desired_resource,
-            known: known_resource,
-            actual,
+    let (resources, inspection_initialization_error) =
+        file_status_resources(Some(&desired), state.known(), || {
+            initialize_inspector(request.context.home_directory().as_ref())
         });
-    }
+    let has_unavailable_observation = resources.iter().any(StatusResource::is_unavailable);
     Ok(StatusReport {
         active_operation,
         desired: StatusDesired::Available {
@@ -1271,36 +1250,13 @@ pub(crate) fn diff(
     repository: &StateRepository,
 ) -> Result<DiffReport, QueryError> {
     let state = repository.load().map_err(QueryError::State)?;
-    let mut resources = Vec::new();
-    if state.known().variants().next().is_some() {
-        let inspector = FileLinkInspector::new(home.as_ref()).map_err(QueryError::Inspection)?;
-        for resource in state.known().variants() {
-            let actual = match resource {
-                KnownResource::FileLink(resource) => inspector
-                    .inspect_target_for_expected_link(
-                        resource.target_path(),
-                        resource.link_target(),
-                    )
-                    .map(ActualResource::from),
-                KnownResource::FileCopy(resource) => inspector
-                    .inspect_target_for_expected_copy(
-                        resource.target_path(),
-                        resource.content_fingerprint(),
-                    )
-                    .map(ActualResource::from),
-                KnownResource::DirectoryLink(resource) => inspector
-                    .inspect_target_for_expected_directory_link(
-                        resource.target_path(),
-                        resource.link_target(),
-                    )
-                    .map(ActualResource::from),
-            }
-            .map_err(QueryError::Inspection)?;
-            resources.push((resource.resource_id().clone(), actual));
-        }
-    }
+    let (resources, inspection_initialization_error) =
+        file_status_resources(None, state.known(), || {
+            FileLinkInspector::new(home.as_ref())
+        });
     Ok(DiffReport {
         resources,
+        inspection_initialization_error,
         active_operation: state.active_operation().cloned(),
     })
 }

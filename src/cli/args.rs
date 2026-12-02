@@ -34,11 +34,13 @@ pub(super) enum Command {
     Migrate(MigrationCommand),
     Diff {
         allow_observe: bool,
+        output: InspectionOutput,
     },
     Status {
         config: Option<OsString>,
         root: Option<String>,
         allow_observe: bool,
+        output: InspectionOutput,
     },
     Resolve(ResolveCommand),
     Profile(ProfileCommand),
@@ -95,7 +97,7 @@ enum ParsedCommand {
     #[command(about = "Report drift between recorded state and managed targets.")]
     Diff(ObserveArgs),
     #[command(about = "Report Desired, Known, and observed target facts without planning.")]
-    Status(ProfileArgs),
+    Status(StatusArgs),
     #[command(about = "Preview or manually resolve one uncertain task action.")]
     Resolve(ResolveArgs),
     #[command(about = "Inspect discovered portable profile declarations.")]
@@ -133,10 +135,44 @@ struct ProfileArgs {
     allow_observe: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct InspectionOutput {
+    pub(super) format: OutputFormat,
+    pub(super) verbose: bool,
+}
+
+#[derive(Args)]
+struct InspectionArgs {
+    #[command(flatten)]
+    output: FormatArgs,
+    #[arg(long, help = "Show all resource observations.")]
+    verbose: bool,
+}
+
+impl InspectionArgs {
+    fn parse(self) -> Result<InspectionOutput, Error> {
+        check_output_options(self.output.format, self.verbose)?;
+        Ok(InspectionOutput {
+            format: self.output.format,
+            verbose: self.verbose,
+        })
+    }
+}
+
 #[derive(Args)]
 struct ObserveArgs {
     #[arg(long, help = "Allow task observations for this invocation only.")]
     allow_observe: bool,
+    #[command(flatten)]
+    inspection: InspectionArgs,
+}
+
+#[derive(Args)]
+struct StatusArgs {
+    #[command(flatten)]
+    profile: ProfileArgs,
+    #[command(flatten)]
+    inspection: InspectionArgs,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
@@ -399,6 +435,16 @@ pub(super) enum ResourceCommand {
     },
 }
 
+fn check_output_options(format: OutputFormat, verbose: bool) -> Result<(), Error> {
+    if format == OutputFormat::Json && verbose {
+        return Err(Error::raw(
+            ErrorKind::ArgumentConflict,
+            "--format json cannot be combined with --verbose",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, clap::Error> {
     let args = args.into_iter().collect::<Vec<_>>();
     if args.first().is_some_and(|value| value == "migrate")
@@ -421,12 +467,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             root: args.root,
         },
         ParsedCommand::Plan(args) => {
-            if args.plan.verbose && args.output.format == OutputFormat::Json {
-                return Err(Error::raw(
-                    ErrorKind::ArgumentConflict,
-                    "--format json cannot be combined with --verbose",
-                ));
-            }
+            check_output_options(args.output.format, args.plan.verbose)?;
             Command::Plan {
                 config: args.plan.profile.config,
                 root: args.plan.profile.root,
@@ -479,11 +520,13 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         }),
         ParsedCommand::Diff(args) => Command::Diff {
             allow_observe: args.allow_observe,
+            output: args.inspection.parse()?,
         },
         ParsedCommand::Status(args) => Command::Status {
-            config: args.config,
-            root: args.root,
-            allow_observe: args.allow_observe,
+            config: args.profile.config,
+            root: args.profile.root,
+            allow_observe: args.profile.allow_observe,
+            output: args.inspection.parse()?,
         },
         ParsedCommand::Resolve(args) => Command::Resolve(ResolveCommand {
             operation_id: args.operation_id,
@@ -685,12 +728,14 @@ mod tests {
         assert_eq!(
             parse_strings(&["diff"]).unwrap(),
             Command::Diff {
+                output: InspectionOutput::default(),
                 allow_observe: false
             }
         );
         assert_eq!(
             parse_strings(&["status", "--config", "config.yaml", "base"]).unwrap(),
             Command::Status {
+                output: InspectionOutput::default(),
                 config: Some(OsString::from("config.yaml")),
                 root: Some("base".into()),
                 allow_observe: false,

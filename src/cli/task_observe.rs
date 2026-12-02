@@ -41,6 +41,7 @@ impl RequiredObserve {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ObservationSummary {
     pub(super) resource_id: String,
     pub(super) source: TaskObservationSource,

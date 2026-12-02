@@ -147,8 +147,22 @@ pub(crate) struct TaskOperationActionSummary {
     pub(crate) id: String,
     pub(crate) resource_id: String,
     pub(crate) kind: ActionKind,
-    pub(crate) status: String,
-    pub(crate) skip_reason: Option<String>,
+    pub(crate) status: TaskActionStatusRecord,
+    pub(crate) target_path: Option<crate::domain::paths::ResolvedPath>,
+    pub(crate) skip_reason: Option<TaskSkipReason>,
+}
+
+impl From<ActionStatus> for TaskActionStatusRecord {
+    fn from(status: ActionStatus) -> Self {
+        match status {
+            ActionStatus::Pending => Self::Pending,
+            ActionStatus::Running => Self::Running,
+            ActionStatus::Succeeded => Self::Succeeded,
+            ActionStatus::Failed => Self::Failed,
+            ActionStatus::Skipped => Self::Skipped,
+            ActionStatus::Uncertain => Self::Uncertain,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -160,7 +174,7 @@ pub(crate) enum RecordedMember {
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum TaskSkipReason {
+pub(crate) enum TaskSkipReason {
     Dependency { blocking_action_id: String },
     GlobalAbort { initiating_action_id: String },
 }
@@ -1541,7 +1555,7 @@ impl TaskOperationDocument {
                     .actions
                     .get(id)
                     .ok_or_else(|| invalid("scheduled action is absent"))?;
-                let (resource_id, kind, status) = match member {
+                let (resource_id, kind, status, target_path) = match member {
                     RecordedMember::Task(action) => (
                         action.resource_id.clone(),
                         match action.kind {
@@ -1549,7 +1563,8 @@ impl TaskOperationDocument {
                             TaskActionKindRecord::Remove => ActionKind::RemoveTask,
                             TaskActionKindRecord::Release => ActionKind::ReleaseTask,
                         },
-                        format!("{:?}", action.status).to_ascii_lowercase(),
+                        action.status,
+                        None,
                     ),
                     RecordedMember::File(wire) => {
                         let action = wire
@@ -1560,24 +1575,18 @@ impl TaskOperationDocument {
                         (
                             action.resource_id().as_str().to_owned(),
                             action.kind(),
-                            format!("{:?}", action.status()).to_ascii_lowercase(),
+                            action.status().into(),
+                            Some(action.target_path().clone()),
                         )
                     }
                 };
-                let skip_reason = self.skip_reasons.get(id).map(|reason| match reason {
-                    TaskSkipReason::Dependency { blocking_action_id } => {
-                        format!("dependency:{blocking_action_id}")
-                    }
-                    TaskSkipReason::GlobalAbort {
-                        initiating_action_id,
-                    } => format!("global_abort:{initiating_action_id}"),
-                });
                 Ok(TaskOperationActionSummary {
                     id: id.clone(),
                     resource_id,
                     kind,
                     status,
-                    skip_reason,
+                    target_path,
+                    skip_reason: self.skip_reasons.get(id).cloned(),
                 })
             })
             .collect()

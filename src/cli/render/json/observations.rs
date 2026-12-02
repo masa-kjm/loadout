@@ -13,13 +13,54 @@ use crate::{
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum FileResult<'a> {
     Missing,
-    ExpectedLink { link_target: ReportPath<'a> },
-    MatchingUnmanagedLink { link_target: ReportPath<'a> },
-    OtherLink { link_target: ReportPath<'a> },
-    ExpectedCopy { content_fingerprint: &'a str },
-    OtherRegularFile { content_fingerprint: &'a str },
-    OtherEntry { entry_kind: &'static str },
-    UnsafePath { parent_safety: &'static str },
+    ExpectedLink {
+        link_target: ReportPath<'a>,
+    },
+    MatchingUnmanagedLink {
+        link_target: ReportPath<'a>,
+    },
+    ExpectedDirectoryLink {
+        link_target: ReportPath<'a>,
+    },
+    MatchingUnmanagedDirectoryLink {
+        link_target: ReportPath<'a>,
+    },
+    OtherLink {
+        link_target: ReportPath<'a>,
+    },
+    ExpectedCopy {
+        content_fingerprint: &'a str,
+    },
+    OtherRegularFile {
+        content_fingerprint: &'a str,
+    },
+    OtherEntry {
+        entry_kind: &'static str,
+    },
+    UnsafePath {
+        parent_safety: &'static str,
+    },
+    Unavailable {
+        reason: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
+impl<'a> FileResult<'a> {
+    pub(super) fn directory(observation: &'a TargetObservation) -> Self {
+        match observation {
+            TargetObservation::ExpectedLink { link_target } => Self::ExpectedDirectoryLink {
+                link_target: ReportPath::new(link_target.as_path().as_path()),
+            },
+            TargetObservation::MatchingUnmanagedLink { link_target } => {
+                Self::MatchingUnmanagedDirectoryLink {
+                    link_target: ReportPath::new(link_target.as_path().as_path()),
+                }
+            }
+            other => other.into(),
+        }
+    }
 }
 
 impl FileResult<'_> {
@@ -150,15 +191,19 @@ impl<'a> From<&'a ObservationSummary> for TaskObservation<'a> {
     fn from(summary: &'a ObservationSummary) -> Self {
         Self {
             resource_id: &summary.resource_id,
-            comparison: match summary.source {
-                TaskObservationSource::Desired => "desired_to_actual",
-                TaskObservationSource::Old => "known_to_actual",
-            },
+            comparison: comparison_name(summary.source),
             kind: "task",
             result: summary.actual.into(),
             exit_code: summary.exit_code,
             stdout_truncated: summary.stdout_truncated,
             stderr_truncated: summary.stderr_truncated,
         }
+    }
+}
+
+pub(super) fn comparison_name(source: TaskObservationSource) -> &'static str {
+    match source {
+        TaskObservationSource::Desired => "desired_to_actual",
+        TaskObservationSource::Old => "known_to_actual",
     }
 }

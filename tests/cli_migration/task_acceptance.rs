@@ -1935,7 +1935,7 @@ fn windows_batch_files_cannot_be_launched_directly_by_any_task_role() {
         };
         let report = run(&fixture, command, flags, code);
         let diagnostic = if role == "observe" {
-            "InspectionError(Unavailable)"
+            "task desired-to-actual: unavailable: inspection_error: Unavailable"
         } else {
             "task runner preflight failed"
         };

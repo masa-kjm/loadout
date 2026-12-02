@@ -492,14 +492,14 @@ fn run_profile(
     err: &mut impl Write,
 ) -> io::Result<u8> {
     match command {
-        args::ProfileCommand::List { config } => {
+        args::ProfileCommand::List { config, format } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
             render_result(
                 queries::profiles(&context)
-                    .map(|report| render::profile_list(out, &report).map(|()| 0)),
+                    .map(|report| render::profile_list(out, &report, format).map(|()| 0)),
                 err,
             )
         }
@@ -528,9 +528,9 @@ fn run_resource(
     err: &mut impl Write,
 ) -> io::Result<u8> {
     match command {
-        args::ResourceCommand::KnownList => render_result(
+        args::ResourceCommand::KnownList { format } => render_result(
             queries::known_resources(&StateRepository::new(machine.state_directory.clone()))
-                .map(|report| render::known_resources(out, &report).map(|()| 0)),
+                .map(|report| render::known_resources(out, &report, format).map(|()| 0)),
             err,
         ),
         args::ResourceCommand::KnownShow { resource_id } => {
@@ -559,14 +559,18 @@ fn run_resource(
                 Err(error) => render_result(Err(error), err),
             }
         }
-        args::ResourceCommand::DesiredList { config, root } => {
+        args::ResourceCommand::DesiredList {
+            config,
+            root,
+            format,
+        } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
             render_result(
                 queries::desired_resources(&DeclarationRequest { context, root })
-                    .map(|report| render::desired_resources(out, &report).map(|()| 0)),
+                    .map(|report| render::desired_resources(out, &report, format).map(|()| 0)),
                 err,
             )
         }
@@ -641,12 +645,13 @@ fn run_config(
                 context.environment_config_path().as_ref(),
             ))
         }
-        args::ConfigCommand::List { config } => {
+        args::ConfigCommand::List { config, format } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
-            queries::configuration_report(&context).map(|report| render::config_list(out, &report))
+            queries::configuration_report(&context)
+                .map(|report| render::config_list(out, &report, format))
         }
         args::ConfigCommand::Get { config, field } => {
             let context = match machine.select(config.as_deref()) {
@@ -1743,6 +1748,33 @@ mod tests {
             state["manual_resolutions"][0]["observation"]["kind"],
             "satisfied"
         );
+        let mut output = Vec::new();
+        let mut errors = Vec::new();
+        assert_eq!(
+            run_command(
+                Command::Resource(args::ResourceCommand::KnownList {
+                    format: args::OutputFormat::Json,
+                }),
+                &fixture.machine(),
+                &mut output,
+                &mut errors,
+            )
+            .unwrap(),
+            0,
+            "{}",
+            String::from_utf8_lossy(&errors)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(
+            report["resources"],
+            serde_json::json!([{
+                "resource_id": "base/job",
+                "kind": "task",
+                "definition_hash": state["resources"]["base/job"]["definition_hash"],
+                "origin": "manual_resolution",
+                "resolution_id": known["resolution_id"],
+            }])
+        );
         assert!(!fixture.root.join("apply-ran").exists());
         assert!(!fixture.root.join("runtime").exists());
     }
@@ -2571,6 +2603,7 @@ resources:
         for command in [
             Command::Profile(args::ProfileCommand::List {
                 config: config.clone(),
+                format: args::OutputFormat::Json,
             }),
             Command::Profile(args::ProfileCommand::Show {
                 config: config.clone(),
@@ -2579,6 +2612,7 @@ resources:
             Command::Resource(args::ResourceCommand::DesiredList {
                 config: config.clone(),
                 root: None,
+                format: args::OutputFormat::Json,
             }),
             Command::Resource(args::ResourceCommand::DesiredShow {
                 config,
@@ -2607,7 +2641,9 @@ resources:
         let _no_targets = test_support::forbid_target_inspection();
         assert_eq!(
             run_command(
-                Command::Resource(args::ResourceCommand::KnownList),
+                Command::Resource(args::ResourceCommand::KnownList {
+                    format: args::OutputFormat::Json
+                }),
                 &fixture.machine(),
                 &mut Vec::new(),
                 &mut Vec::new()

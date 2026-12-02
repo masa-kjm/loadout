@@ -242,6 +242,76 @@ fn expect(output: Output, code: i32, needles: &[&str]) {
     }
 }
 
+fn json_report(output: Output, code: i32) -> Value {
+    assert_eq!(output.status.code(), Some(code), "{}", text(&output));
+    assert!(output.stdout.ends_with(b"\n"), "{}", text(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format_version"], 1, "{report}");
+    report
+}
+
+fn observation<'a>(report: &'a Value, resource_id: &str) -> &'a Value {
+    let resource = report["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resource| resource["resource_id"] == resource_id)
+        .unwrap_or_else(|| panic!("missing resource {resource_id:?} in {report}"));
+    let observations = resource["observations"].as_array().unwrap();
+    assert_eq!(observations.len(), 1, "{resource}");
+    assert_eq!(observations[0]["resource_id"], resource_id);
+    &observations[0]
+}
+
+fn active_link_operation(fixture: &Fixture) -> Value {
+    json!({
+        "id": "interrupted-operation",
+        "desired_hash": format!("sha256:{}", "a".repeat(64)),
+        "actions": {
+            "a1": {
+                "kind": "create_link",
+                "resource_id": "base/pending",
+                "target_path": fixture.path("home/pending"),
+                "precondition": {"target": "missing"},
+                "postcondition": {
+                    "target": "expected_link",
+                    "link_target": fixture.path("store/source"),
+                },
+                "status": "pending",
+            },
+        },
+    })
+}
+
+fn assert_active_link_operation(fixture: &Fixture, report: &Value) {
+    assert_eq!(
+        report["active_operation"],
+        json!({
+            "operation_id": "interrupted-operation",
+            "actions": [{
+                "action_id": "a1",
+                "resource_id": "base/pending",
+                "kind": "create_link",
+                "status": "pending",
+                "target_path": {"display": fixture.path("home/pending").display().to_string()},
+            }],
+        }),
+    );
+}
+
+fn assert_unavailable_diff(fixture: &Fixture, report: &Value, reason: &str, target: &Path) {
+    let unavailable = observation(report, "base/unavailable");
+    assert_eq!(unavailable["comparison"], "known_to_actual");
+    assert_eq!(unavailable["kind"], "file_link");
+    assert_eq!(
+        unavailable["target_path"],
+        json!({"display": target.display().to_string()}),
+    );
+    assert_eq!(unavailable["result"]["status"], "unavailable");
+    assert_eq!(unavailable["result"]["reason"], reason);
+    assert_active_link_operation(fixture, report);
+}
+
 /// A separate process that owns the same operating-system lock used by the state repository.
 #[cfg(unix)]
 struct StateLockWitness {
@@ -758,10 +828,15 @@ fn diff_needs_no_configuration_even_with_unfinished_operation() {
     fs::remove_file(f.path("store/source")).unwrap();
     expect(f.run(&["diff"]), 0, &["Known resources: 0"]);
     let mut actions = serde_json::Map::new();
-    for (index, status) in ["pending", "running", "uncertain"].iter().enumerate() {
+    let statuses = ["pending", "running", "uncertain", "skipped"];
+    for (index, status) in statuses.iter().enumerate() {
         actions.insert(format!("a{index}"), json!({"kind":"create_link","resource_id":format!("base/r{index}"),"target_path":f.path(&format!("home/t{index}")),"precondition":{"target":"missing"},"postcondition":{"target":"expected_link","link_target":f.path("store/source")},"status":status}));
     }
     f.state(json!({}), json!({"id":"operation-fixture","desired_hash":format!("sha256:{}","a".repeat(64)),"actions":actions}));
+    let mut snapshot = state(&f);
+    snapshot["active_operation"]["skip_reasons"]["a3"] =
+        json!({"kind": "global_abort", "initiating_action_id": "a2"});
+    f.write("state/loadout/state.json", &snapshot.to_string());
     expect(
         f.run(&["diff"]),
         0,
@@ -774,6 +849,28 @@ fn diff_needs_no_configuration_even_with_unfinished_operation() {
             "base/r1",
             "base/r2",
         ],
+    );
+    let report = successful_json_report(f.run(&["diff", "--format", "json"]));
+    assert_eq!(report["resources"], json!([]));
+    assert_eq!(
+        report["active_operation"]["operation_id"],
+        "operation-fixture"
+    );
+    let actions = report["active_operation"]["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), statuses.len());
+    for (index, (action, status)) in actions.iter().zip(statuses).enumerate() {
+        assert_eq!(action["action_id"], format!("a{index}"));
+        assert_eq!(action["resource_id"], format!("base/r{index}"));
+        assert_eq!(action["status"], status);
+        assert_eq!(action["kind"], "create_link");
+        assert_eq!(
+            action["target_path"]["display"],
+            f.path(&format!("home/t{index}")).display().to_string(),
+        );
+    }
+    assert_eq!(
+        actions[3]["skip_reason"],
+        json!({"kind": "global_abort", "initiating_action_id": "a2"}),
     );
 }
 
@@ -836,8 +933,25 @@ fn diff_reports_every_observation_and_noop_plan_succeeds_without_mutation() {
     symlink(f.path("wrong"), f.path("home/wrong")).unwrap();
     f.state(json!({"base/expected":f.known("target"),"base/missing":f.known("missing"),"base/file":f.known("file"),"base/wrong":f.known("wrong"),"base/unsafe":f.known("absent/target")}), Value::Null);
     fs::remove_file(f.path("store/source")).unwrap();
+    let compact = f.run(&["diff"]);
+    let explicit = f.run(&["diff", "--format", "text"]);
+    assert_eq!(compact.stdout, explicit.stdout);
+    assert_eq!(compact.stderr, explicit.stderr);
+    assert_eq!(compact.status, explicit.status);
+    assert!(!text(&compact).contains("base/expected"));
     expect(
-        f.run(&["diff"]),
+        compact,
+        0,
+        &[
+            "Expected observations: 1.",
+            "base/missing",
+            "base/file",
+            "base/wrong",
+            "base/unsafe",
+        ],
+    );
+    expect(
+        f.run(&["diff", "--verbose"]),
         0,
         &[
             "base/expected",
@@ -852,6 +966,96 @@ fn diff_reports_every_observation_and_noop_plan_succeeds_without_mutation() {
             "unsafe_path",
         ],
     );
+    let report = successful_json_report(f.run(&["diff", "--format", "json"]));
+    assert_eq!(report["resources"].as_array().unwrap().len(), 5);
+    assert!(report["active_operation"].is_null());
+    for (id, status) in [
+        ("base/expected", "expected_link"),
+        ("base/missing", "missing"),
+        ("base/file", "other_entry"),
+        ("base/wrong", "other_link"),
+        ("base/unsafe", "unsafe_path"),
+    ] {
+        let row = observation(&report, id);
+        assert_eq!(row["comparison"], "known_to_actual");
+        assert_eq!(row["kind"], "file_link");
+        assert_eq!(row["result"]["status"], status);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_reports_independent_drift_and_unfinished_operation_after_observation_failure() {
+    let f = Fixture::new();
+    // A single overlong component is accepted by the lexical path model, but metadata fails on Unix.
+    let overlong = "x".repeat(4096);
+    f.state(
+        json!({"base/unavailable": f.known(&overlong), "base/z-missing": f.known("missing")}),
+        active_link_operation(&f),
+    );
+    let compact = f.run(&["diff"]);
+    assert!(!text(&compact).to_ascii_lowercase().contains("no drift"));
+    expect(
+        compact,
+        1,
+        &[
+            "base/unavailable",
+            "unavailable",
+            "base/z-missing",
+            "missing",
+            "active operation: interrupted-operation",
+            "base/pending",
+            "pending",
+        ],
+    );
+    let report = json_report(f.run(&["diff", "--format", "json"]), 1);
+    assert_unavailable_diff(
+        &f,
+        &report,
+        "observation_failed",
+        &f.path("home").join(overlong),
+    );
+    assert_eq!(
+        observation(&report, "base/z-missing")["result"]["status"],
+        "missing",
+    );
+}
+
+#[test]
+fn diff_preserves_known_targets_and_unfinished_operation_when_inspector_cannot_initialize() {
+    let f = Fixture::new();
+    f.state(
+        json!({"base/unavailable": f.known("target")}),
+        active_link_operation(&f),
+    );
+    let before = f.snapshot();
+    let run = |args: &[&str]| {
+        let mut command = f.command_with_home(&f.path("missing-home"));
+        command.args(args);
+        child::run(command, &f.root)
+    };
+    let compact = run(&["diff"]);
+    assert!(!text(&compact).to_ascii_lowercase().contains("no drift"));
+    expect(
+        compact,
+        1,
+        &[
+            "base/unavailable",
+            f.path("home/target").to_str().unwrap(),
+            "unavailable",
+            "active operation: interrupted-operation",
+            "base/pending",
+            "pending",
+        ],
+    );
+    let report = json_report(run(&["diff", "--format", "json"]), 1);
+    assert_unavailable_diff(
+        &f,
+        &report,
+        "inspector_initialization",
+        &f.path("home/target"),
+    );
+    assert_eq!(f.snapshot(), before);
 }
 
 #[cfg(unix)]
@@ -1028,6 +1232,17 @@ fn status_returns_partial_report_after_an_unavailable_desired_target_observation
         .args(["status", "--config", "../portable/config.yaml"])
         .output()
         .unwrap();
+    let json = f
+        .command()
+        .args([
+            "status",
+            "--config",
+            "../portable/config.yaml",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
         f.snapshot(),
@@ -1035,6 +1250,11 @@ fn status_returns_partial_report_after_an_unavailable_desired_target_observation
         "status changed the unavailable fixture"
     );
 
+    assert!(
+        !text(&output)
+            .to_ascii_lowercase()
+            .contains("no differences")
+    );
     expect(
         output,
         1,
@@ -1042,8 +1262,20 @@ fn status_returns_partial_report_after_an_unavailable_desired_target_observation
             "base/available",
             "missing",
             "base/unavailable",
-            "desired-to-actual: desired_target_observation: unavailable",
+            "desired-to-actual",
+            "unavailable",
         ],
+    );
+    let report = json_report(json, 1);
+    assert_eq!(report["profile_id"], "base");
+    assert_eq!(report["diagnostics"], json!([]));
+    let blank = observation(&report, "base/unavailable");
+    assert_eq!(blank["comparison"], "desired_to_actual");
+    assert_eq!(blank["result"]["status"], "unavailable");
+    assert_eq!(blank["result"]["reason"], "observation_failed");
+    assert_eq!(
+        observation(&report, "base/available")["result"]["status"],
+        "missing",
     );
 }
 
@@ -1165,10 +1397,8 @@ fn dangling_runtime_selection_is_an_error_and_does_not_fall_back() {
 }
 
 fn successful_json_report(output: Output) -> Value {
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     assert!(output.stderr.is_empty(), "{}", text(&output));
-    assert!(output.stdout.ends_with(b"\n"));
-    serde_json::from_slice(&output.stdout).unwrap()
+    json_report(output, 0)
 }
 
 fn check_list(fixture: &Fixture, args: &[&str], text_rows: &[&str], expected: Value) {
@@ -1361,18 +1591,20 @@ fn format_options_are_scoped_and_rejected_before_data_access() {
     let known = unavailable_locations(&["resource", "list", "--known", "--format", "yaml"]);
     assert!(known.stdout.is_empty(), "{}", text(&known));
     expect(known, 2, &["invalid value", "yaml", "--format"]);
-    expect(
-        unavailable_locations(&["plan", "--help"]),
-        0,
-        &["--format", "text", "json", "--verbose"],
-    );
-    for (options, diagnostic) in [
-        (&["--format", "yaml"][..], "invalid value"),
-        (&["--format", "json", "--verbose"][..], "cannot be combined"),
-    ] {
-        let rejected = unavailable_locations(&[&["plan"][..], options].concat());
-        assert!(rejected.stdout.is_empty(), "{}", text(&rejected));
-        expect(rejected, 2, &[diagnostic, "--format"]);
+    for command in ["plan", "status", "diff"] {
+        expect(
+            unavailable_locations(&[command, "--help"]),
+            0,
+            &["--format", "text", "json", "--verbose"],
+        );
+        for (options, diagnostic) in [
+            (&["--format", "yaml"][..], "invalid value"),
+            (&["--format", "json", "--verbose"][..], "cannot be combined"),
+        ] {
+            let rejected = unavailable_locations(&[&[command][..], options].concat());
+            assert!(rejected.stdout.is_empty(), "{}", text(&rejected));
+            expect(rejected, 2, &[diagnostic, "--format"]);
+        }
     }
 
     for command in [
@@ -1380,8 +1612,6 @@ fn format_options_are_scoped_and_rejected_before_data_access() {
         &["validate"],
         &["apply"],
         &["apply", "--dry-run"],
-        &["status"],
-        &["diff"],
         &["migrate"],
         &["resolve"],
         &["profile", "show"],
@@ -1397,13 +1627,6 @@ fn format_options_are_scoped_and_rejected_before_data_access() {
         let rejected = unavailable_locations(&[command, &["--format", "json"]].concat());
         assert!(rejected.stdout.is_empty(), "{}", text(&rejected));
         expect(rejected, 2, &["unexpected argument", "--format"]);
-    }
-    for command in ["status", "diff"] {
-        let help = unavailable_locations(&[command, "--help"]);
-        assert!(!text(&help).contains("--verbose"), "{}", text(&help));
-        let rejected = unavailable_locations(&[command, "--verbose"]);
-        assert!(rejected.stdout.is_empty(), "{}", text(&rejected));
-        expect(rejected, 2, &["unexpected argument", "--verbose"]);
     }
     assert_eq!(f.snapshot(), before);
 }
@@ -1631,28 +1854,11 @@ fn inspection_commands_render_the_selected_declaration_desired_known_and_status_
 #[test]
 fn status_reports_active_operation_when_valid_state_precedes_an_invalid_declaration() {
     let f = Fixture::new();
-    f.state(
-        json!({}),
-        json!({
-            "id":"interrupted-operation",
-            "desired_hash":format!("sha256:{}", "a".repeat(64)),
-            "actions": {
-                "a1": {
-                    "kind":"create_link",
-                    "resource_id":"base/pending",
-                    "target_path":f.path("home/pending"),
-                    "precondition":{"target":"missing"},
-                    "postcondition":{"target":"expected_link","link_target":f.path("store/source")},
-                    "status":"pending"
-                }
-            }
-        }),
-    );
     f.write(
         "portable/profiles/base.yaml",
         "not: a valid profile declaration\n",
     );
-
+    f.state(json!({}), active_link_operation(&f));
     expect(
         f.run(&["status", "--config", "../portable/config.yaml"]),
         2,
@@ -1663,6 +1869,71 @@ fn status_reports_active_operation_when_valid_state_precedes_an_invalid_declarat
             "pending",
         ],
     );
+    for active in [true, false] {
+        let operation = if active {
+            active_link_operation(&f)
+        } else {
+            Value::Null
+        };
+        f.state(json!({"base/item": f.known("target")}), operation);
+        let report = json_report(
+            f.run(&[
+                "status",
+                "--config",
+                "../portable/config.yaml",
+                "--format",
+                "json",
+            ]),
+            2,
+        );
+        assert!(report["profile_id"].is_null());
+        assert_eq!(report["resources"], json!([]));
+        let diagnostics = report["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{report}");
+        assert_eq!(diagnostics[0]["kind"], "desired_unavailable");
+        assert_eq!(diagnostics[0]["reason"], "resolution_failed");
+        assert!(!diagnostics[0]["message"].as_str().unwrap().is_empty());
+        if active {
+            assert_active_link_operation(&f, &report);
+        } else {
+            assert!(report["active_operation"].is_null());
+        }
+    }
+}
+
+#[test]
+fn status_stdout_stays_empty_on_configuration_selection_and_state_failures() {
+    let f = Fixture::new();
+    f.write("state/loadout/state.json", "invalid state");
+    f.write("config/loadout/loadout.yaml", "invalid runtime");
+    let selected = f.run(&["status", "--format", "json"]);
+    assert!(selected.stdout.is_empty(), "{}", text(&selected));
+    expect(selected, 2, &["runtime", "loadout.yaml"]);
+
+    fs::remove_file(f.path("portable/config.yaml")).unwrap();
+    let state_args = ["status", "--config", "../portable/config.yaml", "--format"];
+    for format in ["text", "json"] {
+        let output = f.run(&[&state_args[..], &[format]].concat());
+        assert!(output.stdout.is_empty(), "{}", text(&output));
+        expect(output, 1, &["state"]);
+    }
+    fs::remove_file(f.path("state/loadout/state.json")).unwrap();
+    fs::create_dir(f.path("state/loadout/state.json")).unwrap();
+    let output = f.run(&[&state_args[..], &["json"]].concat());
+    assert!(output.stdout.is_empty(), "{}", text(&output));
+    expect(output, 1, &["state"]);
+
+    fs::remove_dir(f.path("state/loadout/state.json")).unwrap();
+    f.state(json!({}), Value::Null);
+    let report = json_report(f.run(&[&state_args[..], &["json"]].concat()), 1);
+    assert_eq!(report["resources"], json!([]));
+    assert_eq!(report["diagnostics"][0]["kind"], "desired_unavailable");
+    assert_eq!(report["diagnostics"][0]["reason"], "configuration_read");
+    f.write("portable/config.yaml", "invalid portable configuration");
+    let report = json_report(f.run(&[&state_args[..], &["json"]].concat()), 2);
+    assert_eq!(report["resources"], json!([]));
+    assert_eq!(report["diagnostics"][0]["kind"], "desired_unavailable");
+    assert_eq!(report["diagnostics"][0]["reason"], "configuration_invalid");
 }
 
 #[test]
@@ -1678,19 +1949,54 @@ fn copy_inspection_reports_typed_known_and_desired_only_facts_without_side_effec
         Value::Null,
     );
 
+    let diff = f.run(&["diff"]);
+    assert!(!text(&diff).contains("base/copied"));
     expect(
-        f.run(&["diff"]),
+        diff,
         0,
-        &["Known resources: 1", "base/copied", "expected_copy"],
+        &["Known resources: 1", "Expected observations: 1."],
     );
     expect(
-        f.run(&["status", "--config", "../portable/config.yaml"]),
+        f.run(&["diff", "--verbose"]),
+        0,
+        &["base/copied", "expected_copy"],
+    );
+    f.write("store/source", "new source bytes\n");
+    let status = ["status", "--config", "../portable/config.yaml"];
+    let compact = f.run(&status);
+    let explicit = f.run(&[&status[..], &["--format", "text"]].concat());
+    assert_eq!(compact.stdout, explicit.stdout);
+    assert_eq!(compact.stderr, explicit.stderr);
+    assert_eq!(compact.status, explicit.status);
+    assert!(!text(&compact).contains("base/copied"));
+    expect(compact, 0, &["Healthy resources: 1."]);
+    expect(
+        f.run(&[&status[..], &["--verbose"]].concat()),
         0,
         &[
             "definitions_match",
             "recorded_and_expected",
             "expected_copy",
         ],
+    );
+    let report = successful_json_report(f.run(&[&status[..], &["--format", "json"]].concat()));
+    assert_eq!(report["profile_id"], "base");
+    assert_eq!(report["diagnostics"], json!([]));
+    let row = &report["resources"][0];
+    assert_eq!(row["resource_id"], "base/copied");
+    assert_eq!(row["relationship"], "definitions_match");
+    let applied = format!("sha256:{:x}", Sha256::digest(b"content\n"));
+    let current = format!("sha256:{:x}", Sha256::digest(b"new source bytes\n"));
+    assert_eq!(row["known"]["content_fingerprint"], applied);
+    assert_eq!(row["desired"]["content_fingerprint"], current);
+    let observed = observation(&report, "base/copied");
+    assert_eq!(observed["comparison"], "known_to_actual");
+    assert_eq!(observed["result"]["status"], "expected_copy");
+    assert_eq!(observed["result"]["content_fingerprint"], applied);
+    expect(
+        f.run(&["plan", "--config", "../portable/config.yaml"]),
+        0,
+        &["replace_copy", "base/copied"],
     );
 
     f.write(
@@ -1721,6 +2027,33 @@ fn copy_inspection_reports_typed_known_and_desired_only_facts_without_side_effec
             "desired_target_observation",
             "other_regular_file",
         ],
+    );
+    desired_only.state(
+        json!({"base/old-copy": desired_only.known_copy("owned", b"content\n")}),
+        Value::Null,
+    );
+    desired_only.write("home/owned", "content\n");
+    expect(
+        desired_only.run(&status),
+        0,
+        &[
+            "Healthy resources: 0.",
+            "base/copied: desired-to-known: desired_only",
+            "base/old-copy: desired-to-known: known_only",
+            "expected_copy",
+        ],
+    );
+    let report =
+        successful_json_report(desired_only.run(&[&status[..], &["--format", "json"]].concat()));
+    assert_eq!(report["resources"][0]["resource_id"], "base/copied");
+    assert_eq!(report["resources"][0]["relationship"], "desired_only");
+    assert!(report["resources"][0]["known"].is_null());
+    assert_eq!(report["resources"][1]["resource_id"], "base/old-copy");
+    assert_eq!(report["resources"][1]["relationship"], "known_only");
+    assert!(report["resources"][1]["desired"].is_null());
+    assert_eq!(
+        observation(&report, "base/old-copy")["result"]["status"],
+        "expected_copy",
     );
 
     f.write(
@@ -1857,12 +2190,12 @@ fn directory_link_is_reported_by_read_only_commands_without_mutation() {
         ],
     );
     expect(
-        f.run(&["diff"]),
+        f.run(&["diff", "--verbose"]),
         0,
         &["base/nvim", "expected_directory_link"],
     );
     expect(
-        f.run(&["status", "--config", "../portable/config.yaml"]),
+        f.run(&["status", "--config", "../portable/config.yaml", "--verbose"]),
         0,
         &[
             "base/nvim: desired-to-known: definitions_match",

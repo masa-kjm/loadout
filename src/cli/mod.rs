@@ -75,7 +75,11 @@ fn run_with(
             }
         };
     }
-    if let Command::Diff { allow_observe } = command {
+    if let Command::Diff {
+        allow_observe,
+        output,
+    } = command
+    {
         let paths = match StatePaths::from_environment() {
             Ok(paths) => paths,
             Err(error) => return load_error(err, error),
@@ -88,6 +92,7 @@ fn run_with(
             return run_task_diff(
                 &machine,
                 allow_observe,
+                output,
                 &mut io::stdin().lock(),
                 io::stdin().is_terminal() && io::stderr().is_terminal(),
                 out,
@@ -96,7 +101,7 @@ fn run_with(
         }
         return render_result(
             queries::diff(&paths.home, &StateRepository::new(paths.state_directory))
-                .map(|report| render::diff(out, &report)),
+                .map(|report| render::diff(out, &report, output)),
             err,
         );
     }
@@ -116,11 +121,11 @@ fn run_command(
     let result = match command {
         Command::Init { .. } => unreachable!("init returns before machine path selection"),
         Command::Migrate(command) => return run_migration(command, machine, out, err),
-        Command::Diff { .. } => queries::diff(
+        Command::Diff { output, .. } => queries::diff(
             &machine.home,
             &StateRepository::new(machine.state_directory.clone()),
         )
-        .map(|report| render::diff(out, &report)),
+        .map(|report| render::diff(out, &report, output)),
         Command::Validate { config, root } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
@@ -226,30 +231,33 @@ fn run_command(
             config,
             root,
             allow_observe,
+            output,
         } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
             let request = DeclarationRequest { context, root };
-            if queries::task_command_required(&request) {
+            let repository = StateRepository::new(machine.state_directory.clone());
+            let uses_tasks = match queries::status_task_command_required(&request, &repository) {
+                Ok(uses_tasks) => uses_tasks,
+                Err(error) => return render_result(Err(error), err),
+            };
+            if uses_tasks {
                 return run_task_status(
                     &request,
                     machine,
                     allow_observe,
+                    output,
                     &mut io::stdin().lock(),
                     io::stdin().is_terminal() && io::stderr().is_terminal(),
                     out,
                     err,
                 );
             }
-            queries::status(
-                &request,
-                &StateRepository::new(machine.state_directory.clone()),
-            )
-            .map(|report| {
+            queries::status(&request, &repository).map(|report| {
                 let code = status_exit_code(&report);
-                render::status(out, &report).map(|()| code)
+                render::status(out, &report, output).map(|()| code)
             })
         }
         Command::Resolve(command) => {
@@ -359,11 +367,12 @@ fn run_task_plan(
 }
 
 /// Presents task and file status with any permitted observations.
-#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 fn run_task_status(
     request: &DeclarationRequest,
     machine: &MachinePaths,
     allow_observe: bool,
+    output: args::InspectionOutput,
     input: &mut impl BufRead,
     interactive: bool,
     out: &mut impl Write,
@@ -382,7 +391,7 @@ fn run_task_status(
         &required,
         allow_observe,
         interactive,
-        task_observe::ScopeNotice::PromptOnly,
+        task_observe::ScopeNotice::ForAllRequests,
         input,
         err,
     ) {
@@ -392,20 +401,22 @@ fn run_task_status(
             return Ok(1);
         }
     };
-    let report = task_observe::with_observation_output(out, false, |observe| {
-        queries::task_status(request, &approvals, observe)
-    })?;
+    let mut observations = Vec::new();
+    let mut observe = |id: &str, source, observed| {
+        observations.push(task_observe::ObservationSummary::new(id, source, &observed));
+    };
+    let report = queries::task_status(request, &approvals, &mut observe);
     render_result(
-        report.map(|report| render::task_inspection(out, &report, false)),
+        report.map(|report| render::task_inspection(out, &report, false, output, &observations)),
         err,
     )
 }
 
 /// Read-only task diff adapter; never reads the portable environment configuration.
-#[allow(dead_code)]
 fn run_task_diff(
     machine: &MachinePaths,
     allow_observe: bool,
+    output: args::InspectionOutput,
     input: &mut impl BufRead,
     interactive: bool,
     out: &mut impl Write,
@@ -424,7 +435,7 @@ fn run_task_diff(
         &required,
         allow_observe,
         interactive,
-        task_observe::ScopeNotice::PromptOnly,
+        task_observe::ScopeNotice::ForAllRequests,
         input,
         err,
     ) {
@@ -434,11 +445,18 @@ fn run_task_diff(
             return Ok(1);
         }
     };
-    let report = task_observe::with_observation_output(out, false, |observe| {
-        queries::task_diff(&machine.home, &machine.state_directory, &approvals, observe)
-    })?;
+    let mut observations = Vec::new();
+    let mut observe = |id: &str, source, observed| {
+        observations.push(task_observe::ObservationSummary::new(id, source, &observed));
+    };
+    let report = queries::task_diff(
+        &machine.home,
+        &machine.state_directory,
+        &approvals,
+        &mut observe,
+    );
     render_result(
-        report.map(|report| render::task_inspection(out, &report, true)),
+        report.map(|report| render::task_inspection(out, &report, true, output, &observations)),
         err,
     )
 }
@@ -1065,6 +1083,7 @@ mod tests {
                 &request,
                 &machine,
                 false,
+                args::InspectionOutput::default(),
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
                 &mut out,
@@ -1078,7 +1097,7 @@ mod tests {
         assert!(output.contains(&action_id));
         assert!(output.contains("uncertain"));
         assert!(output.contains("base/item: desired-to-known: desired_only"));
-        assert!(output.contains("file desired-to-actual"));
+        assert!(output.contains("desired-to-actual"));
         assert_eq!(
             fs::read(machine.state_directory.as_path().join("state.json")).unwrap(),
             before
@@ -1115,6 +1134,7 @@ mod tests {
                 &request,
                 &machine,
                 false,
+                args::InspectionOutput::default(),
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
                 &mut out,
@@ -1125,9 +1145,9 @@ mod tests {
         );
         let output = String::from_utf8(out).unwrap();
         assert!(output.contains("base/item: desired-to-known: desired_only"));
-        assert!(output.contains("file desired-to-actual"));
+        assert!(output.contains("desired-to-actual"));
         assert!(output.contains("base/job: desired-to-known: desired_only"));
-        assert!(output.contains("task desired-to-actual: desired_target_observation: unobserved"));
+        assert!(output.contains("task desired-to-actual: unavailable: unobserved"));
         assert!(!marker.exists());
         assert!(!machine.state_directory.as_path().exists());
         assert!(!machine.runtime_directory.as_path().exists());
@@ -1154,6 +1174,7 @@ mod tests {
                 &request,
                 &machine,
                 false,
+                args::InspectionOutput::default(),
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
                 &mut out,
@@ -1189,6 +1210,7 @@ mod tests {
             run_task_diff(
                 &machine,
                 false,
+                args::InspectionOutput::default(),
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
                 &mut out,
@@ -1198,7 +1220,7 @@ mod tests {
             0
         );
         let output = String::from_utf8(out).unwrap();
-        assert!(output.contains("active_operation:"));
+        assert!(output.contains("active operation:"));
         assert!(output.contains(&action_id));
         assert_eq!(
             fs::read(machine.state_directory.as_path().join("state.json")).unwrap(),
@@ -1223,6 +1245,7 @@ mod tests {
             run_task_diff(
                 &machine,
                 false,
+                args::InspectionOutput::default(),
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
                 &mut out,
@@ -1247,6 +1270,7 @@ mod tests {
             run_task_diff(
                 &machine,
                 true,
+                args::InspectionOutput::default(),
                 &mut io::Cursor::new(Vec::<u8>::new()),
                 false,
                 &mut allowed_out,
@@ -1258,7 +1282,7 @@ mod tests {
         assert!(
             String::from_utf8(allowed_out)
                 .unwrap()
-                .contains("satisfied")
+                .contains("Expected observations: 1.")
         );
         assert!(marker.exists());
         assert_eq!(
@@ -2639,6 +2663,7 @@ resources:
         assert_eq!(
             run_command(
                 Command::Diff {
+                    output: args::InspectionOutput::default(),
                     allow_observe: false
                 },
                 &fixture.machine(),
@@ -2740,6 +2765,7 @@ resources:
             fs::write(fixture.root.join("state/state.json"), state).unwrap();
             for command in [
                 Command::Diff {
+                    output: args::InspectionOutput::default(),
                     allow_observe: false,
                 },
                 Command::Plan {
@@ -2750,6 +2776,7 @@ resources:
                     format: args::OutputFormat::Text,
                 },
                 Command::Status {
+                    output: args::InspectionOutput::default(),
                     config: Some(fixture.root.join("config.yaml").into_os_string()),
                     root: None,
                     allow_observe: false,
@@ -2767,6 +2794,34 @@ resources:
                 );
             }
         }
+    }
+
+    #[test]
+    fn status_validates_state_before_reading_selected_declarations() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.root.join("state")).unwrap();
+        fs::write(fixture.root.join("state/state.json"), "invalid").unwrap();
+        let _no_declarations = test_support::forbid_desired_dependencies();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_command(
+            Command::Status {
+                output: args::InspectionOutput {
+                    format: args::OutputFormat::Json,
+                    verbose: false,
+                },
+                config: Some(fixture.root.join("config.yaml").into_os_string()),
+                root: None,
+                allow_observe: false,
+            },
+            &fixture.machine(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(!err.is_empty());
     }
 
     #[test]

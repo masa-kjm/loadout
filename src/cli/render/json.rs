@@ -1,7 +1,9 @@
+mod inspection;
 mod native_path;
 mod observations;
 mod plan;
 
+pub(super) use inspection::render as inspection;
 pub(super) use plan::render as plan;
 
 use serde::Serialize;
@@ -204,6 +206,15 @@ enum TaskOrigin {
     ManualResolution,
 }
 
+impl From<TaskKnownOrigin> for TaskOrigin {
+    fn from(origin: TaskKnownOrigin) -> Self {
+        match origin {
+            TaskKnownOrigin::Execution => Self::Execution,
+            TaskKnownOrigin::ManualResolution => Self::ManualResolution,
+        }
+    }
+}
+
 impl<'a> From<&'a ResolvedResource> for ResourceFacts<'a> {
     fn from(resource: &'a ResolvedResource) -> Self {
         match resource {
@@ -255,10 +266,7 @@ impl<'a> From<&KnownListEntry<'a>> for ResourceFacts<'a> {
             KnownListEntry::Task { task, .. } => Self::Task(TaskFacts {
                 definition_hash: Cow::Borrowed(&task.definition_hash),
                 effect_key: task.effect.effect_key.as_deref(),
-                origin: Some(match task.effect.origin {
-                    TaskKnownOrigin::Execution => TaskOrigin::Execution,
-                    TaskKnownOrigin::ManualResolution => TaskOrigin::ManualResolution,
-                }),
+                origin: Some(task.effect.origin.into()),
                 resolution_id: task.effect.resolution_id.as_deref(),
             }),
         }

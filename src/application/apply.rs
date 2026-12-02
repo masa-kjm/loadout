@@ -4370,12 +4370,11 @@ mod tests {
         let observations = report
             .resources
             .iter()
-            .filter_map(|(id, actual)| match actual {
-                crate::domain::actual::ActualResource::FileLink(actual) => {
-                    Some((id.as_str(), actual.observation()))
-                }
-                crate::domain::actual::ActualResource::FileCopy(_) => None,
-                crate::domain::actual::ActualResource::DirectoryLink(_) => None,
+            .filter_map(|resource| match &resource.actual {
+                super::super::queries::StatusActual::Available(
+                    crate::domain::actual::ActualResource::FileLink(actual),
+                ) => Some((resource.resource_id.as_str(), actual.observation())),
+                _ => None,
             })
             .collect::<BTreeMap<_, _>>();
         assert!(matches!(

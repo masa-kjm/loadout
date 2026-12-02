@@ -145,14 +145,17 @@ mod unix {
             expect(
                 f.run(&[ARGS, &flags].concat()),
                 0,
-                &["noop", "already satisfied"],
+                &["No changes. Already satisfied: 1"],
             );
         }
         // Normal apply may perform the narrowly authorized recovery cleanup before evaluating its fresh plan; the old target remains the declared desired link.
         expect(
             f.command().args(ARGS).output().unwrap(),
             2,
-            &["noop", "already satisfied", "confirmation unavailable"],
+            &[
+                "No changes. Already satisfied: 1",
+                "confirmation unavailable",
+            ],
         );
         assert!(fs::symlink_metadata(f.path("home/recorded-temporary")).is_err());
         assert!(state(&f)["active_operation"].is_null());
@@ -260,10 +263,25 @@ mod unix {
         );
         assert!(state(&f)["active_operation"].is_null());
         assert!(state(&f)["resources"]["base/item"].is_object());
+        let repeat = f.command().args(ARGS).arg("--yes").output().unwrap();
+        assert!(!text(&repeat).contains("base/item"));
         expect(
-            f.command().args(ARGS).arg("--yes").output().unwrap(),
+            repeat,
             0,
-            &["noop", "apply completed: 0"],
+            &["No changes. Already satisfied: 1", "apply completed: 0"],
+        );
+        expect(
+            f.command()
+                .args(ARGS)
+                .args(["--yes", "--verbose"])
+                .output()
+                .unwrap(),
+            0,
+            &[
+                "Desired resource: base/item",
+                "noop base/item",
+                "apply completed: 0",
+            ],
         );
         let g = Fixture::new();
         g.write("home/target", "unmanaged");
@@ -385,6 +403,56 @@ mod unix {
             } else {
                 assert!(state(&f)["resources"]["base/item"].is_object());
             }
+        }
+    }
+
+    #[test]
+    fn state_preflight_failure_reports_plan_orchestration_in_both_modes() {
+        let f = Fixture::new();
+        std::os::unix::fs::symlink(f.path("store/source"), f.path("home/target")).unwrap();
+        f.state(json!({"base/item": f.known("target")}), Value::Null);
+        f.write(
+            "portable/profiles/base.yaml",
+            "schema_version: 7\nid: base\nstages: { setup: { after: [] } }\nresources:\n  item:\n    type: file\n    stage: setup\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/target\n  added:\n    type: file\n    stage: setup\n    depends_on: [item]\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/added\n",
+        );
+        f.write("state/loadout/state.lock", "");
+        let state_directory = f.path("state/loadout");
+        let writable = fs::metadata(&state_directory).unwrap().permissions();
+        let mut readonly = writable.clone();
+        readonly.set_readonly(true);
+        let before = f.snapshot();
+
+        for verbose in [false, true] {
+            let mut command = f.command();
+            command.args(ARGS).arg("--yes");
+            if verbose {
+                command.arg("--verbose");
+            }
+            fs::set_permissions(&state_directory, readonly.clone()).unwrap();
+            let result = command.output();
+            fs::set_permissions(&state_directory, writable.clone()).unwrap();
+
+            let output = result.unwrap();
+            let report = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                report.contains("Desired resource: base/item"),
+                verbose,
+                "{report}"
+            );
+            assert_eq!(report.contains("noop base/item"), verbose, "{report}");
+            expect(
+                output,
+                2,
+                &[
+                    "apply failed during Preflight",
+                    "the state directory is read-only",
+                    "actions at failure",
+                    "create_link base/added",
+                    "effective phase: stage/base/setup",
+                    "direct dependency: base/item -> base/added",
+                ],
+            );
+            assert_eq!(f.snapshot(), before);
         }
     }
 
@@ -647,7 +715,11 @@ mod windows {
         let f = Fixture::new();
         create_owned_link(&f);
         expect(
-            f.command().args(ARGS).arg("--yes").output().unwrap(),
+            f.command()
+                .args(ARGS)
+                .args(["--yes", "--verbose"])
+                .output()
+                .unwrap(),
             0,
             &["noop", "base/item", "apply completed: 0"],
         );

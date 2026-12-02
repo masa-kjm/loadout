@@ -720,10 +720,36 @@ fn diff_reports_every_observation_and_noop_plan_succeeds_without_mutation() {
     let f = Fixture::new();
     symlink(f.path("store/source"), f.path("home/target")).unwrap();
     f.state(json!({"base/item":f.known("target")}), Value::Null);
+    let compact = f.run(&["plan", "--config", "../portable/config.yaml"]);
+    assert!(!text(&compact).contains("base/item"));
     expect(
-        f.run(&["plan", "--config", "../portable/config.yaml"]),
+        compact,
         0,
-        &["executable", "noop", "already satisfied"],
+        &["executable", "No changes. Already satisfied: 1"],
+    );
+    expect(
+        f.run(&["plan", "--config", "../portable/config.yaml", "--verbose"]),
+        0,
+        &[
+            "executable",
+            "Desired resource: base/item",
+            "noop base/item",
+            "already satisfied",
+        ],
+    );
+    f.write(
+        "portable/profiles/base.yaml",
+        "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/target\n  added:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/added\n",
+    );
+    let mixed = f.run(&["apply", "--dry-run", "--config", "../portable/config.yaml"]);
+    assert!(!text(&mixed).contains("base/item"));
+    expect(
+        mixed,
+        0,
+        &[
+            "create_link base/added",
+            "Planned actions: 1. Already satisfied: 1.",
+        ],
     );
     f.profile("base", "renamed", "~/target");
     expect(
@@ -1445,7 +1471,7 @@ fn directory_link_is_reported_by_read_only_commands_without_mutation() {
         &["valid profile: base"],
     );
     expect(
-        f.run(&["plan", "--config", "../portable/config.yaml"]),
+        f.run(&["plan", "--config", "../portable/config.yaml", "--verbose"]),
         0,
         &[
             "executable",
@@ -1457,7 +1483,13 @@ fn directory_link_is_reported_by_read_only_commands_without_mutation() {
         ],
     );
     expect(
-        f.run(&["apply", "--dry-run", "--config", "../portable/config.yaml"]),
+        f.run(&[
+            "apply",
+            "--dry-run",
+            "--config",
+            "../portable/config.yaml",
+            "--verbose",
+        ]),
         0,
         &[
             "profile base",

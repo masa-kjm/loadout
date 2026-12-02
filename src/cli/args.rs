@@ -18,6 +18,7 @@ pub(super) enum Command {
         config: Option<OsString>,
         root: Option<String>,
         allow_observe: bool,
+        verbose: bool,
     },
     Apply {
         config: Option<OsString>,
@@ -26,6 +27,7 @@ pub(super) enum Command {
         dry_run: bool,
         allow_observe: bool,
         show_task_output: bool,
+        verbose: bool,
     },
     Config(ConfigCommand),
     Migrate(MigrationCommand),
@@ -61,7 +63,7 @@ enum ParsedCommand {
     #[command(about = "Validate declarations without inspecting managed targets.")]
     Validate(ValidateArgs),
     #[command(about = "Show the actions needed to converge a profile.")]
-    Plan(ProfileArgs),
+    Plan(PlanArgs),
     #[command(about = "Converge a profile after safety checks and confirmation.")]
     Apply(ApplyArgs),
     #[command(about = "Inspect the selected Loadout configuration without writing it.")]
@@ -183,9 +185,17 @@ struct ValidateArgs {
 }
 
 #[derive(Args)]
-struct ApplyArgs {
+struct PlanArgs {
     #[command(flatten)]
     profile: ProfileArgs,
+    #[arg(long, help = "Show unchanged resources and full plan details.")]
+    verbose: bool,
+}
+
+#[derive(Args)]
+struct ApplyArgs {
+    #[command(flatten)]
+    plan: PlanArgs,
     #[arg(long, help = "Proceed without an interactive confirmation prompt.")]
     yes: bool,
     #[arg(
@@ -369,17 +379,19 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             root: args.root,
         },
         ParsedCommand::Plan(args) => Command::Plan {
-            config: args.config,
-            root: args.root,
-            allow_observe: args.allow_observe,
-        },
-        ParsedCommand::Apply(args) => Command::Apply {
             config: args.profile.config,
             root: args.profile.root,
+            allow_observe: args.profile.allow_observe,
+            verbose: args.verbose,
+        },
+        ParsedCommand::Apply(args) => Command::Apply {
+            config: args.plan.profile.config,
+            root: args.plan.profile.root,
             yes: args.yes,
             dry_run: args.dry_run,
-            allow_observe: args.profile.allow_observe,
+            allow_observe: args.plan.profile.allow_observe,
             show_task_output: args.show_task_output,
+            verbose: args.plan.verbose,
         },
         ParsedCommand::Config { command } => Command::Config(match command {
             ParsedConfigCommand::Path(args) => ConfigCommand::Path {
@@ -598,10 +610,11 @@ mod tests {
                 config: Some(OsString::from("config.yaml")),
                 root: Some("base".into()),
                 allow_observe: false,
+                verbose: false,
             }
         );
         assert_eq!(
-            parse_strings(&["apply", "--yes", "--dry-run"]).unwrap(),
+            parse_strings(&["apply", "--yes", "--dry-run", "--verbose"]).unwrap(),
             Command::Apply {
                 config: None,
                 root: None,
@@ -609,6 +622,7 @@ mod tests {
                 dry_run: true,
                 allow_observe: false,
                 show_task_output: false,
+                verbose: true,
             }
         );
         assert_eq!(

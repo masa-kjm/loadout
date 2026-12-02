@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.10.1
+
+- Added versioned JSON reports to `plan`, `status`, `diff`, `profile list`, `resource list` (including `--known`), and `config list`. Use `--format json` for complete reports with lossless native path encoding.
+- Made the default text output for `plan`, `apply`, `status`, and `diff` more concise. Use `--verbose` to show the full details. When an observation fails, `status` and `diff` retain independently available results and any active operation.
+- Added explicit migration hints for supported legacy profile and state schemas. Unsupported state schemas and missing configuration files in `config list` now return exit code `2`.
+
 ## v0.10.0
 
 - Added schema-7 task resources with separately approved observation, planned apply and removal commands, and ordering alongside file resources.

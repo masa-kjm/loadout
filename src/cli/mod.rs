@@ -716,8 +716,13 @@ fn run_config(
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
-            queries::configuration_report(&context)
-                .map(|report| render::config_list(out, &report, format))
+            let report = queries::configuration_report(&context);
+            if let Err(error @ QueryError::ConfigurationRead { source, .. }) = &report
+                && source.kind() == io::ErrorKind::NotFound
+            {
+                return input_error(err, render::query_error(error));
+            }
+            report.map(|report| render::config_list(out, &report, format))
         }
         args::ConfigCommand::Get { config, field } => {
             let context = match machine.select(config.as_deref()) {

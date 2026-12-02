@@ -751,63 +751,223 @@ fn recovery_requires_permission_and_precedes_fresh_plan_confirmation() {
 #[cfg(unix)]
 #[test]
 fn interactive_observe_choices_write_only_the_explicit_runtime_grant() {
-    let fixture = Fixture::new();
-    fixture.state(7);
-    let job = task(&fixture, ("exit 1", &[]), ("exit 0", &[]));
-    profile(&fixture, json!({"one": job, "two": job}));
-    let parent = fixture.root.join("runtime-config/loadout");
-    fs::create_dir_all(&parent).unwrap();
-    let runtime_path = PathBuf::from("runtime-config/loadout/loadout.yaml");
-    fs::write(
-        fixture.root.join(&runtime_path),
-        "schema_version: 1\nconfig_path: selected.yaml\n",
-    )
-    .unwrap();
-    let interactive = |answer: &[u8]| {
-        let mut command = fixture.command();
-        command.args(["plan", "--config", CONFIG]);
-        let mut terminal = child::Terminal::start(command, &fixture.root, true, true);
-        terminal.wait_for_prompt("Allow observations?");
-        terminal.answer(answer);
-        let (output, prompt) = terminal.finish();
-        (output.status.code(), prompt)
-    };
-    let before = fixture.snapshot();
-    for (reply, code) in [(b"deny\n".as_slice(), 2), (b"once\n".as_slice(), 0)] {
-        let (status, prompt) = interactive(reply);
-        assert_eq!(status, Some(code), "{prompt}");
-        assert_eq!(prompt.matches("Allow observations?").count(), 1, "{prompt}");
-        assert_contains(&prompt, &["base/one", "base/two", "saved: no"]);
-        assert_contains(
-            &prompt,
-            &[
-                "Always saves approvals to",
-                "machine-local runtime configuration",
-                "Observe commands can have external effects",
-                "current environment variable values and current external executable contents",
-            ],
-        );
-        assert_eq!(fixture.snapshot(), before);
-    }
-    let (status, prompt) = interactive(b"always\n");
-    assert_eq!(status, Some(0), "{prompt}");
-    let mut after = fixture.snapshot();
-    let saved: Value = serde_yaml::from_slice(&after[&runtime_path]).unwrap();
-    assert_eq!(saved["schema_version"], 2);
-    assert_eq!(saved["config_path"], "selected.yaml");
-    assert_eq!(saved["task_observe_approvals"].as_array().unwrap().len(), 2);
-    after.insert(runtime_path.clone(), before[&runtime_path].clone());
-    assert_eq!(after, before);
+    const PROMPT: &str = "Allow observations?";
+    const SCOPE: &str = "Observe commands can have external effects";
+    const RAW_OUTPUT: &str = "raw-observe-output";
+    let runtime_path = Path::new("runtime-config/loadout/loadout.yaml");
+    let initial_runtime = b"schema_version: 1\nconfig_path: selected.yaml\n";
+    let tasks = ["one", "two"];
 
-    run(&fixture, "plan", &[], 0);
-    fs::write(
-        fixture.root.join(&runtime_path),
-        "schema_version: 2\nconfig_path: selected.yaml\ntask_observe_approvals: []\n",
-    )
-    .unwrap();
-    let revoked = fixture.snapshot();
-    run(&fixture, "plan", &[], 2);
-    assert_eq!(fixture.snapshot(), revoked);
+    for inspection in ["plan", "status", "diff"] {
+        let fixture = Fixture::new();
+        fixture.state(7);
+        let runtime = fixture.root.join(runtime_path);
+        fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        fs::write(&runtime, initial_runtime).unwrap();
+        let resources: serde_json::Map<_, _> = tasks
+            .iter()
+            .map(|id| {
+                let observe = format!(
+                    "/bin/cat ../runtime-config/loadout/loadout.yaml >> runtime-at-launch-{id}; printf {RAW_OUTPUT}; test -f effect-{id}"
+                );
+                let apply = format!("printf done > effect-{id}");
+                (id.to_string(), task(&fixture, (&observe, &[]), (&apply, &[])))
+            })
+            .collect();
+        profile(&fixture, Value::Object(resources));
+
+        if inspection == "diff" {
+            run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+            for id in tasks {
+                fs::remove_file(fixture.root.join(format!("home/runtime-at-launch-{id}"))).unwrap();
+            }
+            fs::write(fixture.root.join("portable/config.yaml"), "invalid: true\n").unwrap();
+        }
+
+        let state_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(fixture.root.join("state/loadout/state.lock"))
+            .unwrap();
+        state_lock.try_lock().unwrap();
+        let before = fixture.snapshot();
+        let denied_status = if inspection == "plan" { 2 } else { 1 };
+
+        for format in ["text", "json"] {
+            let mut args = vec![inspection, "--format", format];
+            if inspection != "diff" {
+                args.extend(["--config", CONFIG]);
+            }
+            for (reply, permitted, permanent) in [
+                (Some(b"deny\n".as_slice()), false, false),
+                (Some(b"once\n".as_slice()), true, false),
+                (None, true, false),
+                (Some(b"always\n".as_slice()), true, true),
+            ] {
+                let (output, stderr) = if let Some(reply) = reply {
+                    let mut command = fixture.command();
+                    command.args(&args);
+                    let mut terminal = child::Terminal::start(command, &fixture.root, true, true);
+                    terminal.wait_for_prompt(PROMPT);
+                    assert_eq!(fs::read(&runtime).unwrap(), initial_runtime);
+                    for id in tasks {
+                        assert!(
+                            !fixture
+                                .root
+                                .join(format!("home/runtime-at-launch-{id}"))
+                                .exists()
+                        );
+                    }
+                    terminal.answer(reply);
+                    terminal.finish()
+                } else {
+                    let mut output = fixture.run(&[args.as_slice(), &["--allow-observe"]].concat());
+                    let stderr = String::from_utf8(std::mem::take(&mut output.stderr)).unwrap();
+                    (output, stderr)
+                };
+                let case = format!("{inspection} {format} {reply:?}");
+                let expected_status = if permitted { 0 } else { denied_status };
+                assert_eq!(
+                    output.status.code(),
+                    Some(expected_status),
+                    "{case}: {stderr}"
+                );
+                assert_eq!(
+                    stderr.matches(PROMPT).count(),
+                    usize::from(reply.is_some()),
+                    "{case}: {stderr}"
+                );
+                assert_eq!(stderr.matches(SCOPE).count(), 1, "{case}: {stderr}");
+                assert_contains(
+                    &stderr,
+                    &[
+                        "base/one",
+                        "base/two",
+                        "saved: no",
+                        "machine-local runtime configuration",
+                        "current environment variable values and current external executable contents",
+                    ],
+                );
+                if reply.is_some() {
+                    assert_contains(&stderr, &["Always saves approvals to"]);
+                }
+
+                let stdout = std::str::from_utf8(&output.stdout).unwrap();
+                assert!(
+                    !stdout.contains(PROMPT) && !stdout.contains(SCOPE),
+                    "{case}: {stdout}"
+                );
+                assert!(!stdout.contains(RAW_OUTPUT), "{case}: {stdout}");
+                if format == "json" {
+                    assert!(stdout.ends_with('\n'), "{case}: {stdout}");
+                    let report: Value = serde_json::from_str(stdout).unwrap();
+                    assert_eq!(report["format_version"], 1, "{case}");
+                    let observations: Vec<&Value> = if inspection == "plan" {
+                        assert_eq!(report["executable"], permitted, "{case}");
+                        report["task_observations"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .collect()
+                    } else {
+                        report["resources"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .flat_map(|row| row["observations"].as_array().unwrap())
+                            .collect()
+                    };
+                    let (comparison, result, exit) = match (inspection, permitted) {
+                        ("diff", true) => ("known_to_actual", "satisfied", json!(0)),
+                        ("diff", false) => ("known_to_actual", "unobserved", Value::Null),
+                        (_, true) => ("desired_to_actual", "unsatisfied", json!(1)),
+                        (_, false) => ("desired_to_actual", "unobserved", Value::Null),
+                    };
+                    assert_eq!(observations.len(), tasks.len(), "{case}");
+                    for (id, observation) in tasks.iter().zip(observations) {
+                        assert_eq!(observation["resource_id"], format!("base/{id}"), "{case}");
+                        assert_eq!(observation["comparison"], comparison, "{case}");
+                        assert_eq!(observation["result"]["status"], result, "{case}");
+                        assert_eq!(observation["exit_code"], exit, "{case}");
+                    }
+                } else if !permitted {
+                    assert!(
+                        stdout.to_lowercase().contains("unobserved"),
+                        "{case}: {stdout}"
+                    );
+                }
+
+                let mut after = fixture.snapshot();
+                let runtime_at_exit = after.get(runtime_path).unwrap().clone();
+                for id in tasks {
+                    let marker = PathBuf::from(format!("home/runtime-at-launch-{id}"));
+                    assert_eq!(
+                        after.remove(&marker).as_ref(),
+                        permitted.then_some(&runtime_at_exit),
+                        "{case}: the observe must see the applicable runtime bytes at launch"
+                    );
+                    if permitted {
+                        fs::remove_file(fixture.root.join(&marker)).unwrap();
+                    }
+                }
+                if permanent {
+                    let saved: Value = serde_yaml::from_slice(&runtime_at_exit).unwrap();
+                    assert_eq!(saved["schema_version"], 2);
+                    assert_eq!(saved["config_path"], "selected.yaml");
+                    let grants = saved["task_observe_approvals"].as_array().unwrap();
+                    assert_eq!(grants.len(), tasks.len());
+                    for id in tasks {
+                        assert!(
+                            grants
+                                .iter()
+                                .any(|grant| grant["resource_id"] == format!("base/{id}"))
+                        );
+                    }
+                    after.insert(runtime_path.to_path_buf(), initial_runtime.to_vec());
+                }
+                assert_eq!(after, before, "{case}");
+            }
+            let saved = fixture.snapshot();
+            let using_saved = fixture.run(&args);
+            assert_eq!(using_saved.status.code(), Some(0), "{}", text(&using_saved));
+            let stderr = std::str::from_utf8(&using_saved.stderr).unwrap();
+            assert_eq!(stderr.matches(SCOPE).count(), 1, "{stderr}");
+            assert!(!stderr.contains(PROMPT), "{stderr}");
+            if format == "json" {
+                let report: Value = serde_json::from_slice(&using_saved.stdout).unwrap();
+                assert_eq!(report["format_version"], 1);
+            }
+            for id in tasks {
+                let marker = fixture.root.join(format!("home/runtime-at-launch-{id}"));
+                assert_eq!(fs::read(&marker).unwrap(), saved[runtime_path]);
+                fs::remove_file(marker).unwrap();
+            }
+            assert_eq!(fixture.snapshot(), saved);
+
+            fs::write(
+                &runtime,
+                "schema_version: 2\nconfig_path: selected.yaml\ntask_observe_approvals: []\n",
+            )
+            .unwrap();
+            let revoked = fixture.snapshot();
+            let denied = fixture.run(&args);
+            assert_eq!(
+                denied.status.code(),
+                Some(denied_status),
+                "{}",
+                text(&denied)
+            );
+            if format == "json" {
+                let report: Value = serde_json::from_slice(&denied.stdout).unwrap();
+                assert_eq!(report["format_version"], 1);
+            }
+            assert_eq!(fixture.snapshot(), revoked);
+            fs::write(&runtime, initial_runtime).unwrap();
+        }
+        drop(state_lock);
+    }
 }
 
 #[test]
@@ -1143,6 +1303,81 @@ fn inspection_summarizes_only_healthy_task_rows() {
         );
         assert_eq!(fixture.snapshot(), before);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn status_keeps_matching_task_when_only_desired_observation_conflicts() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    fs::create_dir(fixture.root.join("scripts")).unwrap();
+    fs::write(
+        fixture.root.join("scripts/check.sh"),
+        r#"case "$0" in
+    */state/loadout/resources/base/job/*) ;;
+    *) if test -f desired-conflict; then exit 2; fi ;;
+esac
+test -f effect
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("portable/config.yaml"),
+        "schema_version: 2\ndefault_profile: base\nprofile_discovery: {paths: [profiles]}\nstores: {scripts: {type: local, properties: {path: ../scripts}}}\n",
+    )
+    .unwrap();
+    let mut job = task(&fixture, ("exit 1", &[]), ("printf x > effect", &[]));
+    job["properties"]["observe"]["run"] = json!({
+        "script": {
+            "source": {"store": "scripts", "path": "check.sh"},
+            "helpers": [],
+            "interpreter": {"executable": "/bin/sh", "arguments": []},
+            "arguments": [],
+        },
+    });
+    profile(&fixture, json!({"job": job}));
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+
+    // Both sides keep the same script bytes, but only Desired runs from the disposable bundle.
+    fs::write(fixture.root.join("home/desired-conflict"), "").unwrap();
+    let before = fixture.snapshot();
+    let compact = run_output(&fixture, "status", &["--allow-observe"], 1);
+    let stdout = String::from_utf8(compact.stdout).unwrap().to_lowercase();
+    assert_contains(
+        &stdout,
+        &[
+            "base/job: desired-to-known: definitions_match",
+            "task desired-to-actual: unavailable: inspection_error: conflict",
+            "task known-to-actual: observed: satisfied",
+            "healthy resources: 0.",
+        ],
+    );
+    let output = run_output(
+        &fixture,
+        "status",
+        &["--allow-observe", "--format", "json"],
+        1,
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format_version"], 1);
+    let rows = report["resources"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["resource_id"], "base/job");
+    assert_eq!(row["relationship"], "definitions_match");
+    assert!(row["desired"]["definition_hash"].is_string());
+    assert_eq!(
+        row["desired"]["definition_hash"],
+        row["known"]["definition_hash"]
+    );
+    assert_eq!(
+        row["observations"],
+        json!([
+            {"resource_id": "base/job", "comparison": "desired_to_actual", "kind": "task", "result": {"status": "inspection_error", "reason": "conflict"}, "exit_code": 2, "stdout_truncated": false, "stderr_truncated": false},
+            {"resource_id": "base/job", "comparison": "known_to_actual", "kind": "task", "result": {"status": "satisfied"}, "exit_code": 0, "stdout_truncated": false, "stderr_truncated": false},
+        ])
+    );
+    assert_eq!(fixture.snapshot(), before);
 }
 
 #[test]

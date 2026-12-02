@@ -28,8 +28,8 @@ use crate::domain::paths::{
 };
 use crate::filesystem::is_link_or_reparse_point;
 use crate::inspection::source::{
-    PhysicalStoreRoot, SourceVerificationError, VerifiedSource, resolve_store_root,
-    verify_directory_source, verify_directory_source_for_execution, verify_regular_source,
+    PhysicalStoreRoot, SourceVerificationError, VerifiedDirectorySource, VerifiedSource,
+    resolve_store_root, verify_directory_source_for_execution, verify_regular_source,
 };
 
 mod task;
@@ -44,8 +44,7 @@ pub(crate) struct ResolvedApplyInput {
     desired: ResolvedDesired,
     checked_instances: Vec<String>,
     verified_sources: BTreeMap<FullyQualifiedResourceId, VerifiedSource>,
-    verified_directory_sources:
-        BTreeMap<FullyQualifiedResourceId, crate::inspection::source::VerifiedDirectorySource>,
+    verified_directory_sources: BTreeMap<FullyQualifiedResourceId, VerifiedDirectorySource>,
     verified_task_sources: BTreeMap<FullyQualifiedResourceId, Vec<TaskSourceProof>>,
     task_artifact_exclusions: Vec<ResolvedPath>,
 }
@@ -66,8 +65,7 @@ impl ResolvedApplyInput {
     }
     pub(crate) fn verified_directory_sources(
         &self,
-    ) -> &BTreeMap<FullyQualifiedResourceId, crate::inspection::source::VerifiedDirectorySource>
-    {
+    ) -> &BTreeMap<FullyQualifiedResourceId, VerifiedDirectorySource> {
         &self.verified_directory_sources
     }
     pub(crate) fn verified_task_sources(
@@ -622,9 +620,9 @@ pub(crate) fn resolved_store_paths(
         .collect())
 }
 
-/// Resolves one selected root profile to canonical Desired resources without final-source verification.
+/// Resolves one selected root profile to canonical Desired resources.
 ///
-/// This binds declarations, store roots, source-path syntax, and targets, but permits an absent or changed final source so read-only Desired inspection remains available.
+/// File links permit an absent final source, while copies and directory links verify the source required by their definitions.
 pub(crate) fn resolve(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
@@ -651,7 +649,10 @@ fn resolve_desired_input(
         resolve_resource_inputs(context, environment, selected_root_profile, include_tasks)?;
     let mut resources = resources
         .into_iter()
-        .map(resolve_resource_for_desired)
+        .map(|resource| {
+            resolve_file_resource(resource, FileResolutionMode::Desired)
+                .map(|(resource, _)| resource)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     resources.extend(tasks.into_iter().map(|task| task.resource.into()));
     ResolvedDesired::new(root_profile, resources)
@@ -661,7 +662,7 @@ fn resolve_desired_input(
 
 /// Resolves one selected root profile and retains the verified source facts required by a later non-dry-run apply.
 ///
-/// This has the same declaration and source-validation behavior as [`resolve`] and still does not inspect managed targets or mutate state.
+/// This also verifies file-link sources and still does not inspect managed targets or mutate state.
 pub(crate) fn resolve_for_apply(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
@@ -689,53 +690,17 @@ fn resolve_for_apply_impl(
     let mut verified_directory_sources = BTreeMap::new();
     let mut verified_task_sources = BTreeMap::new();
     for resource in resources {
-        if resource.kind == FileKind::Directory {
-            let source =
-                verify_directory_source_for_execution(&resource.store_root, &resource.source_path)
-                    .map_err(|source| ResolverError::SourceVerification {
-                        resource_id: resource.resolved.resource_id().clone(),
-                        source,
-                    })?;
-            let resolved = ResolvedDirectoryLink::new(
-                resource.resolved.resource_id().clone(),
-                source.path().clone(),
-                resource.resolved.target_path().clone(),
-            )
-            .map_err(ResolverError::InvalidResolvedDirectoryLink)?;
-            verified_directory_sources.insert(resolved.resource_id().clone(), source);
-            resolved_resources.push(ResolvedResource::DirectoryLink(resolved));
-            continue;
+        let (resolved, proof) = resolve_file_resource(resource, FileResolutionMode::Apply)?;
+        match proof {
+            Some(FileSourceProof::Regular(source)) => {
+                verified_sources.insert(resolved.resource_id().clone(), source);
+            }
+            Some(FileSourceProof::Directory(source)) => {
+                verified_directory_sources.insert(resolved.resource_id().clone(), source);
+            }
+            None => {}
         }
-        let verified_source = verify_regular_source(&resource.store_root, &resource.source_path)
-            .map_err(|source| ResolverError::SourceVerification {
-                resource_id: resource.resolved.resource_id().clone(),
-                source,
-            })?;
-        let resolved = ResolvedFileLink::new(
-            resource.resolved.resource_id().clone(),
-            verified_source.path().clone(),
-            resource.resolved.target_path().clone(),
-        )
-        .map_err(ResolverError::InvalidResolvedFileLink)?;
-        verified_sources.insert(resolved.resource_id().clone(), verified_source.clone());
-        resolved_resources.push(match (resource.kind, resource.operation) {
-            (FileKind::File, FileOperation::Link) => ResolvedResource::FileLink(resolved),
-            (FileKind::File, FileOperation::Copy) => ResolvedResource::FileCopy(
-                ResolvedFileCopy::new(
-                    resolved.resource_id().clone(),
-                    resolved.source_path().clone(),
-                    resolved.target_path().clone(),
-                    content_fingerprint(verified_source.path())?,
-                )
-                .map_err(ResolverError::InvalidResolvedFileCopy)?,
-            ),
-            (FileKind::Directory, FileOperation::Link) => {
-                unreachable!("directory resources continue above")
-            }
-            (FileKind::Directory, FileOperation::Copy) => {
-                unreachable!("profile decoder rejects directory copies")
-            }
-        });
+        resolved_resources.push(resolved);
     }
     for task in tasks {
         verified_task_sources.insert(task.resource.resource_id().clone(), task.proofs);
@@ -763,52 +728,88 @@ pub(crate) fn resolve_with_tasks(
     resolve_for_apply_impl(context, environment, selected_root_profile, true)
 }
 
-struct ResolvedResourceInput {
-    resolved: ResolvedFileLink,
-    operation: FileOperation,
-    kind: FileKind,
-    store_root: PhysicalStoreRoot,
-    source_path: SourceRelativePath,
+enum FileEffect {
+    Link,
+    Copy,
+    DirectoryLink,
 }
 
-fn resolve_resource_for_desired(
-    resource: ResolvedResourceInput,
-) -> Result<ResolvedResource, ResolverError> {
-    match (resource.kind, resource.operation) {
-        (FileKind::File, FileOperation::Link) => Ok(ResolvedResource::FileLink(resource.resolved)),
-        (FileKind::Directory, FileOperation::Link) => Ok(ResolvedResource::DirectoryLink(
-            ResolvedDirectoryLink::new(
-                resource.resolved.resource_id().clone(),
-                verify_directory_source(&resource.store_root, &resource.source_path).map_err(
-                    |source| ResolverError::SourceVerification {
-                        resource_id: resource.resolved.resource_id().clone(),
-                        source,
-                    },
-                )?,
-                resource.resolved.target_path().clone(),
-            )
-            .map_err(ResolverError::InvalidResolvedDirectoryLink)?,
-        )),
-        (FileKind::File, FileOperation::Copy) => {
-            let verified_source =
-                verify_regular_source(&resource.store_root, &resource.source_path).map_err(
-                    |source| ResolverError::SourceVerification {
-                        resource_id: resource.resolved.resource_id().clone(),
-                        source,
-                    },
-                )?;
-            Ok(ResolvedResource::FileCopy(
-                ResolvedFileCopy::new(
-                    resource.resolved.resource_id().clone(),
-                    verified_source.path().clone(),
-                    resource.resolved.target_path().clone(),
-                    content_fingerprint(verified_source.path())?,
-                )
-                .map_err(ResolverError::InvalidResolvedFileCopy)?,
+struct BoundFileResource {
+    resource_id: FullyQualifiedResourceId,
+    effect: FileEffect,
+    source_path: ResolvedPath,
+    target_path: ResolvedPath,
+    store_root: PhysicalStoreRoot,
+    source_components: SourceRelativePath,
+}
+
+enum FileResolutionMode {
+    Desired,
+    Apply,
+}
+
+enum FileSourceProof {
+    Regular(VerifiedSource),
+    Directory(VerifiedDirectorySource),
+}
+
+fn resolve_file_resource(
+    resource: BoundFileResource,
+    mode: FileResolutionMode,
+) -> Result<(ResolvedResource, Option<FileSourceProof>), ResolverError> {
+    let BoundFileResource {
+        resource_id,
+        effect,
+        source_path,
+        target_path,
+        store_root,
+        source_components,
+    } = resource;
+    let source_error = |source| ResolverError::SourceVerification {
+        resource_id: resource_id.clone(),
+        source,
+    };
+
+    match effect {
+        FileEffect::Link => {
+            let proof = match mode {
+                FileResolutionMode::Desired => None,
+                FileResolutionMode::Apply => Some(
+                    verify_regular_source(&store_root, &source_components).map_err(source_error)?,
+                ),
+            };
+            let source_path = proof
+                .as_ref()
+                .map_or(source_path, |source| source.path().clone());
+            let resolved = ResolvedFileLink::new(resource_id, source_path, target_path)
+                .map_err(ResolverError::InvalidResolvedFileLink)?;
+            Ok((
+                ResolvedResource::FileLink(resolved),
+                proof.map(FileSourceProof::Regular),
             ))
         }
-        (FileKind::Directory, FileOperation::Copy) => {
-            unreachable!("profile decoder rejects directory copies")
+        FileEffect::Copy => {
+            let source =
+                verify_regular_source(&store_root, &source_components).map_err(source_error)?;
+            let fingerprint = content_fingerprint(source.path())?;
+            let resolved =
+                ResolvedFileCopy::new(resource_id, source.path().clone(), target_path, fingerprint)
+                    .map_err(ResolverError::InvalidResolvedFileCopy)?;
+            Ok((
+                ResolvedResource::FileCopy(resolved),
+                Some(FileSourceProof::Regular(source)),
+            ))
+        }
+        FileEffect::DirectoryLink => {
+            let source = verify_directory_source_for_execution(&store_root, &source_components)
+                .map_err(source_error)?;
+            let resolved =
+                ResolvedDirectoryLink::new(resource_id, source.path().clone(), target_path)
+                    .map_err(ResolverError::InvalidResolvedDirectoryLink)?;
+            Ok((
+                ResolvedResource::DirectoryLink(resolved),
+                Some(FileSourceProof::Directory(source)),
+            ))
         }
     }
 }
@@ -824,7 +825,7 @@ fn content_fingerprint(path: &ResolvedPath) -> Result<ContentFingerprint, Resolv
 
 type ResolvedResourceInputs = (
     ProfileId,
-    Vec<ResolvedResourceInput>,
+    Vec<BoundFileResource>,
     Vec<ResolvedTaskInput>,
     ResolvedOrchestration,
     Vec<String>,
@@ -892,14 +893,19 @@ fn resolve_resource_inputs(
                 property: "operation",
                 reason: "must be link or copy",
             })?;
-            if kind == FileKind::Directory && operation == FileOperation::Copy {
-                return Err(ResolverError::InvalidPropertyValue {
-                    defining_profile: profile.declaration.id().to_owned(),
-                    instance: instance.name.to_string(),
-                    property: "operation",
-                    reason: "directory resources support only operation: link",
-                });
-            }
+            let effect = match (kind, operation) {
+                (FileKind::File, FileOperation::Link) => FileEffect::Link,
+                (FileKind::File, FileOperation::Copy) => FileEffect::Copy,
+                (FileKind::Directory, FileOperation::Link) => FileEffect::DirectoryLink,
+                (FileKind::Directory, FileOperation::Copy) => {
+                    return Err(ResolverError::InvalidPropertyValue {
+                        defining_profile: profile.declaration.id().to_owned(),
+                        instance: instance.name.to_string(),
+                        property: "operation",
+                        reason: "directory resources support only operation: link",
+                    });
+                }
+            };
             let raw_store_id = properties.source().store();
             let store_id = StoreId::parse(raw_store_id.to_owned()).map_err(|source| {
                 ResolverError::InvalidIdentifier {
@@ -931,14 +937,18 @@ fn resolve_resource_inputs(
             )?;
             protected_paths.ensure_target_allowed(&target_path, &stores)?;
             let source_path = bind_source_path(&store.root, &source_components)?;
-            let resolved = ResolvedFileLink::new(resource_id, source_path, target_path)
-                .map_err(ResolverError::InvalidResolvedFileLink)?;
-            resources.push(ResolvedResourceInput {
-                resolved,
-                operation,
-                kind,
+            if source_path == target_path {
+                return Err(ResolverError::InvalidResolvedFileLink(
+                    ResolvedFileLinkError::SourceEqualsTarget,
+                ));
+            }
+            resources.push(BoundFileResource {
+                resource_id,
+                effect,
+                source_path,
+                target_path,
                 store_root: store.root.clone(),
-                source_path: source_components,
+                source_components,
             });
         }
         for (raw_resource_id, resource) in profile.declaration.task_resources() {
@@ -3844,6 +3854,12 @@ mod tests {
                 &file_resource("directory", "a-directory", "~/.uncreated/target"),
             ),
         );
+        let desired = resolve_for_inspection(&context, &environment, None).unwrap();
+        assert!(matches!(
+            desired.variants(),
+            [ResolvedResource::FileLink(_)]
+        ));
+
         let non_regular_error = resolve_for_apply(&context, &environment, None).unwrap_err();
         assert!(matches!(
             non_regular_error,

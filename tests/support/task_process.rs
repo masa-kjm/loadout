@@ -1,4 +1,4 @@
-//! A standalone native child for the Windows task acceptance tests.
+//! A standalone native child for task acceptance tests.
 
 use std::{
     env, fs,
@@ -39,6 +39,7 @@ fn main() {
                 fs::remove_file(path).unwrap();
                 rest
             }
+            ["record-task", role, effect, ..] => record_task(&args, role, effect),
             ["exists", path] => process::exit(i32::from(!fs::exists(path).unwrap())),
             ["exit", code] => process::exit(code.parse().unwrap()),
             ["sleep", seconds, rest @ ..] => {
@@ -56,6 +57,22 @@ fn main() {
             _ => panic!("invalid task fixture arguments: {remaining:?}"),
         };
     }
+}
+
+fn record_task(arguments: &[&str], role: &str, effect: &str) -> ! {
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("{effect}.{role}.argv"))
+        .unwrap();
+    writeln!(log, "{arguments:?}").unwrap();
+    match role {
+        "observe" => process::exit(i32::from(!fs::exists(effect).unwrap())),
+        "apply" => fs::write(effect, "applied").unwrap(),
+        "remove" => fs::remove_file(effect).unwrap(),
+        _ => panic!("invalid task fixture role: {role}"),
+    }
+    process::exit(0);
 }
 
 fn write_output(mut stream: impl Write, prefix: &str, zeros: &str, suffix: &str) {

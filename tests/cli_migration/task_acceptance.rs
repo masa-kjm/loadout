@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::{Value, json};
 
+#[path = "task_parameters.rs"]
+mod task_parameters;
+
 const CONFIG: &str = "../portable/config.yaml";
 const STATE: &str = "state/loadout/state.json";
 const TASK_TIMEOUT_SECONDS: u64 = 15;
@@ -29,30 +32,35 @@ fn task(fixture: &Fixture, observe: (&str, &[&str]), apply: (&str, &[&str])) -> 
     })
 }
 
-#[cfg(windows)]
 fn task_process(fixture: &Fixture) -> PathBuf {
     use std::{sync::OnceLock, time::Duration};
 
     static EXECUTABLE: OnceLock<Vec<u8>> = OnceLock::new();
+    let executable_name = format!("task-process{}", std::env::consts::EXE_SUFFIX);
     let bytes = EXECUTABLE.get_or_init(|| {
         let build = Fixture::new();
-        let output = build.root.join("task-process.exe");
+        let output = build.root.join(&executable_name);
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/task_process.rs");
         let mut command = Command::new(rustc);
-        command
-            .current_dir(&build.root)
-            .args(["--edition=2024", "-C", "target-feature=+crt-static"])
-            .arg(source)
-            .arg("-o")
-            .arg(&output);
+        command.current_dir(&build.root).arg("--edition=2024");
+        if cfg!(windows) {
+            command.args(["-C", "target-feature=+crt-static"]);
+        }
+        command.arg(source).arg("-o").arg(&output);
         let result = child::run_with_deadline(command, &build.root, Duration::from_secs(60));
         assert!(result.status.success(), "{}", text(&result));
         fs::read(output).unwrap()
     });
-    let path = fixture.root.join("task-process.exe");
+    let path = fixture.root.join(executable_name);
     if !path.exists() {
         fs::write(&path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
     path
 }

@@ -24,8 +24,10 @@ Alternatively, install a release archive with the Unix or Windows installer:
 curl -fsSL https://raw.githubusercontent.com/masa-kjm/loadout/main/scripts/install.sh | bash
 ```
 
+On x64 Windows, use Windows PowerShell 5.1 or PowerShell 7:
+
 ```powershell
-irm https://raw.githubusercontent.com/masa-kjm/loadout/main/scripts/install.ps1 | iex
+irm -UseBasicParsing https://raw.githubusercontent.com/masa-kjm/loadout/main/scripts/install.ps1 | iex
 ```
 
 Both installers accept an exact release tag through `--version vX.Y.Z` or `-Version vX.Y.Z` and install below `~/.local/bin` or `%USERPROFILE%\.local\bin` by default. They download and verify the release archive's SHA-256 sidecar before installation.

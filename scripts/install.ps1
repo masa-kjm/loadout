@@ -1,5 +1,5 @@
 # Download and install a verified Loadout release archive.
-# Usage: irm https://raw.githubusercontent.com/masa-kjm/loadout/main/scripts/install.ps1 | iex
+# Usage: irm -UseBasicParsing https://raw.githubusercontent.com/masa-kjm/loadout/main/scripts/install.ps1 | iex
 #        .\install.ps1 [-Version vX.Y.Z] [-Prefix $env:USERPROFILE\.local]
 
 [CmdletBinding()]
@@ -16,12 +16,28 @@ $Headers = @{
 }
 
 function Get-Target {
-    if (-not $IsWindows -and $env:OS -ne "Windows_NT") {
+    if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
         throw "This script is for Windows only. Use scripts/install.sh on Linux or macOS."
     }
 
-    $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-    if ($architecture -ne "X64") {
+    try {
+        $architecture = [string][System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    } catch [System.Management.Automation.RuntimeException] {
+        $architecture = ""
+    }
+
+    if ([string]::IsNullOrWhiteSpace($architecture)) {
+        # WOW64 provides the native architecture separately from the process architecture.
+        $architecture = $env:PROCESSOR_ARCHITEW6432
+        if ([string]::IsNullOrWhiteSpace($architecture)) {
+            $architecture = $env:PROCESSOR_ARCHITECTURE
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($architecture)) {
+        throw "Could not determine the Windows OS architecture."
+    }
+    if ($architecture -notin "X64", "AMD64") {
         throw "Unsupported architecture: $architecture. v0.2.0 publishes only x86_64-pc-windows-msvc for Windows."
     }
 
@@ -29,7 +45,7 @@ function Get-Target {
 }
 
 function Get-LatestVersion {
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest" -Headers $Headers
+    $release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repository/releases/latest" -Headers $Headers
     if ([string]::IsNullOrWhiteSpace($release.tag_name)) {
         throw "The latest GitHub release has no tag name."
     }
@@ -78,8 +94,8 @@ try {
 
     Write-Host "Installing loadout $Version ($Target)..."
     Write-Host "Downloading $ReleaseUrl..."
-    Invoke-WebRequest -Uri $ReleaseUrl -OutFile $archivePath -Headers $Headers
-    Invoke-WebRequest -Uri $ChecksumUrl -OutFile $checksumPath -Headers $Headers
+    Invoke-WebRequest -UseBasicParsing -Uri $ReleaseUrl -OutFile $archivePath -Headers $Headers
+    Invoke-WebRequest -UseBasicParsing -Uri $ChecksumUrl -OutFile $checksumPath -Headers $Headers
     Test-Checksum -AssetPath $archivePath -ChecksumPath $checksumPath
 
     $extractDirectory = Join-Path $TemporaryDirectory "extract"

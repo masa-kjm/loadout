@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.10.2
+
+- Added string profile parameter references for task effect keys and individual process or script arguments in `observe`, `apply`, and `remove`.
+- Reject NUL characters in parameterized task arguments during resolution and in captured strings used as removal arguments during removal preflight.
+
 ## v0.10.1
 
 - Added versioned JSON reports to `plan`, `status`, `diff`, `profile list`, `resource list` (including `--known`), and `config list`. Use `--format json` for complete reports with lossless native path encoding.

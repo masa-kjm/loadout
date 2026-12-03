@@ -117,7 +117,9 @@ resource_dependencies:
 resources: {}
 ```
 
-Create both source files in the store before validating. Each parameter reference occupies the whole YAML value. `as` defaults to the included profile ID; give instances different names when their bindings differ. Only the selected root declares `stages`. Each include's `stage` places its whole subtree in that phase, overriding a phase declared deeper in that subtree. Here, `resource_dependencies` also requires `personal/config` to follow `shared-file/config`; its references follow include aliases relative to `base`. See [Parameters and References](specs/profiles.md#parameters-and-references), [Includes](specs/profiles.md#includes), and [Orchestration](specs/profiles.md#schema-6-orchestration).
+Create both source files in the store before validating. In this example, each parameter reference occupies an entire file property value. `as` defaults to the included profile ID. Give instances different names when their bindings differ. Only the selected root declares `stages`. Each include's `stage` places its whole subtree in that phase, overriding a phase declared deeper in that subtree. The `resource_dependencies` entry requires `personal/config` to follow `shared-file/config` and follows include aliases relative to `base`. See [Parameters and References](specs/profiles.md#parameters-and-references), [Includes](specs/profiles.md#includes), and [Orchestration](specs/profiles.md#schema-6-orchestration).
+
+For task arguments and effect keys, see the [parameterized task example](specs/task.md#parameterized-task-example) and [schema-7 rollout order](specs/profiles.md#current-profile-schema).
 
 | Setting | What it controls |
 | --- | --- |

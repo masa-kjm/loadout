@@ -4,9 +4,11 @@
 
 `type: task` describes a local process effect with no managed target path. The task author is responsible for a side-effect-free and accurate `observe`, repeatable `apply`, and complete `remove`. Loadout cannot prove these properties, exclusive ownership of the external effect, isolation, rollback, or detection of secrets. Task commands may themselves modify Loadout control paths or other resources. `Known` means a verified Loadout execution or an explicit manual resolution, not exclusive ownership. Task output and approval prompts must state these limits. File resource ownership and definition hashes retain their existing contracts.
 
+The task author must pass parameter values in positions the receiving program treats as data and validate allowed values as needed. The receiver interprets each argument under its own rules. For example, a shell invoked through `process` interprets the argument after `-c` as a command, and a package manager may interpret a value beginning with `-` as an option. The author is responsible for ensuring that any declared `effect_key` identifies the external effect addressed by the commands. Loadout compares resolved keys for exact equality. See [Planning](#planning).
+
 ## Declaration and resolution
 
-Schema-7 task `properties` is a closed object with required `observe`, `apply`, and exactly one of `remove` or `persistent: true`. Optional `effect_key` is a nonempty UTF-8 string of at most 256 characters. Null, empty strings, unknown fields, `persistent: false`, and two removal modes are invalid. `observe` and `remove` are closed objects containing `run` and common execution fields; `apply` additionally permits `capture`. Task identity, instance composition, effective phase, and dependencies follow [Profiles](profiles.md). A task has no `target`; effect-key collision checks are separate from file target-path collision checks.
+Schema-7 task `properties` is a closed object with required `observe`, `apply`, and exactly one of `remove` or `persistent: true`. Optional `effect_key` accepts a string literal or a [parameter reference](#parameter-references). The key must contain 1 to 256 Unicode scalar values. Literal keys are checked during declaration decoding. Null, unknown fields, `persistent: false`, and two removal modes are invalid. `observe` and `remove` are closed objects containing `run` and common execution fields; `apply` additionally permits `capture`. Task identity, instance composition, effective phase, and dependencies follow [Profiles](profiles.md). A task has no `target`; effect-key collision checks are separate from file target-path collision checks.
 
 Each closed `run` has exactly one of:
 
@@ -18,9 +20,19 @@ Each closed `run` has exactly one of:
 
 Every execution requires an explicit existing `working_directory` resolved from an absolute or `~/` path. `inherit_env` defaults to an empty, duplicate-free list of variable names. An unset named variable rejects launch, rather than becoming an empty value. Bare executables require explicitly inherited `PATH`. The same executable specification must resolve to the same normalized absolute path at whole-plan preflight and just before an apply or remove launch. Each observation checks its executable resolution immediately before launch. External executable bytes are not pinned. `stdin` defaults to `closed` and may be `inherit` for apply/remove, but not observe. Loadout performs no implicit shell launch, argument splitting, or environment expansion. On Windows it rejects `.bat` and `.cmd` as direct executables, including when executable resolution reaches a batch file. Unlisted environment variables are not passed to the child. Observe timeout defaults to 15 seconds and may be 1–3600; apply/remove have no default Loadout deadline and may specify 1–86400 seconds.
 
-`Argument` is a string except that remove process or script arguments may use an entire argument of `{managed_data: <key>}`. There is no partial interpolation or reference in observe, apply, or shell command. A missing, lost, or non-string managed value rejects launch. Scripts and helpers must be regular files under a configured store, without traversing a symlink, junction, or reparse point. Resolution pins each relative bundle name and content hash; preflight and launch recheck store contents. An immutable bundle contains the fixed files needed for later execution.
+`Argument` is a string literal or a [parameter reference](#parameter-references). A remove process or script argument may also be the closed mapping `{managed_data: <key>}`. Loadout resolves this mapping from a declared string capture in the recorded Known effect during remove preflight. Remove preflight rejects a missing, lost, or non-string managed value and rejects any resulting argument that contains NUL (U+0000). Scripts and helpers must be regular files under a configured store, without traversing a symlink, junction, or reparse point. Resolution pins each relative bundle name and content hash. Preflight and launch recheck store contents. An immutable bundle contains the fixed files needed for later execution.
 
 Apply may declare at most 16 capture fields. Each specifies `source: stdout_json`, JSON Pointer, `type: string | integer | boolean`, `secret: false`, and for strings `max_bytes` from 1 to 1024. Captured stdout must be a single JSON object of at most 16 KiB. Captured integers must fit a signed 64-bit JSON integer, and string limits count UTF-8 bytes. Missing fields, wrong types, non-scalars, excessive lengths, and `secret: true` fail post-execution verification. Only selected scalar values enter `managed_data`; without capture it is `{}`. Secret values in declarations, commands, scripts, and captured data are forbidden by the author contract, but Loadout cannot detect a false `secret: false` declaration.
+
+### Parameter references
+
+The closed mapping `{ parameter: name }` can occupy the entire `effect_key` value or one element of a process or script argument list in `observe`, `apply`, or `remove`. Other task fields accept only their existing declared forms. Task string literals, including strings containing `{ parameter:`, are interpreted as written.
+
+Each task reference must resolve to an already-bound `string` parameter in the instance that defines the task. An undeclared parameter or a non-string type or value makes resolution fail. The resolver validates all task references before pinning any source for that task. An argument obtained from a reference must be free of NUL (U+0000), including when its only use is in `remove`. It occupies one argument at its declared position, including when the value is empty or contains whitespace or quotes. An `effect_key` obtained from a reference is checked against the same 1-to-256-character limit at resolution.
+
+OS process arguments cannot contain NUL. Literal task arguments retain their existing decoding and resolution rules. A literal argument containing NUL causes an observe launch failure or an apply or remove preflight rejection when that execution is attempted. A NUL in a literal used only by `remove` can therefore first surface at removal.
+
+After validation, each reference becomes an ordinary string in the normalized execution or effect key. Resolved values are used in the same way as equivalent literals for hashing, approvals, artifact manifests, and persisted state. [Profile schema compatibility and rollout](profiles.md#current-profile-schema) apply to the declaration syntax.
 
 ## Hashes and observation
 
@@ -84,6 +96,68 @@ A task with different Desired and Known definition hashes is excluded from the p
 
 Initial `run_task`, repeat `run_task`, and `remove_task`/`release_task` use the existing `current_create`, `current_change`, and `stale_remove` action roles respectively. There is no cross-resource task handoff. The existing combined action graph, phase barriers, direct dependencies, recorded stale order, deterministic schedule, success-only topology publication, and skip rules apply to mixed file/task plans.
 
+### Parameterized task example
+
+This Unix example uses a configured `tools` store containing an author-provided `brew-tool.sh`. The shared profile takes a formula and the key for its external effect.
+
+```yaml
+schema_version: 7
+id: brew-tool
+parameters: { formula: string, effect-key: string }
+resources:
+  package:
+    type: task
+    properties:
+      effect_key: { parameter: effect-key }
+      observe:
+        working_directory: "~/"
+        inherit_env: [PATH]
+        run:
+          script:
+            source: { store: tools, path: brew-tool.sh }
+            helpers: []
+            interpreter: { executable: /bin/sh, arguments: [] }
+            arguments: [observe, { parameter: formula }]
+      apply:
+        working_directory: "~/"
+        inherit_env: [PATH]
+        run:
+          script:
+            source: { store: tools, path: brew-tool.sh }
+            helpers: []
+            interpreter: { executable: /bin/sh, arguments: [] }
+            arguments: [apply, { parameter: formula }]
+      remove:
+        working_directory: "~/"
+        inherit_env: [PATH]
+        run:
+          script:
+            source: { store: tools, path: brew-tool.sh }
+            helpers: []
+            interpreter: { executable: /bin/sh, arguments: [] }
+            arguments: [remove, { parameter: formula }]
+```
+
+```yaml
+schema_version: 7
+id: workstation
+includes:
+  - id: brew-tool
+    as: fd
+    with: { formula: fd, effect-key: "homebrew:fd" }
+  - id: brew-tool
+    as: ripgrep
+    with: { formula: ripgrep, effect-key: "homebrew:ripgrep" }
+resources: {}
+```
+
+The script takes a fixed operation and a formula as separate arguments. The author validates the formula against the supported names before passing it as a package-manager operand and uses an option terminator if supported. The configuration pairs each formula with the key for that same package effect. The aliases produce the independent resource IDs `fd/package` and `ripgrep/package`. Equal resolved keys on these distinct IDs block the Plan.
+
+After apply, changing an argument or the key under the same alias changes the definition hash and blocks automatic update. Using a new alias with the same key also blocks while the old Known entry holds the key.
+
+1. Omit the old include and apply a Plan before adding the replacement. Under the applicable planning conditions, `remove_task` uses the recorded removal definition, or a persistent task uses `release_task` to drop its Known entry.
+2. After the old Known entry is gone, add the updated include and apply a separate Plan. If a persistent release leaves an effect that satisfies the new observe, apply blocks adoption.
+
 ## Durable effects and execution
 
 State schema 7 requires `manual_resolutions: []` in addition to resources, applied topology, and active operation. A closed task Known effect records environment configuration ID, observe hash, normalized old observe, optional effect key, mandatory `{hash, path}` artifact, removal mode, `managed_data`, and `origin: execution | manual_resolution`. Manual origin requires a matching audit `resolution_id`. A persistent task also retains old observe and an artifact. A bundle contains old observe, old remove if any, and fixed execution/script/helper material. Its content hash and state-directory-relative path must match. It is durable before execution, independent of current profile/store; referenced bundles are never GC'd. Only unreferenced bundles may be collected, and GC failure does not undo a successful state commit.
@@ -92,7 +166,11 @@ Task operation actions are `run_task`, `remove_task`, and `release_task`. Their 
 
 ### Closed normalized execution and Known records
 
-All persisted task objects reject unknown fields and explicit `null` except where this section requires null. Optional fields are omitted, not serialized as null. A persisted execution is the closed object `{run, working_directory, inherit_env, stdin, timeout_seconds?}`. `working_directory` is a normalized absolute path; `inherit_env` is a sorted duplicate-free array of variable names; `stdin` is `closed` or `inherit`; observe must use `closed` and has required effective `timeout_seconds` (15 if omitted in the declaration). Apply/remove omit `timeout_seconds` when no deadline is declared. `run` has exactly one of `process`, `shell`, or `script`. Process and shell have exactly the fields in [Declaration and resolution](#declaration-and-resolution); normalized script has exactly `{source: {path, hash}, helpers: [{path, hash}, ...], interpreter: {executable, arguments}, arguments}`. Persisted process/shell/interpreter executable specifications and arguments remain exact strings, not pre-expanded environment values. Each script `path` is its normalized relative name within the source store, using the `/`-separated [source path syntax](file-link.md#source-resolution) on every platform, and `hash` is the source bytes' `sha256:<lowercase-hex>`. Store IDs are not persisted or hashed. Each script/helper pair must occur in the referenced artifact. After resolution, identical repeated helper declarations with the same role, normalized path, and bytes coalesce; the persisted helper list is sorted by `(path, hash)` and duplicate-free. A helper or script source using the same role and path with different bytes is invalid before bundle creation or launch. A capture declaration, when present, is the closed map from unique field name to `{source: "stdout_json", pointer, type, secret: false, max_bytes?}`; `max_bytes` is required exactly for string fields. No capture definition appears in observe or remove. Persisted execution and capture values have the same validation as their resolved declaration; declaration defaults are made explicit before hashing or persistence.
+All persisted task objects reject unknown fields and explicit `null` except where this section requires null. Optional fields are omitted, not serialized as null. A persisted execution is the closed object `{run, working_directory, inherit_env, stdin, timeout_seconds?}`. `working_directory` is a normalized absolute path; `inherit_env` is a sorted duplicate-free array of variable names; `stdin` is `closed` or `inherit`; observe must use `closed` and has required effective `timeout_seconds` (15 if omitted in the declaration). Apply/remove omit `timeout_seconds` when no deadline is declared. `run` has exactly one of `process`, `shell`, or `script`. Process and shell have exactly the fields in [Declaration and resolution](#declaration-and-resolution); normalized script has exactly `{source: {path, hash}, helpers: [{path, hash}, ...], interpreter: {executable, arguments}, arguments}`.
+
+Persisted executable specifications and string arguments preserve their exact values without environment expansion. Persisted argument lists contain strings and, for remove process or script arguments, may also contain the closed `{managed_data: <key>}` mapping. Parameter references are resolved to strings before persistence.
+
+Each script `path` is its normalized relative name within the source store, using the `/`-separated [source path syntax](file-link.md#source-resolution) on every platform, and `hash` is the source bytes' `sha256:<lowercase-hex>`. Store IDs are not persisted or hashed. Each script/helper pair must occur in the referenced artifact. After resolution, identical repeated helper declarations with the same role, normalized path, and bytes coalesce; the persisted helper list is sorted by `(path, hash)` and duplicate-free. A helper or script source using the same role and path with different bytes is invalid before bundle creation or launch. A capture declaration, when present, is the closed map from unique field name to `{source: "stdout_json", pointer, type, secret: false, max_bytes?}`; `max_bytes` is required exactly for string fields. No capture definition appears in observe or remove. Persisted execution and capture values have the same validation as their resolved declaration; declaration defaults are made explicit before hashing or persistence.
 
 The `resources.<resource-id>` task member has exactly `definition_hash` and `effect`. Its effect is the closed object below. The optional `effect_key` and manual-only `resolution_id` are omitted when inapplicable. `managed_data` is a closed mapping from declared capture field name to a JSON string, signed 64-bit integer, or boolean of exactly the declared type; it is `{}` when no fields were captured. A string obeys its declared UTF-8 byte limit. Null, arrays, objects, floating-point numbers, out-of-range integers, undeclared keys, incomplete capture sets, and raw stdout/stderr are invalid. The referenced artifact and its apply capture declaration validate each value. `origin: "manual_resolution"` requires `resolution_id`; `origin: "execution"` forbids it. The referenced audit item must be an `applied` choice whose `known_delta.after` is this same complete Known member. No task Known exists without a valid artifact, including a persistent task.
 

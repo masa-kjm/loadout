@@ -6,11 +6,13 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::{ResolvedInstance, ResolvedStore, ResolverContext, ResolverError};
+use super::{
+    ResolvedInstance, ResolvedStore, ResolverContext, ResolverError, resolve_string_parameter,
+};
 use crate::declaration::task::{
-    CaptureSource, CaptureType, ScriptSource, TaskArgument as DeclaredArgument,
+    CaptureSource, CaptureType, ScriptSource, TaskArgument as DeclaredArgument, TaskEffectKey,
     TaskExecution as DeclaredExecution, TaskProperties, TaskRemoval as DeclaredRemoval,
-    TaskRun as DeclaredRun, TaskStdin as DeclaredStdin,
+    TaskRun as DeclaredRun, TaskStdin as DeclaredStdin, validate_effect_key,
 };
 use crate::domain::ids::{FullyQualifiedResourceId, StoreId};
 use crate::domain::paths::{ResolvedPath, SourceRelativePath};
@@ -44,15 +46,51 @@ pub(super) struct ResolvedTaskInput {
 pub(super) fn resolve_task(
     resource_id: FullyQualifiedResourceId,
     properties: &TaskProperties,
-    _instance: &ResolvedInstance,
+    instance: &ResolvedInstance,
     context: &ResolverContext,
     stores: &BTreeMap<StoreId, ResolvedStore>,
 ) -> Result<ResolvedTaskInput, ResolverError> {
+    // Check every reference before pinning sources for any execution in this task.
+    let effect_key = match &properties.effect_key {
+        None => None,
+        Some(TaskEffectKey::Literal(value)) => Some(value.clone()),
+        Some(TaskEffectKey::Parameter(name)) => {
+            let key = resolve_string_parameter(
+                name,
+                instance,
+                instance.definition.as_str(),
+                "properties.effect_key",
+            )?;
+            validate_effect_key(key).map_err(|reason| invalid(&resource_id, reason))?;
+            Some(key.to_owned())
+        }
+    };
+    let observe_arguments = resolve_arguments(
+        &resource_id,
+        &properties.observe,
+        TaskSourceRole::Observe,
+        instance,
+    )?;
+    let apply_arguments = resolve_arguments(
+        &resource_id,
+        &properties.apply,
+        TaskSourceRole::Apply,
+        instance,
+    )?;
+    let removal = match &properties.removal {
+        DeclaredRemoval::Persistent => None,
+        DeclaredRemoval::Remove(execution) => Some((
+            execution,
+            resolve_arguments(&resource_id, execution, TaskSourceRole::Remove, instance)?,
+        )),
+    };
+
     let mut proofs = Vec::new();
     let observe = normalize_execution(
         &resource_id,
         &properties.observe,
         TaskSourceRole::Observe,
+        observe_arguments,
         context,
         stores,
         &mut proofs,
@@ -61,6 +99,7 @@ pub(super) fn resolve_task(
         &resource_id,
         &properties.apply,
         TaskSourceRole::Apply,
+        apply_arguments,
         context,
         stores,
         &mut proofs,
@@ -92,13 +131,14 @@ pub(super) fn resolve_task(
         execution: apply_execution,
         capture,
     };
-    let removal = match &properties.removal {
-        DeclaredRemoval::Persistent => TaskRemoval::Persistent,
-        DeclaredRemoval::Remove(execution) => TaskRemoval::Remove {
+    let removal = match removal {
+        None => TaskRemoval::Persistent,
+        Some((execution, arguments)) => TaskRemoval::Remove {
             execution: Box::new(normalize_execution(
                 &resource_id,
                 execution,
                 TaskSourceRole::Remove,
+                arguments,
                 context,
                 stores,
                 &mut proofs,
@@ -106,13 +146,7 @@ pub(super) fn resolve_task(
         },
     };
     Ok(ResolvedTaskInput {
-        resource: ResolvedTask::new(
-            resource_id,
-            properties.effect_key.clone(),
-            observe,
-            apply,
-            removal,
-        ),
+        resource: ResolvedTask::new(resource_id, effect_key, observe, apply, removal),
         proofs,
     })
 }
@@ -121,6 +155,7 @@ fn normalize_execution(
     resource_id: &FullyQualifiedResourceId,
     declaration: &DeclaredExecution,
     role: TaskSourceRole,
+    arguments: Vec<TaskArgument>,
     context: &ResolverContext,
     stores: &BTreeMap<StoreId, ResolvedStore>,
     proofs: &mut Vec<TaskSourceProof>,
@@ -157,12 +192,7 @@ fn normalize_execution(
     let run = match &declaration.run {
         DeclaredRun::Process(process) => TaskRun::Process(TaskProcess {
             executable: process.process.executable.clone(),
-            arguments: process
-                .process
-                .arguments
-                .iter()
-                .map(normalize_argument)
-                .collect(),
+            arguments,
         }),
         DeclaredRun::Shell(shell) => TaskRun::Shell(TaskShell {
             executable: shell.shell.executable.clone(),
@@ -196,12 +226,7 @@ fn normalize_execution(
                     executable: script.script.interpreter.executable.clone(),
                     arguments: script.script.interpreter.arguments.clone(),
                 },
-                arguments: script
-                    .script
-                    .arguments
-                    .iter()
-                    .map(normalize_argument)
-                    .collect(),
+                arguments,
             })
         }
     };
@@ -287,13 +312,58 @@ fn pin_file(
     Ok(file)
 }
 
-fn normalize_argument(argument: &DeclaredArgument) -> TaskArgument {
-    match argument {
-        DeclaredArgument::Literal(value) => TaskArgument::Literal(value.clone()),
-        DeclaredArgument::ManagedData(reference) => TaskArgument::ManagedData {
-            managed_data: reference.managed_data.clone(),
-        },
-    }
+fn resolve_arguments(
+    resource_id: &FullyQualifiedResourceId,
+    execution: &DeclaredExecution,
+    role: TaskSourceRole,
+    instance: &ResolvedInstance,
+) -> Result<Vec<TaskArgument>, ResolverError> {
+    let (process_field, script_field) = match role {
+        TaskSourceRole::Observe => (
+            "properties.observe.run.process.arguments",
+            "properties.observe.run.script.arguments",
+        ),
+        TaskSourceRole::Apply => (
+            "properties.apply.run.process.arguments",
+            "properties.apply.run.script.arguments",
+        ),
+        TaskSourceRole::Remove => (
+            "properties.remove.run.process.arguments",
+            "properties.remove.run.script.arguments",
+        ),
+    };
+    let (arguments, field) = match &execution.run {
+        DeclaredRun::Process(run) => (&run.process.arguments, process_field),
+        DeclaredRun::Script(run) => (&run.script.arguments, script_field),
+        DeclaredRun::Shell(_) => return Ok(Vec::new()),
+    };
+    arguments
+        .iter()
+        .enumerate()
+        .map(|(index, argument)| {
+            Ok(match argument {
+                DeclaredArgument::Literal(value) => TaskArgument::Literal(value.clone()),
+                DeclaredArgument::ManagedData(reference) => TaskArgument::ManagedData {
+                    managed_data: reference.managed_data.clone(),
+                },
+                DeclaredArgument::Parameter(name) => {
+                    let value = resolve_string_parameter(
+                        name,
+                        instance,
+                        instance.definition.as_str(),
+                        field,
+                    )?;
+                    if value.contains('\0') {
+                        return Err(invalid(
+                            resource_id,
+                            format!("{field}[{index}]: resolved parameter must not contain NUL"),
+                        ));
+                    }
+                    TaskArgument::Literal(value.to_owned())
+                }
+            })
+        })
+        .collect()
 }
 
 fn invalid(resource_id: &FullyQualifiedResourceId, reason: impl Into<String>) -> ResolverError {
@@ -310,9 +380,13 @@ mod tests {
 
     use super::*;
     use crate::declaration::environment_config::EnvironmentConfig;
+    use crate::declaration::profile::ProfileDeclaration;
     use crate::domain::desired::ResolvedResource;
     use crate::domain::hashes::{definition_hash, task_definition_hash, task_observe_hash};
-    use crate::resolver::{resolve_for_apply, resolve_with_tasks};
+    use crate::resolver::{
+        ResolvedApplyInput, resolve_for_apply, resolve_with_tasks, validate_migration_inventory,
+    };
+    use crate::state::task_artifact::{publish_task_artifact, verify_task_artifact};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -362,6 +436,348 @@ mod tests {
 
     fn process_task() -> &'static str {
         "  job:\n    type: task\n    stage: deploy\n    depends_on: [item]\n    properties:\n      observe:\n        run: { process: { executable: /bin/check, arguments: [status] } }\n        working_directory: ~/work\n      apply:\n        run: { process: { executable: /bin/install, arguments: [install] } }\n        working_directory: ~/work\n      persistent: true\n"
+    }
+
+    const PARAMETER_ROOT: &str = "\
+schema_version: 7
+id: base
+includes:
+  - id: forward
+    as: outer
+    with: { observation: 'space and \"quotes\"', installation: 'apply value', deletion: 'remove value', effect: example:key, empty: '' }
+resources: {}
+";
+
+    fn parameter_fixture(script: bool) -> (Fixture, String) {
+        let fixture = Fixture::new();
+        fixture.write_profile(PARAMETER_ROOT);
+        fs::write(
+            fixture.root.join("profiles/forward.yaml"),
+            "\
+schema_version: 7
+id: forward
+parameters: { observation: string, installation: string, deletion: string, effect: string, empty: string }
+includes:
+  - id: tool
+    as: inner
+    with: { observation: { parameter: observation }, installation: { parameter: installation }, deletion: { parameter: deletion }, effect: { parameter: effect }, empty: { parameter: empty } }
+resources: {}
+",
+        )
+        .unwrap();
+        let execution = |parameter, data| {
+            let arguments = format!(
+                "[first, {{ parameter: empty }}, {{ parameter: {parameter} }}, 'literal {{ parameter: text }}'{data}]"
+            );
+            let run = if script {
+                format!(
+                    "script: {{ source: {{ store: scripts, path: scripts/setup.sh }}, helpers: [], interpreter: {{ executable: /bin/sh, arguments: [] }}, arguments: {arguments} }}"
+                )
+            } else {
+                format!("process: {{ executable: /bin/tool, arguments: {arguments} }}")
+            };
+            format!("working_directory: ~/work, run: {{ {run} }}")
+        };
+        let observe = execution("observation", "");
+        let apply = execution("installation", "");
+        let remove = execution("deletion", ", { managed_data: token }");
+        let tool = format!(
+            "\
+schema_version: 7
+id: tool
+parameters: {{ observation: string, installation: string, deletion: string, effect: string, empty: string }}
+resources:
+  job:
+    type: task
+    properties:
+      effect_key: {{ parameter: effect }}
+      observe: {{ {observe} }}
+      apply: {{ {apply}, capture: {{ token: {{ source: stdout_json, pointer: /token, type: string, secret: false, max_bytes: 32 }} }} }}
+      remove: {{ {remove} }}
+"
+        );
+        fixture.write_tool(&tool);
+        (fixture, tool)
+    }
+
+    impl Fixture {
+        fn write_tool(&self, body: &str) {
+            fs::write(self.root.join("profiles/tool.yaml"), body).unwrap();
+        }
+
+        fn resolve(&self) -> Result<ResolvedApplyInput, ResolverError> {
+            resolve_with_tasks(&self.context(), &self.environment(), None)
+        }
+
+        fn validate_inventory(&self) -> Result<(), ResolverError> {
+            let declarations = ["base", "forward", "tool"]
+                .into_iter()
+                .map(|name| {
+                    let path = self.root.join("profiles").join(format!("{name}.yaml"));
+                    let declaration =
+                        ProfileDeclaration::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+                    (
+                        crate::domain::ids::ProfileId::parse(name.to_owned()).unwrap(),
+                        (declaration, path),
+                    )
+                })
+                .collect();
+            validate_migration_inventory(
+                &self.context(),
+                &self.environment(),
+                &declarations,
+                7,
+                Some("base"),
+            )
+        }
+    }
+
+    fn only_task(resolved: &ResolvedApplyInput) -> &ResolvedTask {
+        let [ResolvedResource::Task(task)] = resolved.desired().variants() else {
+            panic!("expected one resolved task");
+        };
+        task
+    }
+
+    #[test]
+    fn task_parameters_preserve_arguments_hashes_and_artifact_manifests() {
+        for script in [false, true] {
+            let (fixture, tool) = parameter_fixture(script);
+            let resolved = fixture.resolve().unwrap();
+            let task = only_task(&resolved);
+            assert_eq!(task.resource_id().as_str(), "base/outer/inner/job");
+            assert_eq!(task.effect_key(), Some("example:key"));
+            let TaskRemoval::Remove { execution } = task.removal() else {
+                panic!("expected removal");
+            };
+            for (execution, value, managed) in [
+                (task.observe(), "space and \"quotes\"", false),
+                (&task.apply().execution, "apply value", false),
+                (execution.as_ref(), "remove value", true),
+            ] {
+                let arguments = match &execution.run {
+                    TaskRun::Process(run) => {
+                        assert!(!script);
+                        &run.arguments
+                    }
+                    TaskRun::Script(run) => {
+                        assert!(script);
+                        &run.arguments
+                    }
+                    TaskRun::Shell(_) => panic!("unexpected shell"),
+                };
+                let mut expected = ["first", "", value, "literal { parameter: text }"]
+                    .map(|value| TaskArgument::Literal(value.to_owned()))
+                    .to_vec();
+                if managed {
+                    expected.push(TaskArgument::ManagedData {
+                        managed_data: "token".into(),
+                    });
+                }
+                assert_eq!(arguments, &expected);
+            }
+            fixture.validate_inventory().unwrap();
+
+            let literal = tool
+                .replace("{ parameter: effect }", "example:key")
+                .replace("{ parameter: empty }", "''")
+                .replace("{ parameter: observation }", "'space and \"quotes\"'")
+                .replace("{ parameter: installation }", "'apply value'")
+                .replace("{ parameter: deletion }", "'remove value'");
+            fixture.write_tool(&literal);
+            let literal = fixture.resolve().unwrap();
+            let literal_task = only_task(&literal);
+            assert_eq!(task, literal_task);
+            assert_eq!(
+                task_definition_hash(task),
+                task_definition_hash(literal_task)
+            );
+            assert_eq!(task_observe_hash(task), task_observe_hash(literal_task));
+
+            let publish = |input: &ResolvedApplyInput| {
+                let task = only_task(input);
+                let state = fixture.root.join("state");
+                let reference = publish_task_artifact(
+                    &state,
+                    task,
+                    input
+                        .verified_task_sources()
+                        .get(task.resource_id())
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                )
+                .unwrap();
+                let manifest = verify_task_artifact(&state, task.resource_id(), &reference)
+                    .unwrap()
+                    .manifest()
+                    .clone();
+                (reference, manifest)
+            };
+            assert_eq!(publish(&resolved), publish(&literal));
+
+            fixture.write_tool(&tool.replace("{ parameter: effect }", "'{ parameter: literal }'"));
+            let literal_key = fixture.resolve().unwrap();
+            assert_eq!(
+                only_task(&literal_key).effect_key(),
+                Some("{ parameter: literal }")
+            );
+
+            fixture.write_tool(&tool);
+            for (original, changes_observe) in [
+                ("'space and \"quotes\"'", true),
+                ("'apply value'", false),
+                ("'remove value'", false),
+                ("example:key", false),
+            ] {
+                fixture.write_profile(&PARAMETER_ROOT.replace(original, "'changed'"));
+                let changed = fixture.resolve().unwrap();
+                let changed = only_task(&changed);
+                assert_ne!(task_definition_hash(changed), task_definition_hash(task));
+                assert_eq!(
+                    task_observe_hash(changed) != task_observe_hash(task),
+                    changes_observe
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn task_references_require_a_defining_instance_string_binding() {
+        let (fixture, tool) = parameter_fixture(false);
+        fixture.write_tool(&tool.replace("{ parameter: observation }", "{ parameter: missing }"));
+        assert!(matches!(
+            fixture.resolve(),
+            Err(ResolverError::UndeclaredParameterReference { defining_profile, instance, property, parameter })
+                if defining_profile == "tool" && instance == "base/outer/inner"
+                    && property == "properties.observe.run.process.arguments" && parameter == "missing"
+        ));
+        assert!(matches!(
+            fixture.validate_inventory(),
+            Err(ResolverError::InvalidMigrationCandidate { reason, .. })
+                if reason.contains("properties.observe.run.process.arguments") && reason.contains("missing")
+        ));
+
+        fixture.write_tool(&tool.replace("observation: string", "observation: integer"));
+        let forward = fixture.root.join("profiles/forward.yaml");
+        let profile = fs::read_to_string(&forward)
+            .unwrap()
+            .replace("observation: string", "observation: integer");
+        fs::write(forward, profile).unwrap();
+        fixture.write_profile(&PARAMETER_ROOT.replace("'space and \"quotes\"'", "42"));
+        assert!(matches!(
+            fixture.resolve(),
+            Err(ResolverError::InvalidPropertyValue { defining_profile, property, reason, .. })
+                if defining_profile == "tool" && property == "properties.observe.run.process.arguments"
+                    && reason == "resolved parameter must be a string"
+        ));
+        fixture.write_profile(PARAMETER_ROOT);
+        assert!(matches!(
+            fixture.resolve(),
+            Err(ResolverError::InvalidParameterBinding { parameter, .. }) if parameter == "observation"
+        ));
+    }
+
+    #[test]
+    fn task_references_validate_nul_and_effect_key_bounds_before_source_pinning() {
+        for script in [false, true] {
+            let (fixture, tool) = parameter_fixture(script);
+            let form = if script { "script" } else { "process" };
+            for (original, role) in [
+                ("'space and \"quotes\"'", "observe"),
+                ("'apply value'", "apply"),
+                ("'remove value'", "remove"),
+            ] {
+                fixture.write_profile(&PARAMETER_ROOT.replace(original, "\"\\0\""));
+                assert!(matches!(
+                    fixture.resolve(),
+                    Err(ResolverError::InvalidTask { resource_id, reason })
+                        if resource_id.as_str() == "base/outer/inner/job"
+                            && reason.contains(&format!("properties.{role}.run.{form}.arguments[2]"))
+                            && reason.contains("NUL")
+                ));
+            }
+            for count in [0, 1, 256, 257] {
+                let key = format!("'{}'", "é".repeat(count));
+                fixture.write_profile(&PARAMETER_ROOT.replace("example:key", &key));
+                let resolved = fixture.resolve();
+                if (1..=256).contains(&count) {
+                    assert_eq!(
+                        only_task(&resolved.unwrap()).effect_key(),
+                        Some("é".repeat(count).as_str())
+                    );
+                } else {
+                    assert!(matches!(
+                        resolved,
+                        Err(ResolverError::InvalidTask { reason, .. }) if reason.contains("effect_key")
+                    ));
+                }
+            }
+            fixture.write_profile(PARAMETER_ROOT);
+            fixture.write_tool(&tool.replace("{ parameter: deletion }", "\"\\0\""));
+            let literal = fixture.resolve().unwrap();
+            let TaskRemoval::Remove { execution } = only_task(&literal).removal() else {
+                panic!("expected removal");
+            };
+            let arguments = match &execution.run {
+                TaskRun::Process(run) => &run.arguments,
+                TaskRun::Script(run) => &run.arguments,
+                TaskRun::Shell(_) => panic!("unexpected shell"),
+            };
+            assert_eq!(arguments[2], TaskArgument::Literal("\0".into()));
+            let token = BTreeMap::from([("token".to_owned(), "captured".into())]);
+            let store = fixture.root.join("store");
+            assert!(matches!(
+                crate::executor::task::preflight(
+                    execution,
+                    crate::executor::task::TaskRole::Remove,
+                    script.then_some(store.as_path()),
+                    Some(&token),
+                    None,
+                ),
+                Err(crate::executor::task::TaskPreflightError::InvalidArgument)
+            ));
+        }
+
+        let (fixture, tool) = parameter_fixture(true);
+        fixture.write_tool(&tool.replacen("scripts/setup.sh", "scripts/missing.sh", 1));
+        assert!(matches!(
+            fixture.resolve(),
+            Err(ResolverError::SourceVerification { .. })
+        ));
+        fixture.write_profile(&PARAMETER_ROOT.replace("'remove value'", "\"\\0\""));
+        assert!(matches!(
+            fixture.resolve(),
+            Err(ResolverError::InvalidTask { reason, .. }) if reason.contains("properties.remove.run.script.arguments[2]")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_argument_nul_reaches_existing_observe_and_apply_checks() {
+        use crate::domain::task::{TaskActual, TaskInspectionError};
+        use crate::executor::task::{TaskPreflightError, TaskRole, preflight};
+        use crate::inspection::task::{observe, prepare};
+
+        let (fixture, tool) = parameter_fixture(false);
+        fixture.write_tool(
+            &tool
+                .replace("/bin/tool", "/bin/true")
+                .replace("{ parameter: observation }", "\"\\0\"")
+                .replace("{ parameter: installation }", "\"\\0\""),
+        );
+        let resolved = fixture.resolve().unwrap();
+        let task = only_task(&resolved);
+        assert!(prepare(task.observe(), None).is_ok());
+        let observation = observe(task.observe(), true, None);
+        assert_eq!(
+            observation.actual,
+            TaskActual::InspectionError(TaskInspectionError::Unavailable)
+        );
+        assert_eq!(observation.exit_code, None);
+        assert!(matches!(
+            preflight(&task.apply().execution, TaskRole::Apply, None, None, None),
+            Err(TaskPreflightError::InvalidArgument)
+        ));
     }
 
     #[test]

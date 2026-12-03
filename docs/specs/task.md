@@ -151,7 +151,7 @@ includes:
 resources: {}
 ```
 
-The script takes a fixed operation and a formula as separate arguments. The author validates the formula against the supported names before passing it as a package-manager operand and uses an option terminator if supported. The configuration pairs each formula with the key for that same package effect. The aliases produce the independent resource IDs `fd/package` and `ripgrep/package`. Equal resolved keys on these distinct IDs block the Plan.
+The script takes a fixed operation and a formula as separate arguments. The author validates the formula against the supported names before passing it as a package-manager operand and uses an option terminator if supported. The configuration pairs each formula with the key for that same package effect. The aliases produce the independent resource IDs `workstation/fd/package` and `workstation/ripgrep/package`. Equal resolved keys on these distinct IDs block the Plan.
 
 After apply, changing an argument or the key under the same alias changes the definition hash and blocks automatic update. Using a new alias with the same key also blocks while the old Known entry holds the key.
 

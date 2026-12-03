@@ -468,25 +468,8 @@ pub(crate) fn verify_pinned(
         return Err(TaskPreflightError::MissingScript);
     }
     let path = root.join(relative);
-    let mut prefix = PathBuf::new();
-    for component in path.components() {
-        prefix.push(component.as_os_str());
-        if !prefix.is_absolute() {
-            continue;
-        }
-        let metadata =
-            fs::symlink_metadata(&prefix).map_err(|_| TaskPreflightError::MissingScript)?;
-        if crate::filesystem::is_link_or_reparse_point(&metadata) {
-            return Err(TaskPreflightError::MissingScript);
-        }
-        if prefix == path {
-            if !metadata.is_file() {
-                return Err(TaskPreflightError::MissingScript);
-            }
-        } else if !metadata.is_dir() {
-            return Err(TaskPreflightError::MissingScript);
-        }
-    }
+    crate::filesystem::verify_task_script_path(&path)
+        .map_err(|_| TaskPreflightError::MissingScript)?;
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

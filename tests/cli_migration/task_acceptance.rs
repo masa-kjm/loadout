@@ -1388,6 +1388,131 @@ test -f effect
     assert_eq!(fixture.snapshot(), before);
 }
 
+#[cfg(windows)]
+#[test]
+fn powershell_script_task_runs_from_disposable_and_durable_bundles() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let store = fixture.root.join("scripts");
+    fs::create_dir(&store).unwrap();
+    fs::write(
+        store.join("task.ps1"),
+        r#"param([string] $Action)
+$ErrorActionPreference = 'Stop'
+$effect = [IO.Path]::Combine($PWD.Path, 'effect')
+switch ($Action) {
+    'observe' {
+        if ([IO.File]::Exists("$effect.watch")) {
+            [IO.File]::WriteAllText("$effect.observed", 'started')
+        }
+        if ([IO.File]::Exists($effect)) { exit 0 }
+        exit 1
+    }
+    'apply' { [IO.File]::WriteAllText($effect, 'applied') }
+    'remove' { [IO.File]::Delete($effect) }
+}
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("portable/config.yaml"),
+        "schema_version: 2\ndefault_profile: base\nprofile_discovery: {paths: [profiles]}\nstores: {scripts: {type: local, properties: {path: ../scripts}}}\n",
+    )
+    .unwrap();
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let execution = |action| {
+        json!({
+            "working_directory": fixture.root.join("home"),
+            "inherit_env": ["SystemRoot"],
+            "timeout_seconds": TASK_TIMEOUT_SECONDS,
+            "run": {"script": {
+                "source": {"store": "scripts", "path": "task.ps1"},
+                "helpers": [],
+                "interpreter": {
+                    "executable": powershell,
+                    "arguments": ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File"],
+                },
+                "arguments": [action],
+            }},
+        })
+    };
+    profile(
+        &fixture,
+        json!({"job": {"type": "task", "properties": {
+            "observe": execution("observe"),
+            "apply": execution("apply"),
+            "remove": execution("remove"),
+        }}}),
+    );
+
+    let before = fixture.snapshot();
+    let plan = run(&fixture, "plan", &["--allow-observe"], 0);
+    assert_contains(&plan, &["Unsatisfied, exit: Some(1)", "run_task base/job"]);
+    assert_eq!(fixture.snapshot(), before);
+
+    let effect = fixture.root.join("home/effect");
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+    assert_eq!(fs::read_to_string(&effect).unwrap(), "applied");
+    let state: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join(STATE)).unwrap()).unwrap();
+    assert_eq!(state["resources"]["base/job"]["effect"]["kind"], "task");
+
+    let watch = effect.with_extension("watch");
+    let observed = effect.with_extension("observed");
+    fs::write(&watch, b"").unwrap();
+    run(&fixture, "diff", &["--allow-observe"], 0);
+    assert_eq!(fs::read_to_string(&observed).unwrap(), "started");
+    fs::remove_file(&observed).unwrap();
+    let before = fixture.snapshot();
+    let junction = fixture.root.join("state-junction");
+    let mut create_junction = Command::new(&powershell);
+    create_junction
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:TEST_JUNCTION -Target $env:TEST_STATE | Out-Null",
+        ])
+        .env("TEST_JUNCTION", &junction)
+        .env("TEST_STATE", fixture.root.join("state"));
+    let output = child::run(create_junction, &fixture.root);
+    assert!(output.status.success(), "{}", text(&output));
+
+    // The bundle and its bytes are unchanged, but the alternate state path crosses a junction.
+    let mut diff = fixture.command();
+    diff.env("LOCALAPPDATA", &junction)
+        .args(["diff", "--allow-observe", "--format", "json"]);
+    let output = child::run(diff, &fixture.root);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["resources"][0]["observations"],
+        json!([{
+            "resource_id": "base/job", "comparison": "known_to_actual", "kind": "task",
+            "result": {"status": "inspection_error", "reason": "unavailable"}, "exit_code": null,
+            "stdout_truncated": false, "stderr_truncated": false,
+        }])
+    );
+    assert!(!observed.exists());
+    fs::remove_dir(&junction).unwrap();
+    assert_eq!(fixture.snapshot(), before);
+    fs::remove_file(&watch).unwrap();
+
+    profile(&fixture, json!({}));
+    let removal = run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+    assert_contains(
+        &removal,
+        &["remove_task base/job", "Unsatisfied, exit: Some(1)"],
+    );
+    assert!(!effect.exists());
+    let state: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join(STATE)).unwrap()).unwrap();
+    assert_eq!(state["resources"], json!({}));
+    assert!(state["active_operation"].is_null());
+}
+
 #[test]
 fn status_keeps_results_when_a_later_known_task_artifact_disappears() {
     let fixture = Fixture::new();

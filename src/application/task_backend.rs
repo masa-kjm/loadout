@@ -3750,6 +3750,142 @@ mod tests {
     }
 
     #[test]
+    fn task_apply_keeps_recovered_known_when_parameter_resolution_fails() {
+        use crate::application::queries::{DeclarationRequest, QueryError};
+        use crate::inspection::task_approval::ApprovalChoice;
+        use crate::resolver::{ResolverContext, ResolverError};
+        use std::fs;
+
+        let workspace = Fixture::new();
+        let root = workspace.path();
+        let (mut action, graph, old_launch_marker) = fixture(root);
+        let state = ResolvedPath::new(root.join("state")).unwrap();
+        let manifest = manifest_for(state.as_path(), &action).unwrap();
+        action.mark_running().unwrap();
+        action.mark_launch_attempted().unwrap();
+        action
+            .record_verified_outcome(
+                TaskVerifiedOutcome {
+                    exit_code: 0,
+                    post_observation: TaskPostObservation::Satisfied,
+                    managed_data: BTreeMap::new(),
+                },
+                &manifest,
+            )
+            .unwrap();
+        let expected_known = action.clone().commit_success().unwrap().unwrap();
+        let operation = TaskOperationDocument::new(
+            "verified-prior-run".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([(action.resource_id.clone(), action)]),
+            graph,
+        );
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| document.set_operation(operation))
+            .unwrap();
+        assert!(locked.document().task_known("base/job").is_none());
+        drop(locked);
+
+        let home = root.join("home");
+        let profiles = root.join("profiles");
+        let config = root.join("config.yaml");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&profiles).unwrap();
+        fs::write(
+            &config,
+            "schema_version: 2\ndefault_profile: base\nprofile_discovery: { paths: [profiles] }\nstores: {}\n",
+        )
+        .unwrap();
+        let root_profile = profiles.join("base.yaml");
+        let profile = |value| {
+            format!(
+                "schema_version: 7\nid: base\nincludes: [{{ id: tool, with: {{ value: {value} }} }}]\nresources: {{}}\n"
+            )
+        };
+        fs::write(&root_profile, profile("valid")).unwrap();
+        fs::write(
+            profiles.join("tool.yaml"),
+            "\
+schema_version: 7
+id: tool
+parameters: { value: string }
+resources:
+  job:
+    type: task
+    properties:
+      persistent: true
+      observe:
+        working_directory: '~/'
+        run:
+          process:
+            executable: /bin/sh
+            arguments: ['-c', 'printf observed > observe-marker; exit 1', observe, { parameter: value }]
+      apply:
+        working_directory: '~/'
+        run:
+          process:
+            executable: /bin/sh
+            arguments: ['-c', 'printf applied > apply-marker']
+",
+        )
+        .unwrap();
+        let request = DeclarationRequest {
+            context: ResolverContext::new(
+                home.clone(),
+                root.join("runtime/loadout.yaml"),
+                config,
+                state.as_path().to_path_buf(),
+            )
+            .unwrap(),
+            root: None,
+        };
+        let (locked, prepared) = begin_task_apply(&request).unwrap();
+        let mut approvals = ApprovalSet::new(&[]);
+        let required = prepared
+            .required
+            .iter()
+            .map(|entry| entry.approval.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            required
+                .iter()
+                .any(|approval| approval.resource_id() == "base/tool/job")
+        );
+        approvals.grant(&required, ApprovalChoice::Once);
+        let mut recovered_snapshot = None;
+        let result = recover_and_plan_task_apply(
+            &request,
+            locked,
+            prepared,
+            &approvals,
+            |id| {
+                assert_eq!(id, "verified-prior-run");
+                assert!(recovered_snapshot.is_none());
+                let recovered = TaskStateDocument::load(&state).unwrap();
+                assert!(recovered.operation().is_none());
+                assert_eq!(recovered.task_known("base/job"), Some(&expected_known));
+                recovered_snapshot = Some(recovered.snapshot_bytes().unwrap());
+                fs::write(&root_profile, profile("true")).unwrap();
+            },
+            &mut |_, _, _| panic!("unexpected observation for invalid fresh plan"),
+        );
+        assert!(matches!(
+            result,
+            Err(TaskApplyPreparationError::Query(QueryError::Resolution(
+                ResolverError::InvalidParameterBinding {
+                    defining_profile, instance, parameter, ..
+                }
+            ))) if defining_profile == "tool" && instance == "base/tool" && parameter == "value"
+        ));
+        let after = TaskStateDocument::load(&state).unwrap();
+        assert_eq!(after.snapshot_bytes().unwrap(), recovered_snapshot.unwrap());
+        assert!(!old_launch_marker.exists());
+        assert!(!home.join("observe-marker").exists());
+        assert!(!home.join("apply-marker").exists());
+    }
+
+    #[test]
     fn failed_success_commit_keeps_durable_outcome_for_recovery() {
         let root = Fixture::new();
         let (mut action, graph, _) = fixture(root.path());

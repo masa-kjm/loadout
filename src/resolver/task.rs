@@ -761,13 +761,13 @@ resources:
         let (fixture, tool) = parameter_fixture(false);
         fixture.write_tool(
             &tool
-                .replace("/bin/tool", "/bin/true")
+                .replace("/bin/tool", "/usr/bin/true")
                 .replace("{ parameter: observation }", "\"\\0\"")
                 .replace("{ parameter: installation }", "\"\\0\""),
         );
         let resolved = fixture.resolve().unwrap();
         let task = only_task(&resolved);
-        assert!(prepare(task.observe(), None).is_ok());
+        prepare(task.observe(), None).expect("the observe executable must resolve before launch");
         let observation = observe(task.observe(), true, None);
         assert_eq!(
             observation.actual,

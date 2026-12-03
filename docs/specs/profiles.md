@@ -67,14 +67,22 @@ A `list` is a YAML sequence, including an empty sequence, of non-recursive strin
 Nested sequences and references in a list are invalid.
 Its canonical representation preserves element type and sequence order, distinguishes strings from integers and booleans, and is independent of mapping key order.
 
-Only a complete permitted resource-property value or a complete include binding value may be a reference:
+A reference occupies an entire permitted value:
 
 ```yaml
 { parameter: name }
 ```
 
-No partial string, additional reference field, nested reference, list-element reference, or other reference location is valid.
-The initial property contract permits a reference in `properties.kind`, `properties.operation`, `properties.target`, and `properties.source.path` only where that property's literal contract permits the same whole YAML value.
+The mapping has exactly one field, `parameter`, whose value is a parameter name string.
+References are permitted in the following positions:
+
+- An entire `includes[].with` binding value.
+- An entire file resource property value at `properties.kind`, `properties.operation`, `properties.target`, or `properties.source.path`, subject to that property's literal contract.
+- An entire task resource property value at `properties.effect_key`.
+- An individual element of `properties.<role>.run.process.arguments` or `properties.<role>.run.script.arguments` for a task, where `<role>` is `observe`, `apply`, or `remove`. See [task argument resolution](task.md#parameter-references).
+
+References in other positions, including elements of a parameter value of type `list`, are invalid. The reference syntax provides no string interpolation.
+Declaration decoding rejects a literal string containing `{ parameter:` in a file property or include binding that accepts a reference. [Task string literals](task.md#parameter-references) can contain that text.
 After substitution, type-specific resource validation owns property types, closed values, path normalization, containment, store and source-kind checks, and any file target validation.
 A list substituted into a property that does not accept a list is invalid.
 
@@ -145,7 +153,7 @@ It must not inspect, create, replace, remove, or otherwise mutate a resource tar
 
 ## Resource Identity and Changes
 
-Changing a binding, source, target, kind, or operation while keeping the same fully qualified resource ID is a definition change.
+Changing a file resource's resolved source, target, kind, or operation while keeping the same fully qualified resource ID is a definition change. A change to a binding affects a definition when it changes the resource's type-specific definition hash inputs.
 Changing an instance alias or resource ID creates a distinct resource identity.
 The lifecycle specification determines whether that change creates, replaces, relocates, removes, or blocks an action.
 
@@ -172,6 +180,9 @@ The closed task declaration, execution forms, validation, and hash inputs are de
 Normal commands do not decode an older profile for conversion or provide an implicit migration path.
 The explicit schema-3-to-4-to-5-to-6-to-7 authoring operation is defined by [Migration](migration.md).
 An invalid version is a validation diagnostic, not an input from which a target or existing effect may be inspected or adopted.
+
+Task parameter references extend the schema-7 profile syntax. A Loadout version that supports them also reads existing schema-7 declarations and state records. Existing schema-7 environments require no migration for this extension.
+Loadout 0.10.1 rejects the new syntax during profile discovery, including in a profile outside the selected root's include closure. For a shared configuration, upgrade every CLI that discovers those profiles to a version that supports task parameter references before publishing profiles that use the new syntax.
 
 ## Schema-6 Orchestration
 

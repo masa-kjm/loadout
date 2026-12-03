@@ -147,6 +147,27 @@ pub(crate) fn canonical_task_executable(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Checks a pinned task path from its filesystem root to its regular file.
+pub(crate) fn verify_task_script_path(path: &Path) -> io::Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        // A Windows drive prefix alone is not a filesystem entry, even in verbatim syntax.
+        if matches!(component, Component::Prefix(_)) {
+            continue;
+        }
+        let expected = if prefix == path {
+            NoFollowEntryKind::RegularFile
+        } else {
+            NoFollowEntryKind::Directory
+        };
+        if classify_nofollow_entry(&fs::symlink_metadata(&prefix)?) != expected {
+            return Err(io::Error::other("unsafe task script path"));
+        }
+    }
+    Ok(())
+}
+
 /// Creates one file symbolic-link entry without replacing an existing final target. The executor owns all lifecycle and ownership decisions.
 #[allow(dead_code)]
 pub(crate) fn create_file_symbolic_link_no_replace(

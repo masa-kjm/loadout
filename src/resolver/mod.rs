@@ -1208,24 +1208,35 @@ fn resolve_string(
                 }
             })
         }
-        ValueOrReference::Reference(name) => instance
-            .bindings
-            .get(name)
-            .ok_or_else(|| ResolverError::UndeclaredParameterReference {
-                defining_profile: defining_profile.to_owned(),
-                instance: instance.name.to_string(),
-                property,
-                parameter: name.clone(),
-            })?
-            .as_string()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| ResolverError::InvalidPropertyValue {
-                defining_profile: defining_profile.to_owned(),
-                instance: instance.name.to_string(),
-                property,
-                reason: "resolved parameter must be a string",
-            }),
+        ValueOrReference::Reference(name) => {
+            resolve_string_parameter(name, instance, defining_profile, property)
+                .map(ToOwned::to_owned)
+        }
     }
+}
+
+fn resolve_string_parameter<'a>(
+    name: &str,
+    instance: &'a ResolvedInstance,
+    defining_profile: &str,
+    property: &'static str,
+) -> Result<&'a str, ResolverError> {
+    instance
+        .bindings
+        .get(name)
+        .ok_or_else(|| ResolverError::UndeclaredParameterReference {
+            defining_profile: defining_profile.to_owned(),
+            instance: instance.name.to_string(),
+            property,
+            parameter: name.to_owned(),
+        })?
+        .as_string()
+        .ok_or_else(|| ResolverError::InvalidPropertyValue {
+            defining_profile: defining_profile.to_owned(),
+            instance: instance.name.to_string(),
+            property,
+            reason: "resolved parameter must be a string",
+        })
 }
 
 fn compose_instances(

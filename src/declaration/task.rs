@@ -6,7 +6,7 @@ use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 use serde_yaml::Value;
 
-use crate::declaration::schema::deserialize_optional_string;
+use crate::declaration::{profile::parameter_reference, schema::deserialize_optional_string};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +44,7 @@ pub(crate) struct TaskProperties {
     pub(crate) observe: TaskExecution,
     pub(crate) apply: TaskExecution,
     pub(crate) removal: TaskRemoval,
-    pub(crate) effect_key: Option<String>,
+    pub(crate) effect_key: Option<TaskEffectKey>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -56,8 +56,41 @@ struct RawTaskProperties {
     remove: Option<TaskExecution>,
     #[serde(default, deserialize_with = "optional_nonnull")]
     persistent: Option<bool>,
-    #[serde(default, deserialize_with = "optional_yaml_string")]
-    effect_key: Option<String>,
+    #[serde(default, deserialize_with = "optional_nonnull")]
+    effect_key: Option<TaskEffectKey>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TaskEffectKey {
+    Literal(String),
+    Parameter(String),
+}
+
+impl<'de> Deserialize<'de> for TaskEffectKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match Value::deserialize(deserializer)? {
+            Value::String(value) => {
+                validate_effect_key(&value).map_err(D::Error::custom)?;
+                Ok(Self::Literal(value))
+            }
+            Value::Mapping(mapping) => parameter_reference(&mapping)
+                .map(|name| Self::Parameter(name.to_owned()))
+                .map_err(D::Error::custom),
+            _ => Err(D::Error::custom(
+                "effect_key must be a string or parameter reference",
+            )),
+        }
+    }
+}
+
+pub(crate) fn validate_effect_key(key: &str) -> Result<(), &'static str> {
+    if key.is_empty() || key.chars().count() > 256 {
+        return Err("effect_key must contain 1 to 256 characters");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,11 +110,6 @@ impl TryFrom<RawTaskProperties> for TaskProperties {
             (None, None) => return Err("task requires remove or persistent: true".to_owned()),
             (Some(_), Some(_)) => return Err("task has two removal modes".to_owned()),
         };
-        if let Some(effect_key) = &raw.effect_key
-            && (effect_key.is_empty() || effect_key.chars().count() > 256)
-        {
-            return Err("effect_key must contain 1 to 256 characters".to_owned());
-        }
         raw.observe.validate(ExecutionRole::Observe, None)?;
         raw.apply.validate(ExecutionRole::Apply, None)?;
         if let TaskRemoval::Remove(remove) = &removal {
@@ -116,13 +144,6 @@ where
         Value::String(value) => Ok(value),
         _ => Err(D::Error::custom("task field must be a string")),
     }
-}
-
-fn optional_yaml_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    required_yaml_string(deserializer).map(Some)
 }
 
 fn yaml_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -249,6 +270,7 @@ pub(crate) struct InterpreterSpec {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TaskArgument {
     Literal(String),
+    Parameter(String),
     ManagedData(ManagedDataArgument),
 }
 
@@ -259,11 +281,16 @@ impl<'de> Deserialize<'de> for TaskArgument {
     {
         match Value::deserialize(deserializer)? {
             Value::String(value) => Ok(Self::Literal(value)),
+            Value::Mapping(mapping) if mapping.contains_key("parameter") => {
+                parameter_reference(&mapping)
+                    .map(|name| Self::Parameter(name.to_owned()))
+                    .map_err(D::Error::custom)
+            }
             value @ Value::Mapping(_) => serde_yaml::from_value::<ManagedDataArgument>(value)
                 .map(Self::ManagedData)
                 .map_err(D::Error::custom),
             _ => Err(D::Error::custom(
-                "task argument must be a string or managed_data reference",
+                "task argument must be a string, parameter reference, or managed_data reference",
             )),
         }
     }
@@ -376,7 +403,7 @@ impl TaskExecution {
         if let Some(arguments) = arguments {
             for argument in arguments {
                 match argument {
-                    TaskArgument::Literal(_) => {}
+                    TaskArgument::Literal(_) | TaskArgument::Parameter(_) => {}
                     TaskArgument::ManagedData(reference) => {
                         if !matches!(role, ExecutionRole::Remove) {
                             return Err(
@@ -479,6 +506,86 @@ mod tests {
             indent(apply),
             removal
         )
+    }
+
+    #[test]
+    fn task_arguments_and_effect_keys_accept_only_closed_parameter_mappings() {
+        assert_eq!(
+            serde_yaml::from_str::<TaskArgument>("{ parameter: label }").unwrap(),
+            TaskArgument::Parameter("label".to_owned())
+        );
+        assert_eq!(
+            serde_yaml::from_str::<TaskEffectKey>("{ parameter: label }").unwrap(),
+            TaskEffectKey::Parameter("label".to_owned())
+        );
+        for invalid in [
+            "{}",
+            "{ parameters: label }",
+            "{ parameter: 12 }",
+            "{ parameter: null }",
+            "{ parameter: [label] }",
+            "{ parameter: label, extra: value }",
+            "{ parameter: label, parameter: other }",
+            "{ parameter: label, managed_data: token }",
+            "{ managed_data: token, extra: value }",
+            "{ managed_data: false }",
+        ] {
+            assert!(
+                serde_yaml::from_str::<TaskArgument>(invalid).is_err(),
+                "{invalid}"
+            );
+            assert!(
+                serde_yaml::from_str::<TaskEffectKey>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        for literal in ["'{ parameter: label }'", "'prefix { parameter: label }'"] {
+            let expected = literal.trim_matches('\'').to_owned();
+            assert_eq!(
+                serde_yaml::from_str::<TaskArgument>(literal).unwrap(),
+                TaskArgument::Literal(expected.clone())
+            );
+            assert_eq!(
+                serde_yaml::from_str::<TaskEffectKey>(literal).unwrap(),
+                TaskEffectKey::Literal(expected)
+            );
+        }
+        for count in [0, 1, 256, 257] {
+            let key = format!("'{}'", "é".repeat(count));
+            assert_eq!(
+                serde_yaml::from_str::<TaskEffectKey>(&key).is_ok(),
+                (1..=256).contains(&count)
+            );
+        }
+    }
+
+    #[test]
+    fn task_parameters_are_rejected_in_other_execution_fields() {
+        let shell = "run: { shell: { executable: /bin/sh, arguments: [-c], command: 'exit 0' } }\nworking_directory: /work";
+        let script = "run: { script: { source: { store: scripts, path: setup.sh }, helpers: [], interpreter: { executable: /bin/sh, arguments: [fixed] }, arguments: [] } }\nworking_directory: /work";
+        for (execution, field) in [
+            (shell, "[-c]"),
+            (shell, "'exit 0'"),
+            (OBSERVE, "/bin/check"),
+            (OBSERVE, "/work"),
+            (script, "[fixed]"),
+            (script, "setup.sh"),
+        ] {
+            let replacement = if field.starts_with('[') {
+                "[{ parameter: label }]"
+            } else {
+                "{ parameter: label }"
+            };
+            let invalid = declaration(
+                &execution.replace(field, replacement),
+                APPLY,
+                "  persistent: true\n",
+            );
+            assert!(
+                serde_yaml::from_str::<TaskResourceDeclaration>(&invalid).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

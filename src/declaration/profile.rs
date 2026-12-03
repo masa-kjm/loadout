@@ -267,6 +267,15 @@ pub(crate) enum ValueOrReference {
     Reference(String),
 }
 
+pub(super) fn parameter_reference(mapping: &serde_yaml::Mapping) -> Result<&str, &'static str> {
+    if mapping.len() == 1
+        && let Some(Value::String(name)) = mapping.get("parameter")
+    {
+        return Ok(name);
+    }
+    Err("reference must be exactly { parameter: name }")
+}
+
 impl<'de> Deserialize<'de> for ValueOrReference {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -281,15 +290,9 @@ impl<'de> Deserialize<'de> for ValueOrReference {
             ));
         }
         if let Value::Mapping(mapping) = &value {
-            if mapping.len() == 1 {
-                let key = Value::String("parameter".to_owned());
-                if let Some(Value::String(name)) = mapping.get(&key) {
-                    return Ok(Self::Reference(name.clone()));
-                }
-            }
-            return Err(D::Error::custom(
-                "reference must be exactly { parameter: name }",
-            ));
+            return parameter_reference(mapping)
+                .map(|name| Self::Reference(name.to_owned()))
+                .map_err(D::Error::custom);
         }
         ParameterValue::parse(value)
             .map(Self::Value)

@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.10.3
+
+- Fixed bundled task scripts on Windows so Loadout can run PowerShell observations and execute apply and remove commands.
+
 ## v0.10.2
 
 - Added string profile parameter references for task effect keys and individual process or script arguments in `observe`, `apply`, and `remove`.

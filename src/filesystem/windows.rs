@@ -10,7 +10,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use crate::domain::file_link::LinkTarget;
 use crate::domain::paths::ResolvedPath;
@@ -21,6 +21,23 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+pub(super) fn ordinary_task_script_path(path: &Path) -> Option<PathBuf> {
+    if !matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+    ) {
+        return None;
+    }
+    // Windows PowerShell may treat a verbatim drive path as remote.
+    let ordinary = path.to_str()?.strip_prefix(r"\\?\")?;
+    if ordinary.encode_utf16().count() >= windows_sys::Win32::Foundation::MAX_PATH as usize {
+        return None;
+    }
+    ResolvedPath::new(ordinary)
+        .ok()
+        .map(ResolvedPath::into_path_buf)
+}
 
 pub(super) fn is_batch_file(path: &Path) -> bool {
     let Some(name) = path.file_name() else {

@@ -1402,6 +1402,7 @@ $ErrorActionPreference = 'Stop'
 $effect = [IO.Path]::Combine($PWD.Path, 'effect')
 switch ($Action) {
     'observe' {
+        [Console]::WriteLine('observe script started')
         if ([IO.File]::Exists("$effect.watch")) {
             [IO.File]::WriteAllText("$effect.observed", 'started')
         }
@@ -1448,8 +1449,20 @@ exit 0
     );
 
     let before = fixture.snapshot();
-    let plan = run(&fixture, "plan", &["--allow-observe"], 0);
-    assert_contains(&plan, &["Unsatisfied, exit: Some(1)", "run_task base/job"]);
+    let plan = run(
+        &fixture,
+        "apply",
+        &["--dry-run", "--allow-observe", "--show-task-output"],
+        0,
+    );
+    assert_contains(
+        &plan,
+        &[
+            "observe script started",
+            "Unsatisfied, exit: Some(1)",
+            "run_task base/job",
+        ],
+    );
     assert_eq!(fixture.snapshot(), before);
 
     let effect = fixture.root.join("home/effect");
@@ -1458,6 +1471,12 @@ exit 0
     let state: Value =
         serde_json::from_slice(&fs::read(fixture.root.join(STATE)).unwrap()).unwrap();
     assert_eq!(state["resources"]["base/job"]["effect"]["kind"], "task");
+
+    let before = fixture.snapshot();
+    let plan = run(&fixture, "plan", &["--allow-observe"], 0);
+    assert_contains(&plan, &["Satisfied, exit: Some(0)", "No changes."]);
+    assert!(!plan.contains("run_task base/job"));
+    assert_eq!(fixture.snapshot(), before);
 
     let watch = effect.with_extension("watch");
     let observed = effect.with_extension("observed");

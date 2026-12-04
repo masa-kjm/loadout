@@ -153,7 +153,10 @@ fn prepare_with_environment(
                 .iter()
                 .map(OsString::from)
                 .collect::<Vec<_>>();
-            arguments.push(source.into_os_string());
+            arguments.push(
+                crate::filesystem::task_script_argument(source)
+                    .map_err(|_| PreflightError::MissingScript)?,
+            );
             arguments.extend(
                 script
                     .arguments

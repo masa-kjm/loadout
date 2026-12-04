@@ -188,7 +188,10 @@ pub(crate) fn preflight(
                 .iter()
                 .map(OsString::from)
                 .collect::<Vec<_>>();
-            arguments.push(source.into_os_string());
+            arguments.push(
+                crate::filesystem::task_script_argument(source)
+                    .map_err(|_| TaskPreflightError::MissingScript)?,
+            );
             arguments.extend(
                 script
                     .arguments

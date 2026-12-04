@@ -2,6 +2,7 @@
 //!
 //! This module reports physical entry and path-association facts. Callers decide ownership and lifecycle eligibility; execution primitives enforce the supplied physical predicates.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -166,6 +167,19 @@ pub(crate) fn verify_task_script_path(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Returns the absolute path argument for an already verified task script.
+pub(crate) fn task_script_argument(path: PathBuf) -> io::Result<OsString> {
+    #[cfg(windows)]
+    if let Some(ordinary) = windows::ordinary_task_script_path(&path) {
+        verify_task_script_path(&ordinary)?;
+        if !EntryIdentity::from_path(&path)?.matches_path(&ordinary) {
+            return Err(io::Error::other("task script path names a different file"));
+        }
+        return Ok(ordinary.into_os_string());
+    }
+    Ok(path.into_os_string())
 }
 
 /// Creates one file symbolic-link entry without replacing an existing final target. The executor owns all lifecycle and ownership decisions.

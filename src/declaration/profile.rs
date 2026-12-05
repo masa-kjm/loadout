@@ -1,4 +1,4 @@
-//! Strict raw DTO for one discovered schema-7 profile declaration.
+//! Strict raw DTO for one discovered profile declaration.
 
 use std::collections::BTreeMap;
 
@@ -6,14 +6,13 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_yaml::Value;
 
-use crate::declaration::schema::{ProfileSchemaVersionV7, deserialize_optional_string};
+use crate::declaration::schema::deserialize_optional_string;
 use crate::declaration::task::TaskResourceDeclaration;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProfileDeclaration {
-    #[allow(dead_code)]
-    schema_version: ProfileSchemaVersionV7,
+    schema_version: u32,
     id: String,
     #[serde(default)]
     parameters: BTreeMap<String, ParameterType>,
@@ -77,16 +76,51 @@ where
         .map_err(D::Error::custom)
 }
 
+/// Schema 8 remains reachable only through explicit internal candidate resolution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProfileGeneration {
+    Current,
+    DirectoryCopyCandidate,
+}
+
+impl ProfileGeneration {
+    fn version(self) -> u32 {
+        match self {
+            Self::Current => crate::schema_generation::CURRENT_MANAGED_GENERATION,
+            Self::DirectoryCopyCandidate => 8,
+        }
+    }
+
+    fn unsupported(self, actual: u32) -> ProfileParseError {
+        match self {
+            Self::Current => ProfileParseError::UnsupportedSchema { actual },
+            Self::DirectoryCopyCandidate => {
+                ProfileParseError::Yaml(serde_yaml::Error::custom(format!(
+                    "unsupported schema_version {actual}; expected {}",
+                    self.version()
+                )))
+            }
+        }
+    }
+}
+
 impl ProfileDeclaration {
     pub(crate) fn parse(yaml: &str) -> Result<Self, ProfileParseError> {
+        Self::parse_generation(yaml, ProfileGeneration::Current)
+    }
+
+    pub(crate) fn parse_generation(
+        yaml: &str,
+        generation: ProfileGeneration,
+    ) -> Result<Self, ProfileParseError> {
         let mut value: Value = serde_yaml::from_str(yaml)?;
         if let Some(actual) = value
             .get("schema_version")
             .and_then(Value::as_u64)
             .and_then(|version| u32::try_from(version).ok())
-            && actual != crate::schema_generation::CURRENT_MANAGED_GENERATION
+            && actual != generation.version()
         {
-            return Err(ProfileParseError::UnsupportedSchema { actual });
+            return Err(generation.unsupported(actual));
         }
         let mut task_resources = BTreeMap::new();
         if let Some(resources) = value
@@ -123,6 +157,9 @@ impl ProfileDeclaration {
             }
         }
         let mut profile: Self = serde_yaml::from_value(value)?;
+        if profile.schema_version != generation.version() {
+            return Err(generation.unsupported(profile.schema_version));
+        }
         profile.task_resources = task_resources;
         Ok(profile)
     }

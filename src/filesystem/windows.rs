@@ -221,13 +221,46 @@ fn open_relative_no_follow_with_disposition(
     disposition: u32,
     desired_access: u32,
 ) -> io::Result<fs::File> {
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE};
+
+    let kind = if expect_directory {
+        FILE_DIRECTORY_FILE
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    open_relative_entry(parent, component, disposition, desired_access, kind, 0)
+}
+
+#[allow(dead_code)]
+pub(super) fn open_tree_child(parent: &fs::File, component: &OsStr) -> io::Result<fs::File> {
+    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    open_relative_entry(
+        parent,
+        component,
+        FILE_OPEN,
+        FILE_GENERIC_READ,
+        0,
+        OBJ_CASE_INSENSITIVE,
+    )
+}
+
+fn open_relative_entry(
+    parent: &fs::File,
+    component: &OsStr,
+    disposition: u32,
+    desired_access: u32,
+    kind: u32,
+    object_flags: u32,
+) -> io::Result<fs::File> {
     use std::mem::size_of;
     use std::ptr;
 
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
-        FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
-        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
     };
     use windows_sys::Win32::Foundation::{HANDLE, RtlNtStatusToDosError, UNICODE_STRING};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -256,17 +289,11 @@ fn open_relative_no_follow_with_disposition(
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: parent.as_raw_handle() as HANDLE,
         ObjectName: &mut unicode,
-        Attributes: 0,
+        Attributes: object_flags,
         SecurityDescriptor: ptr::null(),
         SecurityQualityOfService: ptr::null(),
     };
-    let options = FILE_OPEN_REPARSE_POINT
-        | FILE_SYNCHRONOUS_IO_NONALERT
-        | if expect_directory {
-            FILE_DIRECTORY_FILE
-        } else {
-            FILE_NON_DIRECTORY_FILE
-        };
+    let options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | kind;
     let mut handle: HANDLE = ptr::null_mut();
     let mut status = IO_STATUS_BLOCK::default();
     // SAFETY: all inputs are valid for this synchronous call, `parent` remains open, and a successful call returns a distinct owned file handle.

@@ -7,6 +7,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::domain::desired::{ResolvedDesired, ResolvedResource};
+use crate::domain::directory_copy::{DirectoryCopyDefinition, ResolvedDirectoryCopy};
 use crate::domain::directory_link::ResolvedDirectoryLink;
 use crate::domain::file_copy::ResolvedFileCopy;
 use crate::domain::file_link::ResolvedFileLink;
@@ -113,6 +114,27 @@ pub(crate) fn directory_link_definition_hash(
     Ok(DefinitionHash(sha256(&canonical_json(&definition))))
 }
 
+pub(crate) fn directory_copy_definition_hash(
+    definition: &DirectoryCopyDefinition,
+) -> Result<DefinitionHash, CanonicalHashError> {
+    Ok(DefinitionHash(sha256(&canonical_json(
+        &canonical_directory_copy(definition)?,
+    ))))
+}
+
+fn canonical_directory_copy(
+    definition: &DirectoryCopyDefinition,
+) -> Result<CanonicalFileCopy, CanonicalHashError> {
+    Ok(CanonicalFileCopy {
+        resource_type: "file",
+        target_path: resolved_path_utf8(&definition.target_path)?,
+        operation: "copy",
+        kind: "directory",
+        source_path: resolved_path_utf8(&definition.source_path)?,
+        format: "loadout.resolved-directory-copy.v1",
+    })
+}
+
 pub(crate) fn task_definition_hash(resource: &ResolvedTask) -> DefinitionHash {
     DefinitionHash(sha256(&canonical_json(
         &CanonicalTaskDefinition::from_task(resource),
@@ -128,27 +150,47 @@ pub(crate) fn task_observe_hash(resource: &ResolvedTask) -> ObserveHash {
 
 /// Produces the desired-set hash from canonically ordered resolved resources.
 pub(crate) fn desired_hash(desired: &ResolvedDesired) -> Result<DesiredHash, CanonicalHashError> {
+    desired_hash_with_directory_copies(desired, &[], RESOLVED_DESIRED_FORMAT)
+}
+
+pub(crate) fn desired_hash_v8(
+    desired: &ResolvedDesired,
+    copies: &[ResolvedDirectoryCopy],
+) -> Result<DesiredHash, CanonicalHashError> {
+    desired_hash_with_directory_copies(desired, copies, "loadout.resolved-desired.v8")
+}
+
+fn desired_hash_with_directory_copies(
+    desired: &ResolvedDesired,
+    copies: &[ResolvedDirectoryCopy],
+    format: &'static str,
+) -> Result<DesiredHash, CanonicalHashError> {
     let mut resources = desired
         .variants()
         .iter()
         .map(CanonicalDesiredResource::from_resolved)
         .collect::<Result<Vec<_>, _>>()?;
+    for copy in copies {
+        resources.push(CanonicalDesiredResource {
+            definition: CanonicalResolvedDefinition::DirectoryCopy(canonical_directory_copy(
+                &copy.definition,
+            )?),
+            resource_id: copy.resource_id.as_str().to_owned(),
+        });
+    }
     resources.sort_by(|left, right| left.resource_id.cmp(&right.resource_id));
 
-    let desired = CanonicalDesired {
-        format: RESOLVED_DESIRED_FORMAT,
-        resources,
-    };
+    let desired = CanonicalDesired { format, resources };
     Ok(DesiredHash(sha256(&canonical_json(&desired))))
 }
 
-fn canonical_json(value: &impl Serialize) -> Vec<u8> {
+pub(super) fn canonical_json(value: &impl Serialize) -> Vec<u8> {
     // Every v0.2 hash input below consists only of validated UTF-8 strings and static ASCII literals. Serializing to an in-memory vector cannot fail for that schema, so a failure would indicate an implementation defect.
     serde_json_canonicalizer::to_vec(value)
         .expect("fixed resolved hash schema must serialize as RFC 8785 JCS")
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(super) fn sha256(bytes: &[u8]) -> String {
     format!("{SHA256_PREFIX}{:x}", Sha256::digest(bytes))
 }
 
@@ -259,6 +301,7 @@ enum CanonicalResolvedDefinition<'a> {
     FileLink(CanonicalFileLink),
     FileCopy(CanonicalFileCopy),
     DirectoryLink(CanonicalDirectoryLink),
+    DirectoryCopy(CanonicalFileCopy),
     Task(CanonicalTaskDefinition<'a>),
 }
 
@@ -333,6 +376,7 @@ fn resolved_path_utf8(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CanonicalHashError {
     NonUnicodePath { path: PathBuf },
+    InvalidNativeComponent { path: PathBuf },
 }
 
 impl fmt::Display for CanonicalHashError {
@@ -342,6 +386,11 @@ impl fmt::Display for CanonicalHashError {
                 formatter,
                 "resolved path cannot be represented in the UTF-8 canonical hash input: {}",
                 path.display()
+            ),
+            Self::InvalidNativeComponent { path } => write!(
+                formatter,
+                "resolved path contains a component unsupported by the native filesystem: {:?}",
+                path
             ),
         }
     }

@@ -315,6 +315,8 @@ Use disposable local stores, homes, state directories, and operation records. Pu
 
 Exercise the [recovery post-sync recheck](../specs/state-and-recovery.md#durability-and-classification) with an unchanged ancestor chain and with an intermediate component substituted after the sync. Include a same-device bind mount on Linux/ext4 and an ancestor junction on Windows/NTFS. Verify that an endpoint-only check would still see the original parent identity and the absent name. The anchored walk must reject the substituted chain before classifying the withdrawal or temporary cleanup as complete. Verify a fresh retry can prove absence once the original chain is restored.
 
+Retarget a configured store alias after resolution and during Source traversal while preserving the original tree. Both observations must be unavailable. Include recorded manifests at the native component-length boundary and beyond it, with correct digests in both cases.
+
 ## Change Checklist
 
 Before a change is ready for review:

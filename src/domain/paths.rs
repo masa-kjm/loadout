@@ -189,24 +189,43 @@ fn windows_components_are_supported(path: &str) -> bool {
             return false;
         }
         count += 1;
-        if component == "."
-            || component == ".."
-            || component.ends_with(' ')
-            || component.ends_with('.')
-            || component.contains(':')
-            || component.contains('<')
-            || component.contains('>')
-            || component.contains('"')
-            || component.contains('|')
-            || component.contains('?')
-            || component.contains('*')
-            || component.chars().any(|character| character <= '\u{001F}')
-            || is_reserved_windows_name(component)
-        {
+        if !has_native_component_syntax(component) {
             return false;
         }
     }
     count >= if path.starts_with(r"\\") { 2 } else { 0 }
+}
+
+/// A single exact path component for a tree manifest or a handle-relative lookup.
+pub(crate) fn is_native_tree_component(component: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    let length_is_supported = component.len() <= 255;
+    #[cfg(windows)]
+    let length_is_supported = component.encode_utf16().count() <= 255;
+    #[cfg(target_os = "macos")]
+    // The 64-bit Darwin directory entry has 1024 bytes including the terminating NUL.
+    let length_is_supported = component.len() < 1024;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let length_is_supported = true;
+    length_is_supported && has_native_component_syntax(component)
+}
+
+fn has_native_component_syntax(component: &str) -> bool {
+    let portable = !component.is_empty()
+        && !matches!(component, "." | "..")
+        && !component.contains(['/', '\0']);
+    #[cfg(windows)]
+    {
+        portable
+            && !component.ends_with([' ', '.'])
+            && !component.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+            && !component.chars().any(|character| character <= '\u{001F}')
+            && !is_reserved_windows_name(component)
+    }
+    #[cfg(not(windows))]
+    {
+        portable
+    }
 }
 
 #[cfg(windows)]

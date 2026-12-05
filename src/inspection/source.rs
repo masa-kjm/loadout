@@ -8,13 +8,19 @@ use std::path::{Path, PathBuf};
 use crate::domain::paths::{ResolvedPath, ResolvedPathError, SourceRelativePath};
 use crate::filesystem::is_link_or_reparse_point;
 
-/// A canonical existing directory that is safe to use as a local-store root.
+/// A declared local-store path and its canonical directory at resolution time.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PhysicalStoreRoot {
+    declared_path: PathBuf,
     path: ResolvedPath,
 }
 
 impl PhysicalStoreRoot {
+    /// Returns the configured path with its configuration base applied.
+    pub(crate) fn declared_path(&self) -> &Path {
+        &self.declared_path
+    }
+
     /// Returns the canonical directory path for containment comparisons.
     pub(crate) fn as_path(&self) -> &ResolvedPath {
         &self.path
@@ -95,7 +101,10 @@ pub(crate) fn resolve_store_root(
 
     let path = ResolvedPath::from_platform_canonicalized(physical_root)
         .map_err(SourceVerificationError::InvalidResolvedPath)?;
-    Ok(PhysicalStoreRoot { path })
+    Ok(PhysicalStoreRoot {
+        declared_path: store_root.to_path_buf(),
+        path,
+    })
 }
 
 /// Verifies all source components without following links beneath a physical store root.

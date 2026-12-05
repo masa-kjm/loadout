@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 
 use crate::declaration::environment_config::EnvironmentConfig;
 use crate::declaration::profile::{
-    FileKind, FileOperation, ParameterValue, ProfileDeclaration, ProfileParseError,
-    ValueOrReference, parse_kind, parse_operation,
+    FileKind, FileOperation, ParameterValue, ProfileDeclaration, ProfileGeneration,
+    ProfileParseError, ValueOrReference, parse_kind, parse_operation,
 };
 use crate::domain::desired::{
     ResolvedDesired, ResolvedDesiredError, ResolvedOrchestration, ResolvedResource,
@@ -32,6 +32,8 @@ use crate::inspection::source::{
     resolve_store_root, verify_directory_source_for_execution, verify_regular_source,
 };
 
+#[allow(dead_code)]
+pub(crate) mod directory_copy;
 mod task;
 use task::ResolvedTaskInput;
 pub(crate) use task::{TaskSourceProof, TaskSourceRole};
@@ -728,10 +730,12 @@ pub(crate) fn resolve_with_tasks(
     resolve_for_apply_impl(context, environment, selected_root_profile, true)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum FileEffect {
     Link,
     Copy,
     DirectoryLink,
+    DirectoryCopy,
 }
 
 struct BoundFileResource {
@@ -800,6 +804,10 @@ fn resolve_file_resource(
                 Some(FileSourceProof::Regular(source)),
             ))
         }
+        FileEffect::DirectoryCopy => Err(ResolverError::UnsupportedFileOperation {
+            resource_id,
+            operation: "directory copy",
+        }),
         FileEffect::DirectoryLink => {
             let source = verify_directory_source_for_execution(&store_root, &source_components)
                 .map_err(source_error)?;
@@ -839,6 +847,22 @@ fn resolve_resource_inputs(
     allow_tasks: bool,
 ) -> Result<ResolvedResourceInputs, ResolverError> {
     let profiles = discover_profiles_impl(context, environment, allow_tasks)?;
+    bind_resource_inputs(
+        context,
+        environment,
+        selected_root_profile,
+        profiles,
+        ProfileGeneration::Current,
+    )
+}
+
+fn bind_resource_inputs(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root_profile: Option<&str>,
+    profiles: BTreeMap<ProfileId, DiscoveredProfile>,
+    generation: ProfileGeneration,
+) -> Result<ResolvedResourceInputs, ResolverError> {
     let root_profile = select_root_profile(environment, selected_root_profile, &profiles)?;
     let composed_profiles = compose_instances(&root_profile, &profiles)?;
     let checked_instances = composed_profiles
@@ -897,6 +921,11 @@ fn resolve_resource_inputs(
                 (FileKind::File, FileOperation::Link) => FileEffect::Link,
                 (FileKind::File, FileOperation::Copy) => FileEffect::Copy,
                 (FileKind::Directory, FileOperation::Link) => FileEffect::DirectoryLink,
+                (FileKind::Directory, FileOperation::Copy)
+                    if generation == ProfileGeneration::DirectoryCopyCandidate =>
+                {
+                    FileEffect::DirectoryCopy
+                }
                 (FileKind::Directory, FileOperation::Copy) => {
                     return Err(ResolverError::InvalidPropertyValue {
                         defining_profile: profile.declaration.id().to_owned(),
@@ -926,15 +955,18 @@ fn resolve_resource_inputs(
                 profile.declaration.id(),
                 "source.path",
             )?)?;
-            let target_path = bind_target_path(
-                &resolve_string(
-                    properties.target(),
-                    &instance,
-                    profile.declaration.id(),
-                    "target",
-                )?,
-                context,
+            let raw_target = resolve_string(
+                properties.target(),
+                &instance,
+                profile.declaration.id(),
+                "target",
             )?;
+            let target_path = match effect {
+                FileEffect::DirectoryCopy => {
+                    directory_copy::bind_target(&raw_target, &protected_paths)?
+                }
+                _ => bind_target_path(&raw_target, context)?,
+            };
             protected_paths.ensure_target_allowed(&target_path, &stores)?;
             let source_path = bind_source_path(&store.root, &source_components)?;
             if source_path == target_path {
@@ -1009,6 +1041,20 @@ fn discover_profiles_impl(
     environment: &EnvironmentConfig,
     allow_tasks: bool,
 ) -> Result<BTreeMap<ProfileId, DiscoveredProfile>, ResolverError> {
+    discover_profiles_for_generation(
+        context,
+        environment,
+        allow_tasks,
+        ProfileGeneration::Current,
+    )
+}
+
+fn discover_profiles_for_generation(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    allow_tasks: bool,
+    generation: ProfileGeneration,
+) -> Result<BTreeMap<ProfileId, DiscoveredProfile>, ResolverError> {
     #[cfg(test)]
     crate::test_support::assert_desired_dependencies_allowed();
     let config_directory = context
@@ -1075,11 +1121,15 @@ fn discover_profiles_impl(
                     path: profile_path.clone(),
                     source,
                 })?;
-            let declaration = ProfileDeclaration::parse(&yaml).map_err(|source| {
-                ResolverError::InvalidProfileSchema {
-                    path: profile_path.clone(),
-                    source,
+            let declaration = match generation {
+                ProfileGeneration::Current => ProfileDeclaration::parse(&yaml),
+                ProfileGeneration::DirectoryCopyCandidate => {
+                    ProfileDeclaration::parse_generation(&yaml, generation)
                 }
+            }
+            .map_err(|source| ResolverError::InvalidProfileSchema {
+                path: profile_path.clone(),
+                source,
             })?;
             if !allow_tasks && declaration.has_tasks() {
                 return Err(ResolverError::TaskNotEnabled { path: profile_path });
@@ -1935,8 +1985,12 @@ fn bind_target_path(
     raw_target: &str,
     context: &ResolverContext,
 ) -> Result<ResolvedPath, ResolverError> {
+    bind_target_below(raw_target, &context.home_directory)
+}
+
+fn bind_target_below(raw_target: &str, home: &ResolvedPath) -> Result<ResolvedPath, ResolverError> {
     let raw_path = if let Some(relative_to_home) = raw_target.strip_prefix("~/") {
-        context.home_directory.as_ref().join(relative_to_home)
+        home.as_ref().join(relative_to_home)
     } else {
         let path = Path::new(raw_target);
         if !path.is_absolute() {
@@ -1964,10 +2018,7 @@ fn bind_target_path(
     }
 
     let target_path = ResolvedPath::new(raw_path).map_err(ResolverError::InvalidPath)?;
-    if !target_path
-        .as_ref()
-        .starts_with(context.home_directory.as_ref())
-    {
+    if !target_path.as_ref().starts_with(home.as_ref()) {
         return Err(ResolverError::TargetOutsideHome { target_path });
     }
     Ok(target_path)
@@ -2256,6 +2307,11 @@ pub(crate) enum ResolverError {
         resource_id: FullyQualifiedResourceId,
         source: SourceVerificationError,
     },
+    InvalidDirectoryCopyDefinition(crate::domain::hashes::CanonicalHashError),
+    DirectoryCopySource {
+        path: ResolvedPath,
+        source: Box<crate::inspection::directory_copy::TreeObservation>,
+    },
     InvalidTargetPath {
         value: String,
     },
@@ -2480,6 +2536,10 @@ impl fmt::Display for ResolverError {
                 formatter,
                 "resource {resource_id} has invalid source: {source}"
             ),
+            Self::InvalidDirectoryCopyDefinition(error) => error.fmt(formatter),
+            Self::DirectoryCopySource { path, source } => {
+                write!(formatter, "invalid Directory Copy Source {path}: {source}")
+            }
             Self::InvalidTargetPath { value } => write!(formatter, "invalid target path: {value}"),
             Self::TargetOutsideHome { target_path } => {
                 write!(
@@ -2520,6 +2580,8 @@ impl fmt::Display for ResolverError {
 impl std::error::Error for ResolverError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::InvalidDirectoryCopyDefinition(source) => Some(source),
+            Self::DirectoryCopySource { source, .. } => Some(source.as_ref()),
             Self::InvalidPath(error) => Some(error),
             Self::HomeDirectoryIo { source, .. } => Some(source),
             Self::ProfileDiscoveryIo { source, .. } | Self::ReadProfile { source, .. } => {
@@ -3567,6 +3629,162 @@ mod tests {
             roots.iter().map(ProfileId::as_str).collect::<Vec<_>>(),
             ["root"]
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "run during native APFS conformance")]
+    fn directory_copy_candidate_composes_and_fingerprints_only_the_source() {
+        let workspace = TestWorkspace::new();
+        workspace.write("store/tree/settings", "before");
+        workspace.create_dir("store/tree/empty");
+        // A regular file cannot serve as a Target parent and still permits Source-only validation.
+        workspace.write("home/not-directory", "keep");
+        let context = workspace.context();
+        let environment = environment(Some("root"), &["../profiles"], "../store");
+        workspace.write(
+            "profiles/part.yaml",
+            r#"
+schema_version: 8
+id: part
+parameters: { kind: string, operation: string, source: string, target: string }
+resources:
+  config:
+    type: file
+    properties:
+      kind: { parameter: kind }
+      operation: { parameter: operation }
+      source: { store: dotfiles, path: { parameter: source } }
+      target: { parameter: target }
+"#,
+        );
+        let profile = r#"
+schema_version: 8
+id: root
+stages: { first: { after: [] }, second: { after: [first] } }
+includes:
+  - id: part
+    as: nested
+    stage: second
+    with: { kind: directory, operation: copy, source: tree, target: ~/not-directory/child }
+resources:
+  before:
+    type: file
+    stage: first
+    properties: { kind: file, operation: link, source: { store: dotfiles, path: missing }, target: ~/elsewhere }
+resource_dependencies: [{ before: before, after: nested/config }]
+"#;
+        workspace.write("profiles/root.yaml", profile);
+
+        let _forbid_target = crate::test_support::forbid_target_inspection();
+        assert!(matches!(
+            resolve(&context, &environment, None),
+            Err(ResolverError::InvalidProfileSchema {
+                source: ProfileParseError::UnsupportedSchema { actual: 8 },
+                ..
+            })
+        ));
+        let candidate = directory_copy::resolve_candidate(&context, &environment, None).unwrap();
+        let copy = &candidate.directory_copies[0];
+        assert_eq!(copy.resource_id.as_str(), "root/nested/config");
+        let canonical_home = ResolvedPath::from_platform_canonicalized(
+            fs::canonicalize(workspace.path("home")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            copy.definition.target_path.as_path(),
+            canonical_home.as_path().join("not-directory").join("child")
+        );
+        assert_eq!(copy.source_tree.entries().len(), 3);
+        assert_eq!(candidate.store_roots.len(), 1);
+        assert_ne!(
+            candidate.existing.orchestration(),
+            &ResolvedOrchestration::default()
+        );
+        let definition =
+            crate::domain::hashes::directory_copy_definition_hash(&copy.definition).unwrap();
+        let desired = candidate.desired_hash().unwrap();
+        let existing_definition = crate::domain::hashes::desired_hash(&candidate.existing).unwrap();
+
+        workspace.write("store/tree/settings", "different");
+        workspace.write(
+            "profiles/root.yaml",
+            &profile.replace("stage: second", "stage: first").replace(
+                "resource_dependencies: [{ before: before, after: nested/config }]",
+                "",
+            ),
+        );
+        let modified = directory_copy::resolve_candidate(&context, &environment, None).unwrap();
+        let new = &modified.directory_copies[0];
+        assert_ne!(
+            copy.source_tree.fingerprint(),
+            new.source_tree.fingerprint()
+        );
+        assert_ne!(
+            candidate.existing.orchestration(),
+            modified.existing.orchestration()
+        );
+        assert_eq!(
+            crate::domain::hashes::directory_copy_definition_hash(&new.definition).unwrap(),
+            definition
+        );
+        assert_eq!(modified.desired_hash().unwrap(), desired);
+        assert_eq!(
+            crate::domain::hashes::desired_hash(&modified.existing).unwrap(),
+            existing_definition
+        );
+
+        workspace.write(
+            "profiles/root.yaml",
+            &profile.replace("~/not-directory/child", "~/"),
+        );
+        assert!(matches!(
+            directory_copy::resolve_candidate(&context, &environment, None),
+            Err(ResolverError::InvalidTargetPath { .. })
+        ));
+
+        workspace.write(
+            "profiles/root.yaml",
+            &profile.replace("~/not-directory/child", r#""~/has\0nul""#),
+        );
+        assert!(matches!(
+            directory_copy::resolve_candidate(&context, &environment, None),
+            Err(ResolverError::InvalidDirectoryCopyDefinition(_) | ResolverError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn directory_copy_candidate_requires_closed_properties_and_schema_eight() {
+        let yaml = r#"
+schema_version: 8
+id: root
+resources:
+  config:
+    type: file
+    properties:
+      kind: directory
+      operation: copy
+      source: { store: dotfiles, path: tree }
+      target: ~/child
+"#;
+        let candidate = ProfileGeneration::DirectoryCopyCandidate;
+        assert!(ProfileDeclaration::parse_generation(yaml, candidate).is_ok());
+        for invalid in [
+            yaml.replace("schema_version: 8", "schema_version: 7"),
+            yaml.replace("schema_version: 8", "schema_version: '8'"),
+            yaml.replace("      target: ~/child", ""),
+            yaml.replace("store: dotfiles, ", ""),
+            yaml.replace(", path: tree", ""),
+            yaml.replace(
+                "      target: ~/child",
+                "      target: ~/child\n      unrecognized: true",
+            ),
+        ] {
+            assert!(
+                ProfileDeclaration::parse_generation(&invalid, candidate).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

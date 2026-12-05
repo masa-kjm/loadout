@@ -75,7 +75,7 @@ pub(crate) fn is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
 }
 
 /// Platform identity of a regular file or directory, separate from its path.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EntryIdentity {
     #[cfg(unix)]
     id: (u64, u64),
@@ -404,3 +404,6 @@ mod tests {
         assert_eq!(fs::read_to_string(target.as_ref()).unwrap(), "unmanaged");
     }
 }
+
+#[allow(dead_code)]
+pub(crate) mod tree;

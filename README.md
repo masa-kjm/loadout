@@ -34,6 +34,8 @@ Both installers accept an exact release tag through `--version vX.Y.Z` or `-Vers
 
 ## Basic Usage
 
+The profile example uses the schema 8 contract for v0.11.0. For an earlier binary, use the documentation for that release.
+
 From the directory where you keep your source files, create a Loadout configuration and select it for this machine:
 
 ```sh
@@ -44,7 +46,7 @@ loadout config use ./.loadout/config.yaml
 `init` creates `.loadout/config.yaml` and an empty `.loadout/profiles/base.yaml`. It configures the current directory as the `native` store. Add a source file named `example.txt` in this directory, then replace `base.yaml` with:
 
 ```yaml
-schema_version: 7
+schema_version: 8
 id: base
 resources:
   example:

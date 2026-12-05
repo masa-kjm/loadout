@@ -58,14 +58,14 @@ Explicit transfer-of-ownership behavior, if ever introduced, requires its own sp
 
 ## Filesystem Mutation
 
-Filesystem mutation is permitted only after a fresh executable plan and preflight checks.
+A new planned filesystem mutation requires a fresh executable plan and preflight checks. Recovery may perform only cleanup authorized by an exact recorded temporary predicate and the applicable safety guard under [State and Recovery](../specs/state-and-recovery.md#failure-and-recovery).
 The executor must revalidate applicable source, containment, parent safety, target kind, temporary and action-specific ownership predicates immediately before each mutation step. Retained directory handles bind directory objects, not uninterrupted physical containment or association with declared paths. Required path association must be checked at recheck and post-observation boundaries; a handle-local result alone cannot establish success at a different declared path. The state lock does not exclude external filesystem writers.
 
 Path validation must account for symlinks on Unix and symlinks, junctions, reparse points, and case behavior on Windows.
 A lexical path check is not containment proof.
-The detailed algorithms and supported platform behavior belong to the file-link specification.
+Shared path safety belongs to [File Links](../specs/file-link.md). [Directory Copies](../specs/directory-copy.md) specifies whole-tree observations and mutations.
 
-The executor must address only the resolved target and exact recorded temporary named by the action. This addressing constraint does not promise protection against external substitution or parent movement after the last recheck.
+The executor must address only the resolved target and exact recorded temporary named by the action. For Directory Copy it stages only planned manifest entries and deletes only entries in the freshly rechecked, authorized removal inventory. The resolver collects lexical claims, the inspector and executor establish physical facts, and the executor enforces [Directory Copy disjointness](../specs/lifecycle.md#mutation-safety-context) immediately before each affected file-effect mutation, including both rename operands and eligible recovery cleanup. This addressing constraint does not promise protection against external substitution or parent movement after the last recheck.
 Loadout's file-resource executor must not write to Loadout control files, state files, lock files, profiles, or store contents as a side effect of materializing a resource. Task commands are author-defined processes and may have effects outside this control; the task author bears responsibility for their behavior.
 
 ## Authoring Boundary
@@ -112,7 +112,7 @@ Apply records the complete operation graph and durable progress before a resourc
 For task actions, ordinary apply collects required observe permission before old-operation recovery. A durable verified outcome needing no new observation may commit without new permission. Task launch attempt and verified outcome are separate durable facts; a lost exit result is not reconstructed from a later observation. Manual task resolution is a state-repository update from an explicit user judgment, not an executor success or general state repair.
 
 Loadout does not promise rollback of already verified resource actions.
-Failure cleanup must not remove user-visible artifacts other than Loadout's own temporary files.
+Failure cleanup may remove only an exact recorded temporary file or tree whose action-specific removal predicates and applicable disjointness checks hold.
 
 ## Schema-Version Boundary
 

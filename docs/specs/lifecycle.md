@@ -111,13 +111,13 @@ If preflight fails, apply reports blocking diagnostics and does not create a new
 A non-dry-run apply MUST perform this sequence:
 
 1. Acquire the exclusive state lock.
-2. Load and schema-validate state, the selected configuration, and the current profile inventory, then resolve and validate the selected root without observing targets or launching tasks.
+2. Load and schema-validate state, the selected configuration, and the complete discovered profile inventory. Select and compose the root and validate parameter bindings and the Task inputs needed for approval without observing targets or launching tasks. When an old operation contains file-effect actions, prepare the fixed recovery claim inputs through [claim-only file resolution](state-and-recovery.md#recovery-preparation); defer full current file Source validation until recovery closes. Otherwise resolve the selected root normally.
 3. Enumerate every observe required by the old operation, pre-recovery Known, and current Desired. Present all unapproved triples once and obtain task-observe permission. If permission needed for old-operation recovery is missing, stop before recovery.
-4. Reconcile an incomplete prior operation from its recorded facts and approved old observes, as defined by State and Recovery. A durable verified-outcome commit needing no new observe requires no new approval.
-5. Load the resulting Known state, inspect relevant Actual state with the permission already collected, and generate a fresh Plan.
+4. Reconcile an incomplete prior operation from its recorded facts and approved old observes under [Failure and Recovery](state-and-recovery.md#failure-and-recovery). Supply the fixed recovery claim inputs to the file-effect cleanup guard. A durable verified-outcome commit needing no new observe requires no new approval.
+5. After recovery closes, complete current file Source validation, load the resulting Known state, inspect relevant Actual state with the permission already collected, and generate a fresh Plan. Assemble its independent execution safety context.
 6. Run preflight.
 7. Present the executable Plan and obtain confirmation as defined by the CLI specification.
-8. Persist the new operation record.
+8. Validate the exact action temporary names and complete the fixed execution safety context, then persist the new operation record.
 9. Execute actions sequentially.
 10. Verify the post-condition and durable action-specific success evidence of each completed action.
 11. Atomically commit the authorized Known-state update and resource progress.
@@ -125,7 +125,7 @@ A non-dry-run apply MUST perform this sequence:
 
 Apply MUST NOT resume a prior plan by its stored action sequence.
 After recovery, it always plans from current Resolved Desired, Known, and Actual state.
-If recovery retains any `uncertain` action, it MUST stop before observation for a fresh plan, preflight, confirmation, a new operation record, or any new planned target mutation. The prior declaration resolution in step 2 authorizes no execution.
+If recovery retains any `uncertain` action, it MUST stop before observation for a fresh plan, preflight, confirmation, a new operation record, or any new planned target mutation. The prior declaration resolution in step 2 supplies claim inputs and authorizes no execution.
 This is a global barrier, not resource-scoped continuation or partial apply.
 
 Confirmation is requested only after successful preflight.
@@ -133,6 +133,18 @@ If confirmation is declined or unavailable, apply creates no new operation recor
 
 The executor must recheck file-effect filesystem safety or task execution inputs and recorded observation immediately before each mutation or task launch.
 A failed recheck prevents the next mutation step and records failure or uncertainty from the recorded predicates; it never causes the executor to choose a different action. Earlier verified actions remain committed, and earlier steps such as temporary creation or relocation creation may have effects requiring classification. The [external filesystem concurrency contract](file-link.md#external-filesystem-concurrency) applies to all checks and attempts; rejection of observable changes does not exclude a race after the last recheck.
+
+### Mutation Safety Context
+
+Protected pathname inputs come from the validated runtime and selected environment configuration, state location, all configured local store roots, and all discovered profile files in the selected environment. Include stores and profile files outside the selected root's include closure. Competing pathname claims come from all Known file effects, including stale entries, and the file-effect Targets of the selected root. Include the old and final file-effect paths and recorded or reserved temporary paths for the operation being executed or recovered. Check a temporary against its own action's Target as well as other claims.
+
+Under the apply lock, fix the configuration and declaration inputs and pre-recovery Known and operation claims for the recovery pass. Use those inputs if cleanup is required. After recovery, assemble the new execution context from the current validated configuration and Desired, the resulting Known, and the new Plan. Use that context for preflight. Add and validate the exact action temporary paths before recording the operation. Keep the resulting pathname and claim set fixed through execution and its failure cleanup. Preflight performs no Directory Copy trial mutation. Check action-specific capabilities on the actual filesystem and defer exact destination-name verification that requires the staged tree to [staging](directory-copy.md#execution-and-durable-evidence). A later apply takes its own inputs. Progress within a pass or operation does not release a competing claim from that set.
+
+Before each Directory Copy mutation, apply the [architecture's immediate recheck](../architecture/boundaries.md#filesystem-mutation) to the affected Target and temporary paths and their physical disjointness from the applicable protected paths and competing claims. This includes staging the root and its descendants, deleting each inventory entry, publishing from the temporary name to the final name, and cleaning up a temporary.
+
+At the same boundary, every other file-effect action checks the affected old, final, and temporary paths against applicable Directory Copy Target and temporary subtree claims. This covers each create, replace, move, remove, and temporary cleanup step, including cleanup during old-operation recovery. Check both operands of a rename. Apply the guard even when the old operation contains no Directory Copy action and the claim comes from current Known or the selected root. When absence of applicable Directory Copy claims is established, existing checks suffice. A rejected step uses the action's existing failure and recovery rules.
+
+Require current proof of the relevant physical associations and destination name semantics. An implementation may reuse lexical comparisons and prior evidence whose relevant physical associations it revalidates at the immediate check. Unprovable disjointness prevents the next mutation. The existing [external filesystem concurrency limits](file-link.md#external-filesystem-concurrency) apply between the recheck and the filesystem operation.
 
 ## Execution Order
 
@@ -193,6 +205,10 @@ The [file-link transition table](#transition-table) and [copy transition table](
 ## Directory-Link Effect
 
 DirectoryLink uses the same planner boundary and combined-DAG scheduling contract. [Directory Links](directory-link.md#planning-transitions) owns its complete transition table, including contiguous relocation, same-effect identity handoff, and blocked mixed-effect handoff.
+
+## Directory Copy Effect
+
+[Directory Copies](directory-copy.md#planning-transitions) defines claim conflict precedence and the complete transition table. Its create, replace, remove, and forget use the existing scheduling roles. Each tree action is contiguous and publishes only its authorized Known and topology delta after verification.
 
 ## Schema Gate
 

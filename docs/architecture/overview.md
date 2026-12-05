@@ -110,7 +110,7 @@ The planner does not read the filesystem, access stores, mutate state, invoke co
 ### Apply
 
 Apply acquires the state lock before it observes mutable state for execution.
-It resolves and validates the selected profile, obtains Known and Actual state, creates a fresh plan, runs preflight checks, records operation progress, executes the plan, verifies each result, and commits verified Known state.
+It prepares the selected declarations and required approvals before recovering an earlier operation. Once recovery closes, it completes Source validation, obtains resulting Known and fresh Actual state, plans and preflights new work, and records and executes the confirmed operation. It then verifies each result and commits the authorized Known facts. [Apply](../specs/lifecycle.md#apply) specifies the separate recovery and execution claim inputs.
 
 The executor rechecks safety-sensitive file preconditions or task execution inputs immediately before mutation or launch because the environment may have changed after planning.
 If a recheck fails, the executor aborts the action; it does not reinterpret the action or select a replacement action.

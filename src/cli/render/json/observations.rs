@@ -31,6 +31,13 @@ pub(super) enum FileResult<'a> {
     ExpectedCopy {
         content_fingerprint: &'a str,
     },
+    MatchingUnmanagedDirectoryCopy {
+        content_fingerprint: &'a str,
+    },
+    OtherDirectoryTree {
+        content_fingerprint: &'a str,
+    },
+    UnsafeTree,
     OtherRegularFile {
         content_fingerprint: &'a str,
     },

@@ -71,10 +71,24 @@ pub(crate) fn schedule_with_tasks(
     known_tasks: &[KnownTask],
     actions: &[PlannedResourceAction],
 ) -> ActionGraph {
+    schedule_with_known_ids(
+        desired,
+        known,
+        known_tasks.iter().map(|task| &task.resource_id),
+        actions,
+    )
+}
+
+pub(super) fn schedule_with_known_ids<'a>(
+    desired: &ResolvedDesired,
+    known: &KnownState,
+    additional_known: impl IntoIterator<Item = &'a FullyQualifiedResourceId>,
+    actions: &[PlannedResourceAction],
+) -> ActionGraph {
     let mut result = ActionGraph::default();
-    let task_known_ids = known_tasks
-        .iter()
-        .map(|task| task.resource_id.clone())
+    let additional_known_ids = additional_known
+        .into_iter()
+        .cloned()
         .collect::<BTreeSet<_>>();
     let roles = actions
         .iter()
@@ -102,9 +116,11 @@ pub(crate) fn schedule_with_tasks(
         .iter()
         .map(|fact| (fact.resource_id().clone(), fact))
         .collect::<BTreeMap<_, _>>();
-    result
-        .diagnostics
-        .extend(recorded_order_conflicts(desired, known, &task_known_ids));
+    result.diagnostics.extend(recorded_order_conflicts(
+        desired,
+        known,
+        &additional_known_ids,
+    ));
     let mut direct_edges = BTreeSet::<(FullyQualifiedResourceId, FullyQualifiedResourceId)>::new();
     let mut satisfied_direct =
         BTreeSet::<(FullyQualifiedResourceId, FullyQualifiedResourceId)>::new();
@@ -124,7 +140,7 @@ pub(crate) fn schedule_with_tasks(
                 }
                 None if is_current(successor_role)
                     && (known.get_variant(predecessor).is_some()
-                        || task_known_ids.contains(predecessor)) =>
+                        || additional_known_ids.contains(predecessor)) =>
                 {
                     satisfied_direct.insert((predecessor.clone(), successor.clone()));
                 }
@@ -199,7 +215,7 @@ pub(crate) fn schedule_with_tasks(
     result.diagnostics.extend(attach_recorded_order_constraints(
         &mut result.graph,
         known,
-        &task_known_ids,
+        &additional_known_ids,
         &resources,
         &roles,
     ));
@@ -242,7 +258,7 @@ pub(crate) fn schedule_with_tasks(
 fn attach_recorded_order_constraints(
     graph: &mut PlannedActionGraph,
     known: &KnownState,
-    task_known_ids: &BTreeSet<FullyQualifiedResourceId>,
+    additional_known_ids: &BTreeSet<FullyQualifiedResourceId>,
     resources: &BTreeMap<
         FullyQualifiedResourceId,
         &crate::domain::desired::ResolvedResourceOrchestration,
@@ -305,7 +321,7 @@ fn attach_recorded_order_constraints(
                         output.input.push(member.as_str().to_owned());
                     }
                     None if (known.get_variant(member).is_some()
-                        || task_known_ids.contains(member))
+                        || additional_known_ids.contains(member))
                         && resources.contains_key(member) => {}
                     _ => blocked.push(blocking(
                         &action.resource_id,
@@ -334,7 +350,7 @@ type OrderingEdges = BTreeMap<String, BTreeMap<String, String>>;
 fn recorded_order_conflicts(
     desired: &ResolvedDesired,
     known: &KnownState,
-    task_known_ids: &BTreeSet<FullyQualifiedResourceId>,
+    additional_known_ids: &BTreeSet<FullyQualifiedResourceId>,
 ) -> Vec<Diagnostic> {
     let mut recorded = OrderingEdges::new();
     let topology = known.topology();
@@ -459,7 +475,7 @@ fn recorded_order_conflicts(
     let known_ids = known
         .variants()
         .map(|resource| resource.resource_id().as_str().to_owned())
-        .chain(task_known_ids.iter().map(|id| id.as_str().to_owned()))
+        .chain(additional_known_ids.iter().map(|id| id.as_str().to_owned()))
         .collect::<BTreeSet<_>>();
     let rebuild_graph = recorded_rebuild_graph(topology);
     let mut conflicts = Vec::new();

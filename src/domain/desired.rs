@@ -276,6 +276,12 @@ pub(crate) enum ResolvedDesiredError {
         first_resource_id: FullyQualifiedResourceId,
         duplicate_resource_id: FullyQualifiedResourceId,
     },
+    OverlappingTargets {
+        first_target: ResolvedPath,
+        first_resource_id: FullyQualifiedResourceId,
+        second_target: ResolvedPath,
+        second_resource_id: FullyQualifiedResourceId,
+    },
 }
 
 impl fmt::Display for ResolvedDesiredError {
@@ -291,6 +297,15 @@ impl fmt::Display for ResolvedDesiredError {
             } => write!(
                 formatter,
                 "desired target {target_path} is claimed by both {first_resource_id} and {duplicate_resource_id}"
+            ),
+            Self::OverlappingTargets {
+                first_target,
+                first_resource_id,
+                second_target,
+                second_resource_id,
+            } => write!(
+                formatter,
+                "desired target {first_target} of {first_resource_id} overlaps target {second_target} of {second_resource_id}"
             ),
         }
     }

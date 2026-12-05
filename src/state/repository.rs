@@ -1597,9 +1597,11 @@ fn record_file_action(
     reserved: &BTreeSet<ResolvedPath>,
 ) -> Result<RecordedAction, StateRepositoryError> {
     let facts = match action {
-        PlannedResourceAction::Task(_) => Err(OperationRecordError::UnsupportedActionKind {
-            kind: action.kind(),
-        }),
+        PlannedResourceAction::Task(_) | PlannedResourceAction::DirectoryCopy(_) => {
+            Err(OperationRecordError::UnsupportedActionKind {
+                kind: action.kind(),
+            })
+        }
         PlannedResourceAction::FileLink(link) => match link.kind() {
             ActionKind::ReplaceLink => RecordedAction::replace_link(
                 link,

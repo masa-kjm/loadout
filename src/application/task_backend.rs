@@ -164,7 +164,9 @@ pub(crate) fn recover_active_mixed_operation(
         state_directory.as_path(),
         home_directory,
         approvals,
+        super::directory_copy::RecoveryCleanup::Legacy,
         &mut |_, _, _| {},
+        &mut |_| {},
     )
     .map(|(_, unresolved)| unresolved)
 }
@@ -174,7 +176,9 @@ fn recover_locked_mixed_operation(
     state_directory: &Path,
     home_directory: &Path,
     approvals: ApprovalSet,
+    cleanup: super::directory_copy::RecoveryCleanup<'_>,
     report_observation: &mut ObservationReporter<'_>,
+    report_cleanup_issue: &mut dyn FnMut(&crate::inspection::path_claims::ClaimIssue),
 ) -> Result<(TaskLockedDocument, bool), TaskRecoveryError> {
     use crate::application::{apply::RecoveryDecision, task::TaskActionResult};
 
@@ -314,7 +318,12 @@ fn recover_locked_mixed_operation(
                     .map_err(TaskRecoveryError::State)?;
             }
             ActionStatus::Running | ActionStatus::Uncertain => {
-                let decision = mixed_file_recovery_decision(home_directory, &action);
+                let decision = mixed_file_recovery_decision(
+                    home_directory,
+                    &action,
+                    cleanup,
+                    report_cleanup_issue,
+                );
                 match decision {
                     RecoveryDecision::Succeeded => backend
                         .locked_mut()
@@ -382,6 +391,8 @@ fn mixed_abort_initiator(
 fn mixed_file_recovery_decision(
     home_directory: &Path,
     action: &RecordedAction,
+    cleanup: super::directory_copy::RecoveryCleanup<'_>,
+    report_cleanup_issue: &mut dyn FnMut(&crate::inspection::path_claims::ClaimIssue),
 ) -> crate::application::apply::RecoveryDecision {
     use crate::application::apply::{RecoveryDecision, condition_holds, recovery_decision};
     use crate::domain::plan::TargetCondition;
@@ -406,6 +417,17 @@ fn mixed_file_recovery_decision(
                 .unwrap_or(false)
         })
     {
+        match cleanup.check(
+            action,
+            inspector.as_ref().expect("cleanup requires an inspector"),
+        ) {
+            Ok(true) => {}
+            Ok(false) => return decision,
+            Err(issue) => {
+                report_cleanup_issue(&issue);
+                return decision;
+            }
+        }
         let cleaned = if action.directory_link_facts().is_some() {
             crate::executor::file_link::FileLinkExecutor::new(home_directory).is_ok_and(
                 |executor| {
@@ -605,7 +627,9 @@ pub(crate) fn recover_and_plan_task_apply(
             state_directory.as_path(),
             request.context.home_directory().as_path(),
             approvals.clone(),
+            super::directory_copy::RecoveryCleanup::Legacy,
             report_observation,
+            &mut |_| {},
         )
         .map_err(TaskApplyPreparationError::Recovery)?;
         if unresolved {
@@ -625,6 +649,179 @@ pub(crate) fn recover_and_plan_task_apply(
     )
     .map_err(TaskApplyPreparationError::Query)?;
     Ok((locked, prepared.resolved, plan))
+}
+
+/// Combined approvals and the fixed safety inventory are prepared from the same locked snapshot.
+#[allow(dead_code)]
+pub(super) struct PreparedCandidateTaskRecovery {
+    locked: TaskLockedDocument,
+    claims: Option<crate::domain::path_claims::ClaimContext>,
+    pub(super) required: Vec<crate::application::queries::TaskObserveRequest>,
+}
+
+#[allow(dead_code)]
+pub(super) fn prepare_candidate_mixed_recovery(
+    request: &super::queries::DeclarationRequest,
+    locked: TaskLockedDocument,
+    known_trees: &[crate::domain::directory_copy::KnownDirectoryCopy],
+    recorded_trees: Vec<super::directory_copy::RecordedTreePaths<'_>>,
+) -> Result<PreparedCandidateTaskRecovery, super::queries::QueryError> {
+    use super::queries::QueryError;
+    let state = locked.document();
+    let recorded = state
+        .operation()
+        .map(|operation| {
+            operation
+                .schedule()
+                .iter()
+                .filter_map(|id| operation.file_action(id).transpose())
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map_err(QueryError::TaskState)?
+        .unwrap_or_default();
+    if recorded.is_empty() && recorded_trees.is_empty() {
+        let resolved = super::directory_copy::resolve_fresh_candidate(request, true)?;
+        let required = super::queries::task_apply_observe_requests(
+            request,
+            state,
+            resolved.existing.desired(),
+        )?;
+        return Ok(PreparedCandidateTaskRecovery {
+            locked,
+            claims: None,
+            required,
+        });
+    }
+    let known = state.file_known().map_err(QueryError::TaskState)?;
+    let prepared = super::directory_copy::prepare_recovery(
+        request,
+        super::directory_copy::RecoverySnapshot {
+            known: &known,
+            known_trees,
+            recorded: recorded.iter().collect(),
+            recorded_trees,
+        },
+        true,
+    )?;
+    let required = super::queries::task_apply_observe_requests(request, state, &prepared.tasks)?;
+    Ok(PreparedCandidateTaskRecovery {
+        locked,
+        claims: prepared.claims,
+        required,
+    })
+}
+
+#[allow(dead_code)]
+pub(super) fn recover_candidate_mixed_operation(
+    request: &super::queries::DeclarationRequest,
+    prepared: PreparedCandidateTaskRecovery,
+    approvals: &ApprovalSet,
+    report_observation: &mut ObservationReporter<'_>,
+    report_cleanup_issue: &mut dyn FnMut(&crate::inspection::path_claims::ClaimIssue),
+) -> Result<TaskLockedDocument, TaskApplyPreparationError> {
+    let PreparedCandidateTaskRecovery {
+        locked,
+        claims,
+        required,
+    } = prepared;
+    if required
+        .iter()
+        .any(|entry| !approvals.is_allowed(&entry.approval))
+    {
+        return Err(TaskApplyPreparationError::Unapproved);
+    }
+    let Some(operation) = locked.document().operation() else {
+        return Ok(locked);
+    };
+    let id = operation.id().to_owned();
+    let (locked, unresolved) = recover_locked_mixed_operation(
+        locked,
+        request.context.state_directory().as_path(),
+        request.context.home_directory().as_path(),
+        approvals.clone(),
+        super::directory_copy::RecoveryCleanup::Guarded(claims.as_ref()),
+        report_observation,
+        report_cleanup_issue,
+    )
+    .map_err(TaskApplyPreparationError::Recovery)?;
+    if unresolved {
+        return Err(TaskApplyPreparationError::Unresolved(id));
+    }
+    Ok(locked)
+}
+
+/// Resolves all current Sources and refreshes approvals from the post-recovery state.
+#[allow(dead_code)]
+pub(super) fn plan_candidate_mixed_apply(
+    request: &super::queries::DeclarationRequest,
+    locked: &TaskLockedDocument,
+    known_trees: &[crate::domain::directory_copy::KnownDirectoryCopy],
+    approvals: &ApprovalSet,
+    report_observation: &mut ObservationReporter<'_>,
+) -> Result<
+    (
+        crate::resolver::directory_copy::DirectoryCopyCandidate,
+        super::directory_copy::CandidatePlan,
+    ),
+    TaskApplyPreparationError,
+> {
+    use super::{directory_copy, queries};
+    use TaskApplyPreparationError::Query;
+    let state = locked.document();
+    if let Some(operation) = state.operation() {
+        return Err(TaskApplyPreparationError::Unresolved(
+            operation.id().to_owned(),
+        ));
+    }
+    let mut candidate = directory_copy::resolve_fresh_candidate(request, true).map_err(Query)?;
+    candidate.existing.extend_task_artifact_exclusions(
+        known_trees
+            .iter()
+            .map(|tree| tree.definition.target_path.clone()),
+    );
+    let context = &request.context;
+    let known = state
+        .file_known()
+        .map_err(|error| Query(queries::QueryError::TaskState(error)))?;
+    let known_tasks = queries::planner_known_tasks(state, context.state_directory().as_path())
+        .map_err(|error| Query(queries::QueryError::TaskState(error)))?;
+    let plan =
+        directory_copy::plan_candidate(&candidate, &known, known_trees, &known_tasks, || {
+            let desired = candidate.existing.desired();
+            let required =
+                queries::task_apply_observe_requests(request, state, desired).map_err(Query)?;
+            if required
+                .iter()
+                .any(|entry| !approvals.is_allowed(&entry.approval))
+            {
+                return Err(TaskApplyPreparationError::Unapproved);
+            }
+            let (actual, directory_actual) = directory_copy::observe_existing_files(
+                desired,
+                &known,
+                context.home_directory().as_path(),
+            )
+            .map_err(Query)?;
+            let task_actual = queries::observe_task_actual(
+                desired,
+                state,
+                &candidate.existing,
+                context.environment_config_path().as_path(),
+                context.state_directory().as_path(),
+                approvals,
+                report_observation,
+            )
+            .map_err(Query)?;
+            Ok((actual, directory_actual, task_actual))
+        })?;
+    Ok((candidate, plan))
+}
+
+impl From<crate::resolver::ResolverError> for TaskApplyPreparationError {
+    fn from(error: crate::resolver::ResolverError) -> Self {
+        Self::Query(super::queries::QueryError::Resolution(error))
+    }
 }
 
 #[derive(Debug)]
@@ -3406,7 +3603,9 @@ mod tests {
                 &state_path,
                 root.path(),
                 approvals.clone(),
+                super::super::directory_copy::RecoveryCleanup::Legacy,
                 &mut |_, _, _| panic!("publication failure must take precedence over diagnostics"),
+                &mut |_| {},
             );
             assert!(matches!(
                 result,
@@ -3423,7 +3622,9 @@ mod tests {
             &state_path,
             root.path(),
             approvals,
+            super::super::directory_copy::RecoveryCleanup::Legacy,
             &mut |id, _, observation| reported.push((id.to_owned(), observation.actual)),
+            &mut |_| {},
         )
         .unwrap();
         assert!(!unresolved);
@@ -3747,6 +3948,231 @@ mod tests {
         let reopened = TaskLockedDocument::open(ResolvedPath::new(&state_path).unwrap()).unwrap();
         assert!(reopened.document().task_known("base/job").is_some());
         assert!(reopened.document().operation().is_none());
+    }
+
+    #[test]
+    fn mixed_apply_defers_file_sources_until_approved_recovery_closes() {
+        use crate::application::queries::{DeclarationRequest, QueryError};
+        use crate::domain::file_link::ResolvedFileLink;
+        use crate::domain::plan::PlannedAction;
+        use crate::inspection::task_approval::ApprovalChoice;
+        use crate::resolver::{ResolverContext, ResolverError};
+        use std::fs;
+        let workspace = Fixture::new();
+        let root = workspace.path();
+        let state = ResolvedPath::new(root.join("state")).unwrap();
+        let home = root.join("home");
+        let profiles = root.join("profiles");
+        let config = root.join("config.yaml");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&profiles).unwrap();
+        fs::write(&config,
+            "schema_version: 2\ndefault_profile: base\nprofile_discovery: { paths: [profiles] }\nstores: { main: { type: local, properties: { path: missing-store } } }\n").unwrap();
+        fs::write(profiles.join("base.yaml"), r#"
+schema_version: 8
+id: base
+resources:
+  copy:
+    type: file
+    properties: { kind: file, operation: copy, source: { store: main, path: missing }, target: ~/new-copy }
+  job:
+    type: task
+    properties:
+      persistent: true
+      observe:
+        working_directory: '~/'
+        run: { process: { executable: /bin/sh, arguments: ['-c', 'touch observe-marker; exit 1'] } }
+      apply:
+        working_directory: '~/'
+        run: { process: { executable: /bin/sh, arguments: ['-c', 'touch apply-marker'] } }
+"#).unwrap();
+        let file_id = FullyQualifiedResourceId::parse("base/prior-file").unwrap();
+        let file = RecordedAction::from_action(&PlannedAction::create_link(
+            ResolvedFileLink::new(
+                file_id.clone(),
+                ResolvedPath::new(root.join("old-source")).unwrap(),
+                ResolvedPath::new(home.join("old-target")).unwrap(),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        let graph = PlannedActionGraph {
+            actions: vec![GraphAction {
+                id: "prior".into(),
+                resource_id: file_id,
+                role: ActionRole::CurrentCreate,
+                topology_authority: TopologyAuthority::default(),
+                topology_delta: TopologyDelta::default(),
+            }],
+            schedule: vec!["prior".into()],
+            ..PlannedActionGraph::default()
+        };
+        let operation = TaskOperationDocument::new_mixed(
+            "prior-operation".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([("prior".into(), file)]),
+            BTreeMap::new(),
+            graph,
+        )
+        .unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| document.set_operation(operation))
+            .unwrap();
+        locked
+            .transition(|document| document.mark_file_running("prior"))
+            .unwrap();
+        drop(locked);
+
+        let request = DeclarationRequest {
+            context: ResolverContext::new(
+                home.clone(),
+                root.join("runtime/loadout.yaml"),
+                config,
+                state.as_path().to_path_buf(),
+            )
+            .unwrap(),
+            root: None,
+        };
+        let locked = TaskLockedDocument::open(state.clone()).unwrap();
+        let prepared = prepare_candidate_mixed_recovery(&request, locked, &[], vec![]).unwrap();
+        assert!(
+            prepared
+                .required
+                .iter()
+                .any(|entry| entry.approval.resource_id() == "base/job")
+        );
+        let mut approvals = ApprovalSet::new(&[]);
+        assert!(matches!(
+            recover_candidate_mixed_operation(
+                &request,
+                prepared,
+                &approvals,
+                &mut |_, _, _| panic!("preparation launched observe"),
+                &mut |_| panic!("unapproved recovery ran"),
+            ),
+            Err(TaskApplyPreparationError::Unapproved)
+        ));
+        assert!(
+            TaskStateDocument::load(&state)
+                .unwrap()
+                .operation()
+                .is_some()
+        );
+
+        let locked = TaskLockedDocument::open(state.clone()).unwrap();
+        let prepared = prepare_candidate_mixed_recovery(&request, locked, &[], vec![]).unwrap();
+        let required = prepared
+            .required
+            .iter()
+            .map(|entry| entry.approval.clone())
+            .collect::<Vec<_>>();
+        approvals.grant(&required, ApprovalChoice::Once);
+        let locked = recover_candidate_mixed_operation(
+            &request,
+            prepared,
+            &approvals,
+            &mut |_, _, _| panic!("no recorded task called for observe"),
+            &mut |_| panic!("missing recorded target requires no cleanup"),
+        )
+        .unwrap();
+        assert!(locked.document().operation().is_none());
+        assert!(matches!(
+            plan_candidate_mixed_apply(&request, &locked, &[], &approvals, &mut |_, _, _| panic!(
+                "fresh observation ran without a valid file Source"
+            ),),
+            Err(TaskApplyPreparationError::Query(QueryError::Resolution(
+                ResolverError::StoreVerification { .. }
+            )))
+        ));
+        drop(locked);
+        assert!(
+            TaskStateDocument::load(&state)
+                .unwrap()
+                .operation()
+                .is_none()
+        );
+        assert!(!home.join("observe-marker").exists());
+        assert!(!home.join("apply-marker").exists());
+    }
+
+    #[test]
+    fn candidate_task_only_recovery_requires_current_file_sources_before_state_changes() {
+        use crate::application::queries::{DeclarationRequest, QueryError};
+        use crate::resolver::{ResolverContext, ResolverError};
+        use std::fs;
+
+        let workspace = Fixture::new();
+        let root = workspace.path();
+        let (mut action, graph, prior_marker) = fixture(root);
+        let state = ResolvedPath::new(root.join("state")).unwrap();
+        let manifest = manifest_for(state.as_path(), &action).unwrap();
+        action.mark_running().unwrap();
+        action.mark_launch_attempted().unwrap();
+        action
+            .record_verified_outcome(
+                TaskVerifiedOutcome {
+                    exit_code: 0,
+                    post_observation: TaskPostObservation::Satisfied,
+                    managed_data: BTreeMap::new(),
+                },
+                &manifest,
+            )
+            .unwrap();
+        let operation = TaskOperationDocument::new(
+            "task-only".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([(action.resource_id.clone(), action)]),
+            graph,
+        );
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| document.set_operation(operation))
+            .unwrap();
+        let snapshot = locked.document().snapshot_bytes().unwrap();
+
+        for dir in ["home", "profiles", "store"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let config = root.join("config.yaml");
+        fs::write(
+            &config,
+            r#"
+schema_version: 2
+default_profile: base
+profile_discovery: { paths: [profiles] }
+stores: { main: { type: local, properties: { path: store } } }
+"#,
+        )
+        .unwrap();
+        fs::write(root.join("profiles/base.yaml"), r#"
+schema_version: 8
+id: base
+resources:
+  current:
+    type: file
+    properties: { kind: file, operation: link, source: { store: main, path: missing }, target: ~/current }
+"#).unwrap();
+        let request = DeclarationRequest {
+            context: ResolverContext::new(
+                root.join("home"),
+                root.join("runtime/loadout.yaml"),
+                config,
+                state.as_path().to_path_buf(),
+            )
+            .unwrap(),
+            root: None,
+        };
+
+        let result = prepare_candidate_mixed_recovery(&request, locked, &[], vec![]);
+        assert!(matches!(result,
+            Err(QueryError::Resolution(ResolverError::SourceVerification { resource_id, .. }))
+                if resource_id.as_str() == "base/current"
+        ));
+        let stored = TaskStateDocument::load(&state).unwrap();
+        assert_eq!(stored.snapshot_bytes().unwrap(), snapshot);
+        assert!(stored.task_known("base/job").is_none());
+        assert!(!prior_marker.exists());
     }
 
     #[test]

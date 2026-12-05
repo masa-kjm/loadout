@@ -1,6 +1,7 @@
 //! Structured blocking diagnostics emitted by the pure planner.
 
 use crate::domain::actual::{CopyTargetObservation, TargetObservation};
+use crate::domain::directory_copy::{DirectoryCopyTarget, TreeFingerprint};
 use crate::domain::ids::FullyQualifiedResourceId;
 use crate::domain::paths::ResolvedPath;
 use crate::domain::plan::ActionKind;
@@ -54,6 +55,11 @@ pub(crate) enum Diagnostic {
         proposed_sources: Vec<String>,
         rebuild_set: Vec<FullyQualifiedResourceId>,
     },
+    DirectoryCopyBlocked {
+        resource_id: FullyQualifiedResourceId,
+        target_path: ResolvedPath,
+        reason: DirectoryCopyBlockReason,
+    },
     TaskEffectKeyCollision {
         effect_key: String,
         resource_ids: Vec<FullyQualifiedResourceId>,
@@ -62,6 +68,17 @@ pub(crate) enum Diagnostic {
         resource_id: FullyQualifiedResourceId,
         reason: TaskBlockReason,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DirectoryCopyBlockReason {
+    EffectHandoff,
+    Relocation,
+    PathConflict(std::path::PathBuf),
+    DisjointnessUnavailable(std::path::PathBuf),
+    MatchingUnmanaged(TreeFingerprint),
+    UnexpectedTarget(DirectoryCopyTarget),
+    InvalidDefinition,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

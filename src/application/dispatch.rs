@@ -99,7 +99,7 @@ pub(super) fn preflight(
     resolved: &ResolvedApplyInput,
 ) -> Result<(), ApplyError> {
     match resource_action {
-        PlannedResourceAction::Task(_) => {
+        PlannedResourceAction::Task(_) | PlannedResourceAction::DirectoryCopy(_) => {
             Err(ApplyError::CopyPreflight(CopyPreflightError::WrongAction))
         }
         PlannedResourceAction::FileCopy(_) | PlannedResourceAction::ReplaceEffect(_) => {
@@ -162,7 +162,10 @@ pub(super) fn preflight(
             | ActionKind::CreateDirectoryLink
             | ActionKind::ReplaceDirectoryLink
             | ActionKind::RelocateDirectoryLink
-            | ActionKind::RemoveDirectoryLink => {
+            | ActionKind::RemoveDirectoryLink
+            | ActionKind::CreateDirectoryCopy
+            | ActionKind::ReplaceDirectoryCopy
+            | ActionKind::RemoveDirectoryCopy => {
                 Err(ApplyError::CopyPreflight(CopyPreflightError::WrongAction))
             }
             ActionKind::RunTask | ActionKind::RemoveTask | ActionKind::ReleaseTask => {
@@ -182,7 +185,9 @@ pub(super) fn execute(
     progress: &mut dyn FnMut(CopyExecutionProgress) -> io::Result<()>,
 ) -> Result<(), ResourceExecutionError> {
     match resource_action {
-        PlannedResourceAction::Task(_) => Err(ResourceExecutionError::InvalidEffectHandoff),
+        PlannedResourceAction::Task(_) | PlannedResourceAction::DirectoryCopy(_) => {
+            Err(ResourceExecutionError::InvalidEffectHandoff)
+        }
         PlannedResourceAction::DirectoryLink(action) => directory_executor
             .execute(
                 action,

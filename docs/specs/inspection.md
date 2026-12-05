@@ -74,7 +74,7 @@ Without `--known`, `resource list` and `resource show` resolve one selected root
 They report only that root's Resolved Desired resources.
 They MUST perform all declaration, include, store binding, path normalization, collision, and semantic validation required to produce Resolved Desired.
 They MUST NOT inspect a resource target, read state, or report an active operation.
-For a copy resource, they compute the source-content fingerprint required by its Resolved Desired representation; this source read does not authorize mutation or establish target ownership.
+For a copy resource, they compute the source-content fingerprint required by its Resolved Desired representation, including the complete source tree for Directory Copy; this source read does not authorize mutation or establish target ownership.
 They do not invoke any other source check that is required only for a later filesystem mutation.
 
 `resource list` reports resources in lexicographic fully qualified resource-ID order.
@@ -109,7 +109,7 @@ If state cannot be read and validated, `status` MUST fail before producing a rep
 After successful selection and state validation, a failure to load or resolve the selected declaration MUST produce a partial report indicating that Desired state is unavailable and showing the active operation when one exists. This report is required even when no operation exists. The command returns the applicable failure status without observing a target or task.
 
 When both Desired and Known state are available, `status` compares the union of their fully qualified resource IDs in lexicographic order.
-For every file Known resource it performs the effect-specific no-follow target and parent observation required by [File Links](file-link.md), [File Copies](file-copy.md), or [Directory Links](directory-link.md), using that record's ownership evidence.
+For every file Known resource it performs the effect-specific no-follow target and parent observation required by [File Links](file-link.md), [File Copies](file-copy.md), [Directory Links](directory-link.md), or [Directory Copies](directory-copy.md), using that record's ownership evidence.
 For a task Known record it uses approved old observe and its recorded environment configuration ID and reports the typed result; it does not infer external-effect ownership from `satisfied`. For a Desired task it uses approved new observe. An unapproved observe is `unobserved` and is not launched. Multiple unapproved observes are listed before a single permission choice, as specified in [Tasks](task.md#command-and-outcome-boundaries). `status` neither executes apply/remove nor recovers the active operation.
 For every Desired-only resource it performs the corresponding observation using the resolved desired effect.
 An observation is informational only and does not prove ownership for a Desired-only resource.
@@ -128,7 +128,7 @@ At minimum, it reports these categories:
 | `known_only` | a Known identity with no selected Desired identity |
 | `definition_changed` | the same identity exists in both sets but their definitions differ |
 | `recorded_and_expected` | equal Desired and Known definitions plus expected results for all required Actual observations |
-| `drifted` | a completed Known observation reports a missing target, different link or regular-file content, other entry, unsafe path, or unsatisfied task |
+| `drifted` | a completed Known observation reports a missing target, different link, regular-file content, or directory tree, other entry, unsafe path or tree, or unsatisfied task |
 | unavailable observation | a required Actual observation could not complete or was unapproved |
 | `desired_target_observation` | Actual observation of a Desired-only resource, explicitly labeled as non-ownership evidence |
 | `active_operation` | a persisted operation and unfinished action statuses |
@@ -136,6 +136,16 @@ At minimum, it reports these categories:
 
 The default text summarizes expected rows. See [CLI Output](cli.md#output) for the text detail and JSON report contracts.
 Every displayed category MUST retain enough identity, path, observation, or diagnostic context for an operator to identify its subject.
+
+## Directory Copy Comparisons
+
+`validate` and Desired `resource list/show` validate the complete Source tree and bind Target lexically without opening Target or its parents, reading state, or reading an operation record. Known `resource list/show --known` reports the recorded effect and fingerprint from validated state. The stored manifest supplies comparison evidence and is internal to state and inspection.
+
+`diff` observes the recorded Directory Copy Targets without loading current profiles or stores. `status` compares current Source with the last verified Known manifest whenever the same fully qualified ID is a Directory Copy on both sides. It reports that comparison independently of definition changes and the Known-to-Actual comparison at the recorded Target. A Desired-only observation provides no ownership.
+
+Each complete Source or Target comparison uses the Known manifest as a baseline. Report added paths present only in the observation, removed paths present only in Known, and changed paths where a shared path differs in kind or file fingerprint. Include empty directory entries and sort by the [canonical component order](directory-copy.md#tree-observation-and-fingerprint). Label each comparison and report the paths and change kinds without file contents.
+
+Missing or non-directory roots, unsafe trees, and unavailable observations are resource-level findings. Report the failing path when available. Entry-level differences require both complete manifests. A missing Known baseline, missing root, or incomplete observation cannot supply an empty manifest. Preserve the existing partial report and exit rules.
 
 ## Failure and Exit Status
 

@@ -74,7 +74,7 @@ loadout migrate --config <path> [--to-schema <N>] [--yes]
 ```
 
 This single explicit authoring command migrates state and profiles together.
-`--to-schema` selects managed-document generation 4, 5, 6, or 7 and defaults to the binary's latest generation, 7.
+`--to-schema` selects managed-document generation 4, 5, 6, 7, or 8 and defaults to the binary's latest generation, 8.
 It does not select a release version or change runtime or environment configuration schemas.
 The former `migrate state` and `migrate profiles` forms are argument errors that identify the new syntax and change no document.
 Before confirmation it presents all discovered documents, their current and target generations, routes or no-change status, the write set, and whether normal commands can use the completed inventory.
@@ -246,6 +246,8 @@ In both text detail modes of `plan` and `apply --dry-run`, standalone task obser
 If planning fails before producing a report, `plan` in either format and `apply --dry-run` without `--show-task-output` write any collected task observation diagnostics to stderr and leave stdout empty.
 `apply --dry-run --show-task-output` displays every reported task observation and its bounded output prefixes.
 
+For Directory Copy, text `status` and `diff` show nonempty complete [entry-level changes](inspection.md#directory-copy-comparisons) with their Source or Target label. A Source-only change is shown even if the definition and Known-to-Actual observation are unchanged.
+
 ### Format Selection
 
 | Command | Accepted formats | Text detail option |
@@ -297,7 +299,11 @@ If the observer cannot initialize, every file observation requiring it is unavai
 
 ### JSON Version 1
 
-Every report contains `format_version`, the integer `1`.
+Version 1 is the historical contract for releases before the v0.11.0 cutover. Consult the corresponding release's CLI specification for that version. Version 2 retains all other v1 report values and rules and incorporates the following Directory Copy extensions.
+
+### JSON Version 2
+
+Every report contains `format_version`, the integer `2`, including reports without Directory Copy. This version changes the resource and action enums, applicable diagnostics, and Directory Copy observations described below.
 The remaining fields are specified below. Fields are required unless marked optional.
 Optional fields are omitted when inapplicable. Only a type explicitly permitting `null` accepts that value.
 In a field table, an empty cell means that the field is absent for that row or command.
@@ -344,10 +350,10 @@ The following fields depend on its kind and view.
 | `kind` | Both views | Desired only | Known only |
 | --- | --- | --- | --- |
 | `file_link`, `directory_link` | `source_path`, `target_path`, `link_target` (paths) | | |
-| `file_copy` | `source_path`, `target_path` (paths), `content_fingerprint` (string) | | |
+| `file_copy`, `directory_copy` | `source_path`, `target_path` (paths), `content_fingerprint` (string) | | |
 | `task` | `definition_hash`: string. Optional `effect_key`: string | | `origin`: `execution` or `manual_resolution`. `resolution_id`: string, present only for `manual_resolution` |
 
-The desired copy fingerprint describes current resolved source content. The Known fingerprint describes the recorded applied content.
+The desired copy fingerprint describes current resolved source content. The Known fingerprint describes the recorded applied content. Directory Copy uses the tree fingerprint and omits full manifests in all reports.
 Each Desired resource entry also includes the phase and dependency fields defined below.
 Task resource entries identify the normalized definition by its hash and expose the effect key when defined.
 
@@ -376,7 +382,7 @@ Each action has string `resource_id`, string `kind`, string `reason`, and `targe
 `target_paths` is empty for task actions.
 Optional string `replaced_resource_id` identifies a prior identity in a handoff when the planner reports one.
 
-The closed `kind` values are `create_link`, `replace_link`, `relocate_link`, `replace_ownership`, `remove_link`, `forget_missing`, `create_copy`, `replace_copy`, `relocate_copy`, `remove_copy`, `replace_effect`, `create_directory_link`, `replace_directory_link`, `relocate_directory_link`, `remove_directory_link`, `run_task`, `remove_task`, `release_task`, and `noop`.
+The closed `kind` values are `create_link`, `replace_link`, `relocate_link`, `replace_ownership`, `remove_link`, `forget_missing`, `create_copy`, `replace_copy`, `relocate_copy`, `remove_copy`, `replace_effect`, `create_directory_link`, `replace_directory_link`, `relocate_directory_link`, `remove_directory_link`, `create_directory_copy`, `replace_directory_copy`, `remove_directory_copy`, `run_task`, `remove_task`, `release_task`, and `noop`.
 The closed `reason` values are `target_missing`, `source_changed`, `target_changed`, `managed_identity_handoff`, `stale_resource`, `stale_resource_target_missing`, `already_satisfied`, `task_unsatisfied`, and `task_release`.
 
 | Diagnostic `kind` | Additional required fields |
@@ -387,7 +393,7 @@ The closed `reason` values are `target_missing`, `source_changed`, `target_chang
 | `missing_actual_observation` | `target_path` (path) |
 | `unsupported_platform` | `resource_id` (string), `action_kind` (action kind string) |
 | `ordering_blocked` | `resource_id` (string), `reason` (order block reason string) |
-| `unsupported_resource_effect` | `resource_id` (string), `target_path` (path), `effect` (string enum, currently `directory_link`) |
+| `unsupported_resource_effect` | `resource_id` (string), `target_path` (path), `effect` (string enum, `directory_link` or `directory_copy`) |
 | `identity_handoff_precondition` | `old_resource_id`, `new_resource_id` (strings), `target_path` (path), `observation` (file observation result without the target path) |
 | `recorded_order_conflict` | `recorded`, `proposed` (direction objects), `rebuild_set` (array of resource ID strings) |
 | `task_effect_key_collision` | `effect_key` (string), `resource_ids` (array of strings) |
@@ -418,6 +424,8 @@ A change between file and task kinds appears in one row with `definition_changed
 Each `diff` row has string `resource_id`, string `kind` (the same resource kind enum), and `observations`.
 The array contains the Known-to-Actual observation only.
 
+Directory Copy rows have optional `source_changes` on `status` and optional `target_changes` on `status` and `diff`, alongside `observations`. The Source array is the Known-to-current-Source comparison. The Target array is the Known-to-Actual comparison. Each entry is exactly `{ "path": [<UTF-8 relative components>], "change": "added" | "removed" | "changed" }`. Array order follows the [canonical tree path order](directory-copy.md#tree-observation-and-fingerprint). Emit `[]` for a complete equal comparison. Omit the field when the comparison is incomplete or inapplicable. These fields do not change the meaning of an observation or add a new comparison enum value.
+
 Each `observations` array contains file and task observation objects, ordered lexicographically by `comparison`.
 For file effects `status` reports the observed Known effect when that ID has a Known file, or the observed Desired file otherwise.
 For tasks it reports each required side separately.
@@ -447,10 +455,14 @@ For link observations in plan diagnostics, use the generic link status names for
 | `expected_directory_link`, `matching_unmanaged_directory_link` | `directory_link` | `link_target` (path) |
 | `other_link` | `file_link`, `directory_link` | `link_target` (path) |
 | `expected_copy`, `other_regular_file` | `file_copy` | `content_fingerprint` (string) |
+| `expected_directory_copy`, `matching_unmanaged_directory_copy`, `other_directory_tree` | `directory_copy` | `content_fingerprint` (tree fingerprint string) |
+| `unsafe_tree` | `directory_copy` | Optional `failing_path` (path) when the offending path is known. |
 | `missing` | all file effects | |
 | `other_entry` | all file effects | `entry_kind`: `regular_file`, `directory`, `junction`, `reparse_point`, or `unsupported` |
 | `unsafe_path` | all file effects | `parent_safety`: `outside_home`, `missing`, `not_directory`, `symlink`, `junction`, or `reparse_point` |
-| `unavailable` | all file effects | `reason`: `inspector_initialization` or `observation_failed`. Optional string `message` provides error detail when available. |
+| `unavailable` | all file effects | `reason`: `inspector_initialization` or `observation_failed`. Optional string `message` provides error detail when available. For Directory Copy, optional `failing_path` (path) identifies the failing path when known. |
+
+For Directory Copy, use `expected_directory_copy` for a complete Known match, `matching_unmanaged_directory_copy` for a complete Desired-only match, and `other_directory_tree` for a different complete tree. Use `unsafe_tree` for an observed tree safety violation. Use `unexpected_target` with the same observation result for an unexpected Directory Copy Target.
 
 An expected effect is a healthy Known observation. The remaining completed Known observations are drift.
 `unsafe_path` describes an observed filesystem condition. `unavailable` indicates observation could not establish a result.
@@ -487,13 +499,15 @@ When recovery retains an active operation containing `uncertain`, `apply` report
 
 ## Excluded Commands
 
-The current contract does not provide configuration reset, generic YAML editing, resource import, partial apply, directory copy or tree synchronization, remote store management, forceful takeover, rollback, parallel execution, general state repair, or operation recovery on inspection.
+The current contract does not provide configuration reset, generic YAML editing, resource import, partial apply, tree synchronization, remote store management, forceful takeover, rollback, parallel execution, general state repair, or operation recovery on inspection.
 The [output options](#format-selection) define the commands that accept JSON reports.
 
 ## Schema Boundary
 
 Every lifecycle command and every inspection command that reads a profile or state document uses the version-specific decoding rules in [Profiles](profiles.md#current-profile-schema) and [State and Recovery](state-and-recovery.md#current-state-schema).
 An unsupported profile or state schema version exits with the documented invalid-input category before target inspection, planning, recovery, state rewrite, or target mutation.
+
+Before the cutover, the schema-7 executable rejects `(directory, copy)` declarations under schema 7 and rejects schema-8 documents at the version gate. After the cutover, schema 8 accepts valid `(directory, copy)` declarations under [Directory Copies](directory-copy.md). Mutating actions require the applicable platform and filesystem proof.
 
 Normal commands provide no old-schema reader, implicit conversion, compatibility alias, or schema-repair path. Only the explicit `migrate` command may read complete valid older documents for the conversion defined by [Migration](migration.md).
 An unsupported state file does not authorize observing or adopting a matching target, and its active operation is not recovered.

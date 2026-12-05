@@ -1,6 +1,6 @@
 # User Guide
 
-This guide walks through a first setup and common commands. The [specifications](specs/README.md) define the exact behavior and safety rules.
+This guide walks through a first setup and common commands. The [specifications](specs/README.md) define the exact behavior and safety rules. The examples use the schema 8 contract for v0.11.0. For an earlier binary, use the documentation for that release.
 
 ## Start a New Configuration
 
@@ -20,7 +20,7 @@ You can check the selected configuration with `loadout config path`. If you pref
 Place a regular file named `example.txt` beside `.loadout/`, then put this declaration in `.loadout/profiles/base.yaml`:
 
 ```yaml
-schema_version: 7
+schema_version: 8
 id: base
 resources:
   example:
@@ -81,7 +81,7 @@ Define a resource in `loadout-config/profiles/workstation.yaml` with `source: { 
 A reusable profile can declare typed parameters. For example, `.loadout/profiles/shared-file.yaml` can use strings for its source and target paths:
 
 ```yaml
-schema_version: 7
+schema_version: 8
 id: shared-file
 parameters:
   source-path: string
@@ -99,7 +99,7 @@ resources:
 A root profile can include it twice with different bindings:
 
 ```yaml
-schema_version: 7
+schema_version: 8
 id: base
 stages:
   source: { after: [] }
@@ -119,7 +119,7 @@ resources: {}
 
 Create both source files in the store before validating. In this example, each parameter reference occupies an entire file property value. `as` defaults to the included profile ID. Give instances different names when their bindings differ. Only the selected root declares `stages`. Each include's `stage` places its whole subtree in that phase, overriding a phase declared deeper in that subtree. The `resource_dependencies` entry requires `personal/config` to follow `shared-file/config` and follows include aliases relative to `base`. See [Parameters and References](specs/profiles.md#parameters-and-references), [Includes](specs/profiles.md#includes), and [Orchestration](specs/profiles.md#schema-6-orchestration).
 
-For task arguments and effect keys, see the [parameterized task example](specs/task.md#parameterized-task-example) and [schema-7 rollout order](specs/profiles.md#current-profile-schema).
+For task arguments and effect keys, see the [parameterized task example](specs/task.md#parameterized-task-example) and [profile schema](specs/profiles.md#current-profile-schema).
 
 | Setting | What it controls |
 | --- | --- |
@@ -134,7 +134,7 @@ To use a child that names phases on its own, create a dedicated root profile tha
 As a separate example, use `depends_on` for one resource that must follow another. Use stages when a group must follow another group. This profile applies `git-ignore` after `git-config`, then applies `editor-config` after the `files` stage:
 
 ```yaml
-schema_version: 7
+schema_version: 8
 id: base
 stages:
   files: { after: [] }

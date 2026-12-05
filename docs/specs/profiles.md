@@ -3,7 +3,7 @@
 ## Scope
 
 This specification defines current profile files, typed parameters, named-instance composition, resource declarations, orchestration declarations, and static validation.
-The `file` resource supports file `link`, `copy`, and directory `link`; see [File Links](file-link.md), [File Copies](file-copy.md), and [Directory Links](directory-link.md) for runtime behavior. [Tasks](task.md) defines the `task` resource.
+The `file` resource supports `link` and `copy` for regular files and directories. See [File Links](file-link.md), [File Copies](file-copy.md), [Directory Links](directory-link.md), and [Directory Copies](directory-copy.md). [Tasks](task.md) defines the `task` resource.
 
 ## Identifiers
 
@@ -28,7 +28,7 @@ The selected root instance is named by its profile ID.
 One profile file defines one profile.
 
 ```yaml
-schema_version: 7
+schema_version: 8
 id: workstation
 includes:
   - id: base
@@ -51,8 +51,8 @@ Unknown fields are errors at every object level.
 `resources` is an object keyed by resource ID.
 The resource value MUST contain `type` and `properties`.
 The current types are `file` and `task`.
-The accepted `file` `kind` and `operation` pairs are defined in [Current Profile Schema](#current-profile-schema), and its effect-specific properties are defined by [File Links](file-link.md), [File Copies](file-copy.md), and [Directory Links](directory-link.md). Task properties are defined by [Tasks](task.md#declaration-and-resolution).
-Every normal profile reader rejects a schema version other than `7` before it resolves a source, observes a target or task, creates a plan, recovers an operation, or writes state.
+The accepted `file` `kind` and `operation` pairs are defined in [Current Profile Schema](#current-profile-schema), and its effect-specific properties are defined by [File Links](file-link.md), [File Copies](file-copy.md), [Directory Links](directory-link.md), and [Directory Copies](directory-copy.md). Task properties are defined by [Tasks](task.md#declaration-and-resolution).
+Every normal profile reader rejects a schema version other than `8` before it resolves a source, observes a target or task, creates a plan, recovers an operation, or writes state.
 
 ## Parameters and References
 
@@ -113,7 +113,7 @@ A different definition or binding for the same `as` is invalid.
 
 Include order does not give one resource permission to override another resource.
 It is used only to make profile resolution and diagnostics deterministic; it is not an execution-order control.
-Profile composition is a set of fully qualified resources; two different file resources targeting the same normalized target are a conflict. Task effect-key collisions follow [Tasks](task.md#planning) and do not replace file target-path checks.
+Profile composition is a set of fully qualified resources; two different file resources targeting the same normalized target are a conflict. A Directory Copy also claims the full subtree, so lexical ancestor and descendant overlaps involving that claim conflict even for missing targets. See [Directory Copy path conflicts](directory-copy.md#ownership-and-path-conflicts). Task effect-key collisions follow [Tasks](task.md#planning) and do not replace file target-path checks.
 
 ## Resolution and Validation
 
@@ -127,7 +127,7 @@ Before a planner receives it, the resolver MUST:
 5. Resolve each applicable store reference and resource-local source path, including task scripts and helpers.
 6. Normalize every resource to its fully qualified ID and its type-specific resolved paths; tasks have no target path.
 7. Resolve effective phases and direct dependencies against the selected include graph and reject invalid references, cycles, and inconsistent repeated-instance membership.
-8. Validate each type-specific resource declaration and reject duplicate file targets after platform-aware normalization.
+8. Validate each type-specific resource declaration and reject duplicate file targets and applicable Directory Copy subtree and protected-path conflicts after platform-aware normalization.
 9. Produce deterministic resource ordering by fully qualified resource ID.
 
 The resolver MUST NOT read a target, write a file, acquire the state lock, or update state.
@@ -148,7 +148,7 @@ At minimum, it rejects:
 - a file-target collision in the resolved desired set; and
 - a default profile that does not exist.
 
-Validation may inspect the existence and entry kind of a local-store source.
+Validation may inspect the existence and entry kind of a local-store source. Directory Copy validates the complete [Source tree](directory-copy.md#tree-observation-and-fingerprint) and binds its Target lexically, without opening it or its parents.
 It must not inspect, create, replace, remove, or otherwise mutate a resource target.
 
 ## Resource Identity and Changes
@@ -160,11 +160,11 @@ The lifecycle specification determines whether that change creates, replaces, re
 ## Current Profile Schema
 
 This section defines the profile schema for every normal lifecycle, validation, dry-run, and inspection command that reads a profile.
-A current profile has `schema_version: 7`; every earlier version and every unknown future version are invalid.
+A current profile has `schema_version: 8`; every earlier version and every unknown future version are invalid.
 Loadout rejects that version mismatch before it resolves a store source, normalizes a target, observes a target, creates a plan, recovers an operation, or writes state.
 
 The profile object, include objects, resource envelope, and resource `properties` objects reject unknown fields at every level.
-`type` is exactly `file` or `task`. The file property pairs remain:
+`type` is exactly `file` or `task`.
 The accepted `(properties.kind, properties.operation)` pairs are exactly:
 
 | `kind` | `operation` | Resolved effect |
@@ -172,17 +172,17 @@ The accepted `(properties.kind, properties.operation)` pairs are exactly:
 | `file` | `link` | `file_link` |
 | `file` | `copy` | `file_copy` |
 | `directory` | `link` | `directory_link` |
+| `directory` | `copy` | `directory_copy` |
 
-`directory` with `copy`, and every other pair, are invalid.
+Every other pair is invalid. The closed `directory_copy` properties and path resolution are defined by [Directory Copies](directory-copy.md#declaration-and-resolution).
 The `directory_link` declaration and resolution rules are defined by [Directory Links](directory-link.md).
 The closed task declaration, execution forms, validation, and hash inputs are defined by [Tasks](task.md#declaration-and-resolution). Tasks have no target path; they retain the same resource identity, composition, effective phase, and dependency rules below. Task effect-key collision checks do not replace file target-path collision checks.
 
 Normal commands do not decode an older profile for conversion or provide an implicit migration path.
-The explicit schema-3-to-4-to-5-to-6-to-7 authoring operation is defined by [Migration](migration.md).
+The explicit schema-3-to-4-to-5-to-6-to-7-to-8 authoring operation is defined by [Migration](migration.md).
 An invalid version is a validation diagnostic, not an input from which a target or existing effect may be inspected or adopted.
 
-Task parameter references extend the schema-7 profile syntax. A Loadout version that supports them also reads existing schema-7 declarations and state records. Existing schema-7 environments require no migration for this extension.
-Loadout 0.10.1 rejects the new syntax during profile discovery, including in a profile outside the selected root's include closure. For a shared configuration, upgrade every CLI that discovers those profiles to a version that supports task parameter references before publishing profiles that use the new syntax.
+Task parameter references retain their schema-7 declaration and binding rules. Schema-7 environments reach schema 8 through explicit [migration](migration.md).
 
 ## Schema-6 Orchestration
 

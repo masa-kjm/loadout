@@ -209,8 +209,10 @@ For `plan` and `apply` (including `--dry-run`), the Plan output identifies:
 - every blocking diagnostic with the affected resource or path when available.
 
 The default report summarizes executable Plans with the counts of planned changes and already satisfied resources, and explicitly reports when there are no changes.
-It shows the effective phase and normalized direct dependencies with their sources for listed actions with those Desired facts.
-With `--verbose`, it also lists every `noop` and reports effective phase and normalized direct dependencies with their sources for every Desired resource.
+For normal apply and for file actions in `plan` and `apply --dry-run`, the default text shows the effective phase and normalized direct dependencies with their sources for listed actions with those Desired facts.
+Task actions in `plan` and `apply --dry-run` use one line in the default text.
+With `--verbose`, the text also lists every `noop` and reports effective phase and normalized direct dependencies with their sources for every Desired resource.
+In `plan` and `apply --dry-run`, verbose text places those details directly under the corresponding task action when one exists.
 A recorded-order conflict identifies both directions and sources, the conservative rebuild set, and the full stale-removal and reapply procedure in either display mode, including when the Plan has no resource actions.
 When ordering blocks a plan, the diagnostic identifies the affected resource and distinguishes unsupported action roles, an unproved direct predecessor, an unproved recorded predecessor, an unproved topology publication, and a dependency cycle. It does not describe these conditions as an unsupported resource action.
 
@@ -238,7 +240,11 @@ For `config`, output identifies the inspected or changed configuration file and 
 
 For `migrate`, output identifies every discovered state and profile document, its current and target schema generations, selected routes or no-change status, the exact write set, normal-command availability after completion, and that migration changes no resource ID, effect, or ownership evidence. Before confirmation it identifies any phase relation whose migration to a root broadens ordering, with that root and the newly constrained resources.
 
-For task observation, the CLI lists every required observe before launching any unapproved one, including resource ID, environment configuration ID, observe hash, launch content, saved-approval status, and author-trust limits. One prompt for all unapproved observes offers deny, this invocation, or permanent approval. Denial yields `unobserved`; permanent approval is atomically stored before launch. `--allow-observe` applies to this invocation and writes nothing. Noninteractive use without saved or explicit one-time permission leaves unapproved observes unobserved. Independently observed file results remain reportable. The report distinguishes Loadout's own writes from potential effects of approved commands and displays exit result, timeout, and output truncation without saving raw output.
+For task observation, the CLI lists every required observe before launching any unapproved one, including resource ID, environment configuration ID, observe hash, launch content, saved-approval status, and author-trust limits. One prompt for all unapproved observes offers deny, this invocation, or permanent approval. Denial yields `unobserved`; permanent approval is atomically stored before launch. `--allow-observe` applies to this invocation and writes nothing. Noninteractive use without saved or explicit one-time permission leaves unapproved observes unobserved. Independently observed file results remain reportable. The report distinguishes Loadout's own writes from potential effects of approved commands. Observation details show the exit result, timeout, and output truncation without saving raw output.
+
+In both text detail modes of `plan` and `apply --dry-run`, standalone task observation lines are limited to unobserved results, inspection errors, and results with truncated output.
+If planning fails before producing a report, `plan` in either format and `apply --dry-run` without `--show-task-output` write any collected task observation diagnostics to stderr and leave stdout empty.
+`apply --dry-run --show-task-output` displays every reported task observation and its bounded output prefixes.
 
 ### Format Selection
 

@@ -301,6 +301,13 @@ fn run_task_plan(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<u8> {
+    let (format, verbose, show_task_output) = match output {
+        TaskPlanOutput::Plan { format, verbose } => (format, verbose, false),
+        TaskPlanOutput::DryRun {
+            show_task_output,
+            verbose,
+        } => (args::OutputFormat::Text, verbose, show_task_output),
+    };
     let required = match queries::prepare_task_plan_request(request) {
         Ok(required) => required,
         Err(error) => {
@@ -314,9 +321,10 @@ fn run_task_plan(
         &required,
         allow_observe,
         interactive,
-        match output {
-            TaskPlanOutput::Plan { .. } => task_observe::ScopeNotice::ForAllRequests,
-            TaskPlanOutput::DryRun { .. } => task_observe::ScopeNotice::PromptOnly,
+        if show_task_output {
+            task_observe::ScopeNotice::PromptOnly
+        } else {
+            task_observe::ScopeNotice::ForAllRequests
         },
         input,
         err,
@@ -327,42 +335,41 @@ fn run_task_plan(
             return Ok(1);
         }
     };
-    match output {
-        TaskPlanOutput::DryRun {
-            show_task_output,
-            verbose,
-        } => {
-            if show_task_output && !required.is_empty() {
-                task_observe::warn_raw_output(out)?;
-            }
-            let report = task_observe::with_observation_output(out, show_task_output, |observe| {
-                queries::plan_task_request(request, &approvals, observe)
-            })?;
-            render_result(
-                report.map(|report| render::plan(out, err, &report, verbose)),
-                err,
-            )
+    if show_task_output {
+        if !required.is_empty() {
+            task_observe::warn_raw_output(out)?;
         }
-        TaskPlanOutput::Plan { format, verbose } => {
-            let mut observations = Vec::new();
-            let report =
-                queries::plan_task_request(request, &approvals, &mut |id, source, observed| {
-                    observations.push(task_observe::ObservationSummary::new(id, source, &observed));
-                });
-            let report = match report {
-                Ok(report) => report,
-                Err(error) => return render_result(Err(error), err),
-            };
-            match format {
-                args::OutputFormat::Text => {
-                    for observation in &observations {
-                        observation.render_text(out)?;
-                    }
-                    render::plan(out, err, &report, verbose)
-                }
-                args::OutputFormat::Json => render::plan_json(out, &report, &observations),
+        let report = task_observe::with_observation_output(out, true, |observe| {
+            queries::plan_task_request(request, &approvals, observe)
+        })?;
+        return render_result(
+            report.map(|report| render::plan(out, err, &report, verbose)),
+            err,
+        );
+    }
+
+    let mut observations = Vec::new();
+    let report = queries::plan_task_request(request, &approvals, &mut |id, source, observed| {
+        observations.push(task_observe::ObservationSummary::new(id, source, &observed));
+    });
+    let diagnostics = observations.iter().filter(|item| item.has_diagnostic());
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => {
+            for observation in diagnostics {
+                observation.render_text(err)?;
             }
+            return render_result(Err(error), err);
         }
+    };
+    match format {
+        args::OutputFormat::Text => {
+            for observation in diagnostics {
+                observation.render_text(out)?;
+            }
+            render::plan(out, err, &report, verbose)
+        }
+        args::OutputFormat::Json => render::plan_json(out, &report, &observations),
     }
 }
 

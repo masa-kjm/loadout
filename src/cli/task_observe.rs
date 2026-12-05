@@ -67,6 +67,14 @@ impl ObservationSummary {
         }
     }
 
+    pub(super) fn has_diagnostic(&self) -> bool {
+        matches!(
+            self.actual,
+            TaskActual::Unobserved | TaskActual::InspectionError(_)
+        ) || self.stdout_truncated
+            || self.stderr_truncated
+    }
+
     pub(super) fn render_text(&self, out: &mut impl Write) -> io::Result<()> {
         let comparison = match self.source {
             TaskObservationSource::Desired => "desired-to-actual",

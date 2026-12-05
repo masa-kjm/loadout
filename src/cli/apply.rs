@@ -183,6 +183,7 @@ fn failure_output(err: &mut impl Write, failure: &ApplyFailure, verbose: bool) -
             &report.plan,
             &report.resources,
             verbose,
+            false,
         )?;
         err.write_all(&diagnostics)?;
     }

@@ -14,14 +14,14 @@ use crate::domain::{
     desired::ResolvedResourceOrchestration,
     diagnostic::{Diagnostic, OrderingBlockReason},
     known::KnownResource,
-    plan::{ActionKind, ActionReason, Plan},
+    plan::{ActionKind, ActionReason, Plan, PlannedResourceAction},
 };
 use crate::resolver::ResolverError;
 use crate::state::repository::{StateDecodeError, StateRepositoryError};
 use crate::state::task_document::TaskDocumentError;
 use crate::state::task_record::TaskKnownMember;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write},
     path::Path,
 };
@@ -525,14 +525,8 @@ pub(super) fn plan(
     report: &PlanReport,
     verbose: bool,
 ) -> io::Result<u8> {
-    plan_with_resources(
-        out,
-        err,
-        Some(&report.profile),
-        &report.plan,
-        &report.resources,
-        verbose,
-    )
+    plan_heading(out, Some(&report.profile), &report.plan)?;
+    planned(out, err, &report.plan, &report.resources, verbose, true)
 }
 
 pub(super) fn plan_json(
@@ -552,6 +546,15 @@ pub(super) fn plan_with_resources(
     resources: &[ResolvedResourceOrchestration],
     verbose: bool,
 ) -> io::Result<u8> {
+    plan_heading(out, profile, plan)?;
+    planned(out, err, plan, resources, verbose, false)
+}
+
+fn plan_heading(
+    out: &mut impl Write,
+    profile: Option<&crate::domain::ids::ProfileId>,
+    plan: &Plan,
+) -> io::Result<()> {
     if let Some(profile) = profile {
         write!(out, "profile {profile}: ")?;
     }
@@ -560,8 +563,7 @@ pub(super) fn plan_with_resources(
     } else {
         "blocked"
     };
-    writeln!(out, "{status} plan")?;
-    planned(out, err, plan, resources, verbose)
+    writeln!(out, "{status} plan")
 }
 
 pub(super) fn planned(
@@ -570,10 +572,21 @@ pub(super) fn planned(
     plan: &Plan,
     resources: &[ResolvedResourceOrchestration],
     verbose: bool,
+    inline_task_details: bool,
 ) -> io::Result<u8> {
+    let task_actions: BTreeSet<_> = plan
+        .resource_actions()
+        .iter()
+        .filter(|action| inline_task_details && matches!(action, PlannedResourceAction::Task(_)))
+        .map(PlannedResourceAction::resource_id)
+        .collect();
     let mut orchestration = BTreeMap::new();
     for facts in resources {
-        if verbose {
+        if task_actions.contains(facts.resource_id()) {
+            if verbose {
+                orchestration.insert(facts.resource_id(), facts);
+            }
+        } else if verbose {
             writeln!(out, "Desired resource: {}", facts.resource_id())?;
             render_orchestration(out, facts)?;
         } else if facts.stage().is_some() || !facts.depends_on().is_empty() {
@@ -991,7 +1004,7 @@ mod tests {
         let mut output = Vec::new();
         let mut errors = Vec::new();
         assert_eq!(
-            planned(&mut output, &mut errors, &plan, &[], false).unwrap(),
+            planned(&mut output, &mut errors, &plan, &[], false, false).unwrap(),
             2
         );
         let errors = String::from_utf8(errors).unwrap();
@@ -1015,7 +1028,7 @@ mod tests {
         let mut output = Vec::new();
         let mut errors = Vec::new();
         assert_eq!(
-            planned(&mut output, &mut errors, &plan, &[], false).unwrap(),
+            planned(&mut output, &mut errors, &plan, &[], false, false).unwrap(),
             2
         );
         assert!(!String::from_utf8(output).unwrap().contains("No changes"));

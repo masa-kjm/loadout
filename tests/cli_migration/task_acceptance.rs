@@ -317,6 +317,10 @@ fn native_task_process_bounds_output_and_publishes_verified_known() {
         &["task observe base/job", "Unobserved", "blocked plan"],
     );
     assert_eq!(fixture.snapshot(), before);
+    let denied_dry_run = run_output(&fixture, "apply", &["--dry-run"], 2);
+    assert_eq!(denied_dry_run.stdout, denied_text.stdout);
+    assert_eq!(denied_dry_run.stderr, denied_text.stderr);
+    assert_eq!(fixture.snapshot(), before);
     let report: Value = serde_json::from_slice(&denied.stdout).unwrap();
     assert_eq!(report["format_version"], 1);
     assert_eq!(report["executable"], false);
@@ -334,6 +338,19 @@ fn native_task_process_bounds_output_and_publishes_verified_known() {
             "stdout_truncated": false, "stderr_truncated": false,
         }])
     );
+    let truncated = run_output(&fixture, "plan", &["--allow-observe"], 0);
+    let truncated_dry_run = run_output(&fixture, "apply", &["--dry-run", "--allow-observe"], 0);
+    assert_eq!(truncated_dry_run.stdout, truncated.stdout);
+    assert_eq!(truncated_dry_run.stderr, truncated.stderr);
+    let truncated_text = String::from_utf8(truncated.stdout).unwrap();
+    assert_contains(
+        &truncated_text,
+        &[
+            "run_task base/job",
+            "stdout truncated: true, stderr truncated: false",
+        ],
+    );
+    assert!(!truncated_text.contains("observe-prefix"));
     let dry = run(
         &fixture,
         "apply",
@@ -410,11 +427,16 @@ fn native_task_process_bounds_output_and_publishes_verified_known() {
     let compact = run(&fixture, "plan", &["--allow-observe"], 0);
     assert_contains(
         &compact,
-        &["task observe base/job", "No changes. Already satisfied: 1"],
+        &[
+            "task observe base/job",
+            "stdout truncated: true",
+            "No changes. Already satisfied: 1",
+        ],
     );
     assert!(!compact.contains("noop base/job"), "{compact}");
     let verbose = run(&fixture, "plan", &["--allow-observe", "--verbose"], 0);
-    assert_contains(&verbose, &["Desired resource: base/job", "noop base/job"]);
+    assert_contains(&verbose, &["noop base/job", "effective phase: none"]);
+    assert!(!verbose.contains("Desired resource: base/job"), "{verbose}");
     let plan_text = fixture.run(&["plan", "--config", CONFIG, "--allow-observe"]);
     let explicit = fixture.run(&[
         "plan",
@@ -503,7 +525,83 @@ fn native_task_process_bounds_output_and_publishes_verified_known() {
 }
 
 #[test]
-fn missing_known_task_artifact_leaves_plan_stdout_empty() {
+fn plan_and_dry_run_show_task_ordering_under_verbose_actions() {
+    let fixture = Fixture::new();
+    fixture.state(7);
+    let unsatisfied: (&str, &[&str]) = ("exit 1", &["exit", "1"]);
+    let satisfied: (&str, &[&str]) = ("exit 0", &["exit", "0"]);
+    fs::write(
+        fixture.root.join("portable/profiles/child.yaml"),
+        serde_yaml::to_string(&json!({
+            "schema_version": 7,
+            "id": "child",
+            "resources": {"job": task(&fixture, unsatisfied, satisfied)}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("portable/profiles/base.yaml"),
+        serde_yaml::to_string(&json!({
+            "schema_version": 7,
+            "id": "base",
+            "stages": {"setup": {"after": []}},
+            "includes": [{"id": "child", "stage": "setup"}],
+            "resource_dependencies": [{"before": "other", "after": "child/job"}],
+            "resources": {"other": task(&fixture, unsatisfied, satisfied)}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let before = fixture.snapshot();
+    for verbose in [false, true] {
+        let mut flags = vec!["--allow-observe"];
+        if verbose {
+            flags.push("--verbose");
+        }
+        let plan = run_output(&fixture, "plan", &flags, 0);
+        flags.push("--dry-run");
+        let dry_run = run_output(&fixture, "apply", &flags, 0);
+        assert_eq!(dry_run.stdout, plan.stdout);
+        assert_eq!(dry_run.stderr, plan.stderr);
+        let report = String::from_utf8(plan.stdout).unwrap();
+        assert!(!report.contains("task observe"), "{report}");
+        assert!(
+            !report.contains("Desired resource: base/child/job"),
+            "{report}"
+        );
+        let mut lines = report.lines();
+        assert!(
+            lines.any(|line| line == "run_task base/child/job: task unsatisfied"),
+            "{report}"
+        );
+        if verbose {
+            assert_contains(
+                lines.next().unwrap(),
+                &[
+                    "  effective phase: stage/base/setup",
+                    "source:",
+                    "field=includes.stage",
+                ],
+            );
+            assert_contains(
+                lines.next().unwrap(),
+                &[
+                    "  direct dependency: base/other -> base/child/job",
+                    "source:",
+                ],
+            );
+        } else {
+            assert!(!report.contains("effective phase:"), "{report}");
+            assert!(!report.contains("direct dependency:"), "{report}");
+        }
+    }
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn missing_known_task_artifact_leaves_stdout_empty_and_preserves_observation_diagnostics() {
     let fixture = Fixture::new();
     fixture.state(7);
     profile(
@@ -523,28 +621,41 @@ fn missing_known_task_artifact_leaves_plan_stdout_empty() {
     let manifest = format!("../state/loadout/{artifact}/manifest.json");
     let manifest_path = fixture.root.join("home").join(&manifest);
     let manifest_bytes = fs::read(&manifest_path).unwrap();
-    let args = ["plan", "--config", CONFIG, "--allow-observe", "--format"];
-    let assert_failure = |format| {
-        let output = fixture.run(&[&args[..], &[format]].concat());
-        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let commands = [
+        ("plan", &["--allow-observe", "--format", "text"][..]),
+        ("plan", &["--allow-observe", "--format", "json"]),
+        ("apply", &["--allow-observe", "--dry-run"]),
+    ];
+    let assert_failure = |command, flags| {
+        let output = run_output(&fixture, command, flags, 1);
         assert!(output.stdout.is_empty(), "{}", text(&output));
-        assert_contains(&String::from_utf8_lossy(&output.stderr), &["artifact"]);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_contains(&stderr, &["artifact"]);
+        stderr
     };
 
     // The newer Desired observation completes before planning re-verifies the stale Known artifact.
-    let remove = format!("printf observed > observed; /bin/rm -- '{manifest}' && exit 1");
+    let remove = format!("printf observed > observed; /bin/rm -- '{manifest}' && exit 2");
     let marker = fixture.root.join("home/observed");
     profile(
         &fixture,
         json!({"new": task(
             &fixture,
-            (&remove, &["write", "observed", "observed", "remove", &manifest, "exit", "1"]),
+            (&remove, &["write", "observed", "observed", "remove", &manifest, "exit", "2"]),
             ("exit 0", &["exit", "0"]),
         )}),
     );
-    for format in ["text", "json"] {
+    for (command, flags) in commands {
         let mut expected = fixture.snapshot();
-        assert_failure(format);
+        let stderr = assert_failure(command, flags);
+        assert_contains(
+            &stderr,
+            &[
+                "task observe base/new",
+                "InspectionError(Conflict)",
+                "exit: Some(2)",
+            ],
+        );
         assert!(!manifest_path.exists());
         assert_eq!(fs::read(&marker).unwrap(), b"observed");
         fs::remove_file(&marker).unwrap();
@@ -560,8 +671,9 @@ fn missing_known_task_artifact_leaves_plan_stdout_empty() {
 
     fs::remove_file(&manifest_path).unwrap();
     let before = fixture.snapshot();
-    for format in ["text", "json"] {
-        assert_failure(format);
+    for (command, flags) in commands {
+        let stderr = assert_failure(command, flags);
+        assert!(!stderr.contains("task observe base/new"), "{stderr}");
         assert!(!marker.exists());
         assert_eq!(fixture.snapshot(), before);
     }
@@ -1474,7 +1586,8 @@ exit 0
 
     let before = fixture.snapshot();
     let plan = run(&fixture, "plan", &["--allow-observe"], 0);
-    assert_contains(&plan, &["Satisfied, exit: Some(0)", "No changes."]);
+    assert_contains(&plan, &["No changes."]);
+    assert!(!plan.contains("task observe base/job"));
     assert!(!plan.contains("run_task base/job"));
     assert_eq!(fixture.snapshot(), before);
 

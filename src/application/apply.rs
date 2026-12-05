@@ -83,6 +83,7 @@ pub(crate) struct RecoveryEffect {
     pub(crate) from: ActionStatus,
     pub(crate) to: ActionStatus,
     pub(crate) temporary_cleaned: bool,
+    pub(crate) cleanup_issue: Option<crate::inspection::path_claims::ClaimIssue>,
 }
 
 #[derive(Debug)]
@@ -1530,8 +1531,79 @@ fn reconcile_active_operation_with_report(
         home_directory,
         affected_action,
         effects,
+        super::directory_copy::RecoveryCleanup::Legacy,
         || FileLinkExecutor::new(home_directory).ok(),
     )
+}
+
+/// Prepares and reconciles existing file effects while the caller holds the schema-8 state lock.
+#[allow(dead_code)]
+pub(super) fn reconcile_candidate_file_operation(
+    request: &super::queries::DeclarationRequest,
+    locked: &mut LockedStateRepository,
+    known_trees: &[crate::domain::directory_copy::KnownDirectoryCopy],
+    recorded_trees: Vec<super::directory_copy::RecordedTreePaths<'_>>,
+    affected_action: &mut Option<ApplyAction>,
+    effects: Option<&mut Vec<RecoveryEffect>>,
+) -> Result<bool, ApplyFailureCause> {
+    let snapshot = super::directory_copy::RecoverySnapshot {
+        known: locked.state().known(),
+        known_trees,
+        recorded: locked
+            .state()
+            .active_operation()
+            .into_iter()
+            .flat_map(|operation| operation.actions().map(|(_, action)| action))
+            .collect(),
+        recorded_trees,
+    };
+    let prepared = super::directory_copy::prepare_recovery(request, snapshot, false)
+        .map_err(ApplyFailureCause::Input)?;
+    let home = request.context.home_directory().as_path();
+    reconcile_active_operation_with_action_and_cleanup(
+        locked,
+        home,
+        affected_action,
+        effects,
+        super::directory_copy::RecoveryCleanup::Guarded(prepared.claims.as_ref()),
+        || FileLinkExecutor::new(home).ok(),
+    )
+    .map_err(ApplyFailureCause::Lifecycle)
+}
+
+/// Resolves Sources and builds a new plan only after the locked recovery pass closes.
+#[allow(dead_code)]
+pub(super) fn plan_candidate_file_apply(
+    request: &super::queries::DeclarationRequest,
+    locked: &LockedStateRepository,
+    known_trees: &[crate::domain::directory_copy::KnownDirectoryCopy],
+) -> Result<
+    (
+        crate::resolver::directory_copy::DirectoryCopyCandidate,
+        super::directory_copy::CandidatePlan,
+    ),
+    ApplyFailureCause,
+> {
+    if locked.state().active_operation().is_some() {
+        return Err(ApplyFailureCause::Lifecycle(ApplyError::RecoveryRequired));
+    }
+    let candidate = super::directory_copy::resolve_fresh_candidate(request, false)
+        .map_err(ApplyFailureCause::Input)?;
+    let known = locked.state().known();
+    let plan = super::directory_copy::plan_candidate(&candidate, known, known_trees, &[], || {
+        let (actual, directory_actual) = super::directory_copy::observe_existing_files(
+            candidate.existing.desired(),
+            known,
+            request.context.home_directory().as_path(),
+        )?;
+        Ok((
+            actual,
+            directory_actual,
+            crate::domain::task::TaskActualState::default(),
+        ))
+    })
+    .map_err(ApplyFailureCause::Input)?;
+    Ok((candidate, plan))
 }
 
 /// Reconciles recorded facts with an internal cleanup executor factory.
@@ -1541,6 +1613,7 @@ fn reconcile_active_operation_with_action_and_cleanup<F>(
     home_directory: &std::path::Path,
     affected_action: &mut Option<ApplyAction>,
     mut effects: Option<&mut Vec<RecoveryEffect>>,
+    cleanup: super::directory_copy::RecoveryCleanup<'_>,
     cleanup_executor: F,
 ) -> Result<bool, ApplyError>
 where
@@ -1570,6 +1643,7 @@ where
 
     for (action_id, action) in actions {
         let mut temporary_cleaned = false;
+        let mut cleanup_issue = None;
         if !action.status().closes_operation() {
             *affected_action = Some(ApplyAction {
                 action_id: Some(action_id.clone()),
@@ -1628,7 +1702,16 @@ where
                     })
                 {
                     // Cleanup is permitted only after the old effect or a missing final target is proven; a final or unprovable effect retains its temporary and remains uncertain.
-                    let cleaned = if action.directory_link_facts().is_some() {
+                    let allowed = cleanup.check(
+                        &action,
+                        inspector.as_ref().expect("cleanup requires an inspector"),
+                    );
+                    let cleaned = if let Err(issue) = allowed {
+                        cleanup_issue = Some(issue);
+                        false
+                    } else if allowed == Ok(false) {
+                        false
+                    } else if action.directory_link_facts().is_some() {
                         cleanup_executor().is_some_and(|executor| {
                             executor
                                 .cleanup_recorded_directory_link_temporary(&action)
@@ -1678,7 +1761,7 @@ where
             .and_then(|operation| operation.action(&action_id))
             .expect("recovery retains the operation until every action is classified")
             .status();
-        if (next_status != action.status() || temporary_cleaned)
+        if (next_status != action.status() || temporary_cleaned || cleanup_issue.is_some())
             && let Some(effects) = effects.as_deref_mut()
         {
             effects.push(RecoveryEffect {
@@ -1687,6 +1770,7 @@ where
                 from: action.status(),
                 to: next_status,
                 temporary_cleaned,
+                cleanup_issue,
             });
         }
     }
@@ -1727,6 +1811,7 @@ fn reconcile_active_operation_with_retained_token_capability_for_test(
         home_directory,
         &mut None,
         None,
+        super::directory_copy::RecoveryCleanup::Legacy,
         || {
             FileLinkExecutor::new(home_directory)
                 .ok()
@@ -2537,6 +2622,7 @@ mod tests {
                     workspace.path("home").as_path(),
                     &mut None,
                     None,
+                    super::super::directory_copy::RecoveryCleanup::Legacy,
                     || {
                         FileLinkExecutor::new(workspace.path("home").as_path())
                             .ok()

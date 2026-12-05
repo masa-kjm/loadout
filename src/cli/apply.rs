@@ -126,6 +126,15 @@ fn render_recovery(
                 ""
             }
         )?;
+        if let Some(issue) = &effect.cleanup_issue {
+            writeln!(
+                out,
+                "    temporary cleanup blocked at {} by {} ({:?})",
+                issue.file.path.as_path().display(),
+                issue.other.display(),
+                issue.kind
+            )?;
+        }
     }
     Ok(())
 }

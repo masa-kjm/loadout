@@ -6,9 +6,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::{
-    ResolvedInstance, ResolvedStore, ResolverContext, ResolverError, resolve_string_parameter,
-};
+use super::{ResolvedInstance, ResolverContext, ResolverError, resolve_string_parameter};
 use crate::declaration::task::{
     CaptureSource, CaptureType, ScriptSource, TaskArgument as DeclaredArgument, TaskEffectKey,
     TaskExecution as DeclaredExecution, TaskProperties, TaskRemoval as DeclaredRemoval,
@@ -43,12 +41,18 @@ pub(super) struct ResolvedTaskInput {
     pub(super) proofs: Vec<TaskSourceProof>,
 }
 
+type TaskStoreLookup<'a> = dyn FnMut(
+        &StoreId,
+        &FullyQualifiedResourceId,
+    ) -> Result<crate::inspection::source::PhysicalStoreRoot, ResolverError>
+    + 'a;
+
 pub(super) fn resolve_task(
     resource_id: FullyQualifiedResourceId,
     properties: &TaskProperties,
     instance: &ResolvedInstance,
     context: &ResolverContext,
-    stores: &BTreeMap<StoreId, ResolvedStore>,
+    store: &mut TaskStoreLookup<'_>,
 ) -> Result<ResolvedTaskInput, ResolverError> {
     // Check every reference before pinning sources for any execution in this task.
     let effect_key = match &properties.effect_key {
@@ -92,7 +96,7 @@ pub(super) fn resolve_task(
         TaskSourceRole::Observe,
         observe_arguments,
         context,
-        stores,
+        store,
         &mut proofs,
     )?;
     let apply_execution = normalize_execution(
@@ -101,7 +105,7 @@ pub(super) fn resolve_task(
         TaskSourceRole::Apply,
         apply_arguments,
         context,
-        stores,
+        store,
         &mut proofs,
     )?;
     let capture = properties.apply.capture.as_ref().map(|fields| {
@@ -140,7 +144,7 @@ pub(super) fn resolve_task(
                 TaskSourceRole::Remove,
                 arguments,
                 context,
-                stores,
+                store,
                 &mut proofs,
             )?),
         },
@@ -157,7 +161,7 @@ fn normalize_execution(
     role: TaskSourceRole,
     arguments: Vec<TaskArgument>,
     context: &ResolverContext,
-    stores: &BTreeMap<StoreId, ResolvedStore>,
+    store: &mut TaskStoreLookup<'_>,
     proofs: &mut Vec<TaskSourceProof>,
 ) -> Result<TaskExecution, ResolverError> {
     let path = if let Some(rest) = declaration.working_directory.strip_prefix("~/") {
@@ -205,14 +209,14 @@ fn normalize_execution(
                 resource_id,
                 &script.script.source,
                 role,
-                stores,
+                store,
                 proofs,
                 &mut role_files,
             )?;
             let mut helpers = Vec::new();
             let mut seen_helpers = BTreeSet::new();
             for helper in &script.script.helpers {
-                let file = pin_file(resource_id, helper, role, stores, proofs, &mut role_files)?;
+                let file = pin_file(resource_id, helper, role, store, proofs, &mut role_files)?;
                 if seen_helpers.insert((file.path.clone(), file.hash.clone())) {
                     helpers.push(file);
                 }
@@ -251,18 +255,13 @@ fn pin_file(
     resource_id: &FullyQualifiedResourceId,
     declaration: &ScriptSource,
     role: TaskSourceRole,
-    stores: &BTreeMap<StoreId, ResolvedStore>,
+    store: &mut TaskStoreLookup<'_>,
     proofs: &mut Vec<TaskSourceProof>,
     role_files: &mut BTreeMap<String, String>,
 ) -> Result<PinnedTaskFile, ResolverError> {
     let store_id = StoreId::parse(declaration.store.clone())
         .map_err(|error| invalid(resource_id, format!("invalid script store ID: {error}")))?;
-    let store = stores
-        .get(&store_id)
-        .ok_or_else(|| ResolverError::MissingStore {
-            resource_id: resource_id.clone(),
-            store_id,
-        })?;
+    let store = store(&store_id, resource_id)?;
     let source_path = SourceRelativePath::parse(&declaration.path).map_err(|_| {
         invalid(
             resource_id,
@@ -270,7 +269,7 @@ fn pin_file(
         )
     })?;
     let path = source_path.components().join("/");
-    let verified = verify_regular_source(&store.root, &source_path).map_err(|source| {
+    let verified = verify_regular_source(&store, &source_path).map_err(|source| {
         ResolverError::SourceVerification {
             resource_id: resource_id.clone(),
             source,
@@ -283,7 +282,7 @@ fn pin_file(
         )
     })?;
     let hash = format!("sha256:{:x}", Sha256::digest(bytes));
-    verify_regular_source(&store.root, &source_path).map_err(|source| {
+    verify_regular_source(&store, &source_path).map_err(|source| {
         ResolverError::SourceVerification {
             resource_id: resource_id.clone(),
             source,

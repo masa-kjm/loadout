@@ -10,7 +10,8 @@ use crate::{
     application::queries::PlanReport,
     cli::{render::action_name, task_observe::ObservationSummary},
     domain::{
-        diagnostic::{Diagnostic, OrderingBlockReason, TaskBlockReason},
+        diagnostic::{Diagnostic, DirectoryCopyBlockReason, OrderingBlockReason, TaskBlockReason},
+        directory_copy::DirectoryCopyTarget,
         ids::FullyQualifiedResourceId,
         plan::{ActionReason, PlannedResourceAction},
     },
@@ -150,6 +151,47 @@ fn sorted_ids(ids: &[FullyQualifiedResourceId]) -> Vec<&str> {
 impl<'a> From<&'a Diagnostic> for PlanDiagnostic<'a> {
     fn from(diagnostic: &'a Diagnostic) -> Self {
         match diagnostic {
+            Diagnostic::DirectoryCopyBlocked {
+                resource_id,
+                target_path,
+                reason,
+            } => {
+                let observation = match reason {
+                    DirectoryCopyBlockReason::MatchingUnmanaged(fingerprint) => {
+                        FileResult::MatchingUnmanagedDirectoryCopy {
+                            content_fingerprint: fingerprint.as_str(),
+                        }
+                    }
+                    DirectoryCopyBlockReason::UnexpectedTarget(actual) => match actual {
+                        DirectoryCopyTarget::Missing => FileResult::Missing,
+                        DirectoryCopyTarget::Complete(fingerprint) => {
+                            FileResult::OtherDirectoryTree {
+                                content_fingerprint: fingerprint.as_str(),
+                            }
+                        }
+                        DirectoryCopyTarget::Unsafe => FileResult::UnsafeTree,
+                        DirectoryCopyTarget::NonDirectory => FileResult::OtherEntry {
+                            entry_kind: "regular_file",
+                        },
+                        DirectoryCopyTarget::Unavailable => FileResult::Unavailable {
+                            reason: "observation_failed",
+                            message: None,
+                        },
+                    },
+                    _ => {
+                        return Self::UnsupportedResourceEffect {
+                            resource_id: resource_id.as_str(),
+                            target_path: ReportPath::new(target_path.as_path()),
+                            effect: "directory_copy",
+                        };
+                    }
+                };
+                Self::UnexpectedTarget {
+                    resource_id: resource_id.as_str(),
+                    target_path: ReportPath::new(target_path.as_path()),
+                    observation,
+                }
+            }
             Diagnostic::TargetCollision {
                 target_path,
                 resource_ids,

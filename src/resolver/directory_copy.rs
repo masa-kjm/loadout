@@ -2,26 +2,29 @@
 
 use super::{
     EnvironmentConfig, FileEffect, FileResolutionMode, ProfileGeneration, ProtectedPaths,
-    ResolvedDesired, ResolvedPath, ResolverContext, ResolverError, bind_resource_inputs,
-    bind_target_below, discover_profiles_for_generation, resolve_file_resource, resolve_home_alias,
+    ResolvedApplyInput, ResolvedPath, ResolverContext, ResolverError, bind_declarations,
+    bind_target_below, build_apply_input, discover_profiles_for_generation, resolve_bound_inputs,
+    resolve_file_resource, resolve_home_alias,
 };
 use crate::domain::desired::ResolvedDesiredError;
 use crate::domain::directory_copy::{DirectoryCopyDefinition, ResolvedDirectoryCopy};
 use crate::domain::hashes::{CanonicalHashError, DesiredHash, desired_hash_v8};
 use crate::domain::ids::FullyQualifiedResourceId;
+use crate::domain::path_claims::ClaimContext;
 use crate::inspection::directory_copy::{TreeObservation, observe_source};
 use crate::inspection::source::PhysicalStoreRoot;
 use std::collections::BTreeMap;
 
 pub(crate) struct DirectoryCopyCandidate {
-    pub(crate) existing: ResolvedDesired,
+    pub(crate) existing: ResolvedApplyInput,
+    pub(crate) claims: ClaimContext,
     pub(crate) directory_copies: Vec<ResolvedDirectoryCopy>,
     pub(crate) store_roots: BTreeMap<FullyQualifiedResourceId, PhysicalStoreRoot>,
 }
 
 impl DirectoryCopyCandidate {
     pub(crate) fn desired_hash(&self) -> Result<DesiredHash, CanonicalHashError> {
-        desired_hash_v8(&self.existing, &self.directory_copies)
+        desired_hash_v8(self.existing.desired(), &self.directory_copies)
     }
 }
 
@@ -30,30 +33,57 @@ pub(crate) fn resolve_candidate(
     environment: &EnvironmentConfig,
     selected_root: Option<&str>,
 ) -> Result<DirectoryCopyCandidate, ResolverError> {
+    resolve(
+        context,
+        environment,
+        selected_root,
+        true,
+        FileResolutionMode::Desired,
+    )
+}
+
+pub(crate) fn resolve_candidate_for_apply(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root: Option<&str>,
+    allow_tasks: bool,
+) -> Result<DirectoryCopyCandidate, ResolverError> {
+    resolve(
+        context,
+        environment,
+        selected_root,
+        allow_tasks,
+        FileResolutionMode::Apply,
+    )
+}
+
+fn resolve(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root: Option<&str>,
+    allow_tasks: bool,
+    mode: FileResolutionMode,
+) -> Result<DirectoryCopyCandidate, ResolverError> {
     let generation = ProfileGeneration::DirectoryCopyCandidate;
-    let profiles = discover_profiles_for_generation(context, environment, true, generation)?;
-    let (root, resources, tasks, orchestration, _, _) =
-        bind_resource_inputs(context, environment, selected_root, profiles, generation)?;
-    let mut targets = BTreeMap::new();
-    for resource in &resources {
-        if let Some(first_resource_id) =
-            targets.insert(&resource.target_path, &resource.resource_id)
-        {
-            return Err(ResolverError::InvalidDesired(
-                ResolvedDesiredError::DuplicateTarget {
-                    target_path: resource.target_path.clone(),
-                    first_resource_id: first_resource_id.clone(),
-                    duplicate_resource_id: resource.resource_id.clone(),
-                },
-            ));
-        }
-    }
+    let profiles = discover_profiles_for_generation(context, environment, allow_tasks, generation)?;
+    let declarations = bind_declarations(
+        context,
+        environment,
+        selected_root,
+        profiles,
+        generation,
+        false,
+    )?;
+    let claims = declarations.claim_context(context)?;
+    validate_target_claims(&claims)?;
+    let (root, resources, tasks, orchestration, checked_instances, exclusions) =
+        resolve_bound_inputs(context, declarations, generation)?;
     let mut existing = Vec::new();
     let mut directory_copies = Vec::new();
     let mut store_roots = BTreeMap::new();
     for resource in resources {
         if resource.effect != FileEffect::DirectoryCopy {
-            existing.push(resolve_file_resource(resource, FileResolutionMode::Desired)?.0);
+            existing.push(resource);
             continue;
         }
         let definition = DirectoryCopyDefinition::new(resource.source_path, resource.target_path)
@@ -73,15 +103,65 @@ pub(crate) fn resolve_candidate(
         });
     }
     directory_copies.sort_by(|left, right| left.resource_id.cmp(&right.resource_id));
-    existing.extend(tasks.into_iter().map(|task| task.resource.into()));
-    let existing = ResolvedDesired::new(root, existing)
-        .map_err(ResolverError::InvalidDesired)?
-        .with_orchestration(orchestration);
+    let mut existing = build_apply_input(
+        root,
+        existing
+            .into_iter()
+            .map(|resource| resolve_file_resource(resource, mode)),
+        tasks,
+        orchestration,
+        checked_instances,
+        exclusions,
+    )?;
+    existing.extend_task_artifact_exclusions(claims.files.iter().map(|file| file.path.clone()));
     Ok(DirectoryCopyCandidate {
         existing,
+        claims,
         directory_copies,
         store_roots,
     })
+}
+
+fn validate_target_claims(claims: &ClaimContext) -> Result<(), ResolverError> {
+    let mut targets = BTreeMap::new();
+    for claim in &claims.files {
+        if let Some(first) = targets.insert(&claim.path, &claim.resource_id) {
+            return Err(ResolverError::InvalidDesired(
+                ResolvedDesiredError::DuplicateTarget {
+                    target_path: claim.path.clone(),
+                    first_resource_id: first.clone(),
+                    duplicate_resource_id: claim.resource_id.clone(),
+                },
+            ));
+        }
+    }
+    for tree in claims.files.iter().filter(|claim| claim.kind.tree()) {
+        if let Some(other) = claims
+            .files
+            .iter()
+            .find(|other| *other != tree && tree.overlaps(other))
+        {
+            return Err(ResolverError::InvalidDesired(
+                ResolvedDesiredError::OverlappingTargets {
+                    first_target: tree.path.clone(),
+                    first_resource_id: tree.resource_id.clone(),
+                    second_target: other.path.clone(),
+                    second_resource_id: other.resource_id.clone(),
+                },
+            ));
+        }
+        if let Some(protected_path) = claims
+            .protected
+            .iter()
+            .find_map(|claim| claim.lexical_overlap(&tree.path))
+        {
+            return Err(ResolverError::TargetOverlapsProtectedPath {
+                target_path: tree.path.clone(),
+                protected_path: protected_path.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn bind_target(

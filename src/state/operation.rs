@@ -1677,7 +1677,7 @@ impl RecordedAction {
         }
     }
 
-    fn touched_target_paths(&self) -> Vec<&ResolvedPath> {
+    pub(crate) fn touched_target_paths(&self) -> Vec<&ResolvedPath> {
         match &self.facts {
             ActionFacts::DirectoryLink {
                 old_effect: Some(old),
@@ -3570,7 +3570,10 @@ pub(super) fn role_for_kind(kind: ActionKind) -> Option<ActionRole> {
         ActionKind::Noop
         | ActionKind::RunTask
         | ActionKind::RemoveTask
-        | ActionKind::ReleaseTask => return None,
+        | ActionKind::ReleaseTask
+        | ActionKind::CreateDirectoryCopy
+        | ActionKind::ReplaceDirectoryCopy
+        | ActionKind::RemoveDirectoryCopy => return None,
     })
 }
 

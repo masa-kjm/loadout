@@ -254,6 +254,12 @@ pub(crate) enum QueryError {
     ConfigField(String),
 }
 
+impl From<ResolverError> for QueryError {
+    fn from(error: ResolverError) -> Self {
+        Self::Resolution(error)
+    }
+}
+
 /// Converts validated persisted task effects into the planner's historical facts.
 #[allow(dead_code)]
 pub(crate) fn planner_known_tasks(
@@ -338,6 +344,22 @@ pub(crate) struct PreparedTaskApply {
     pub(crate) required: Vec<TaskObserveRequest>,
 }
 
+pub(super) fn resolve_recovery_declarations(
+    request: &DeclarationRequest,
+    generation: crate::declaration::profile::ProfileGeneration,
+    allow_tasks: bool,
+) -> Result<resolver::claims::RecoveryDeclarations, QueryError> {
+    let environment = load_environment(&request.context)?;
+    resolver::claims::resolve_recovery_declarations(
+        &request.context,
+        &environment,
+        request.root.as_deref(),
+        generation,
+        allow_tasks,
+    )
+    .map_err(QueryError::Resolution)
+}
+
 pub(crate) fn prepare_task_apply(
     request: &DeclarationRequest,
     state: &TaskStateDocument,
@@ -359,6 +381,15 @@ pub(crate) fn prepare_task_apply(
             });
         }
     }
+    let required = task_apply_observe_requests(request, state, resolved.desired())?;
+    Ok(PreparedTaskApply { resolved, required })
+}
+
+pub(super) fn task_apply_observe_requests(
+    request: &DeclarationRequest,
+    state: &TaskStateDocument,
+    desired: &ResolvedDesired,
+) -> Result<Vec<TaskObserveRequest>, QueryError> {
     let environment_config = request
         .context
         .environment_config_path()
@@ -367,14 +398,13 @@ pub(crate) fn prepare_task_apply(
         .ok_or(QueryError::TaskState(TaskDocumentError::Invalid(
             "task environment configuration path is not UTF-8",
         )))?;
-    let required = collect_task_observes(
-        Some(resolved.desired()),
+    collect_task_observes(
+        Some(desired),
         state,
         environment_config,
         TaskObserveScope::Apply,
     )
-    .map_err(QueryError::TaskRequest)?;
-    Ok(PreparedTaskApply { resolved, required })
+    .map_err(QueryError::TaskRequest)
 }
 
 /// Plans with task and file observations from one validated state snapshot.
@@ -521,7 +551,7 @@ fn observe_desired_task(
     task_inspection::observe(task.observe(), true, Some(&root))
 }
 
-fn observe_task_actual(
+pub(super) fn observe_task_actual(
     desired: &ResolvedDesired,
     state: &TaskStateDocument,
     resolved: &ResolvedApplyInput,
@@ -617,7 +647,7 @@ fn observe_task_actual(
     Ok(actual)
 }
 
-fn load_environment(context: &ResolverContext) -> Result<EnvironmentConfig, QueryError> {
+pub(super) fn load_environment(context: &ResolverContext) -> Result<EnvironmentConfig, QueryError> {
     #[cfg(test)]
     crate::test_support::assert_desired_dependencies_allowed();
     let yaml =

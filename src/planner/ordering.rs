@@ -34,6 +34,7 @@ impl ActionPhase {
             ActionKind::Noop => Self::Noop,
             ActionKind::CreateLink
             | ActionKind::CreateCopy
+            | ActionKind::CreateDirectoryCopy
             | ActionKind::CreateDirectoryLink
             | ActionKind::RunTask => Self::Create,
             ActionKind::ReplaceLink
@@ -42,12 +43,13 @@ impl ActionPhase {
             | ActionKind::ReplaceCopy
             | ActionKind::ReplaceEffect
             | ActionKind::RelocateCopy => Self::ReplaceOrRelocate,
-            ActionKind::ReplaceDirectoryLink | ActionKind::RelocateDirectoryLink => {
-                Self::ReplaceOrRelocate
-            }
+            ActionKind::ReplaceDirectoryLink
+            | ActionKind::RelocateDirectoryLink
+            | ActionKind::ReplaceDirectoryCopy => Self::ReplaceOrRelocate,
             ActionKind::RemoveLink
             | ActionKind::ForgetMissing
             | ActionKind::RemoveCopy
+            | ActionKind::RemoveDirectoryCopy
             | ActionKind::RemoveDirectoryLink
             | ActionKind::RemoveTask
             | ActionKind::ReleaseTask => Self::RemoveOrForget,

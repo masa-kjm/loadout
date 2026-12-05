@@ -33,6 +33,8 @@ use crate::inspection::source::{
 };
 
 #[allow(dead_code)]
+pub(crate) mod claims;
+#[allow(dead_code)]
 pub(crate) mod directory_copy;
 mod task;
 use task::ResolvedTaskInput;
@@ -86,6 +88,13 @@ impl ResolvedApplyInput {
                     .iter()
                     .filter_map(|resource| resource.target_path().map(ResolvedPath::as_path)),
             )
+    }
+
+    pub(crate) fn extend_task_artifact_exclusions(
+        &mut self,
+        paths: impl IntoIterator<Item = ResolvedPath>,
+    ) {
+        self.task_artifact_exclusions.extend(paths);
     }
 
     fn into_desired(self) -> ResolvedDesired {
@@ -379,6 +388,7 @@ pub(crate) fn validate_migration_inventory(
             Ok((
                 id.clone(),
                 DiscoveredProfile {
+                    declared_path: path.clone(),
                     declaration: declaration.clone(),
                     file_path: ResolvedPath::new(path.clone())
                         .map_err(ResolverError::InvalidPath)?,
@@ -537,7 +547,15 @@ pub(crate) fn validate_migration_inventory(
                             resource.properties(),
                             instance,
                             context,
-                            stores,
+                            &mut |id, resource_id| {
+                                stores
+                                    .get(id)
+                                    .map(|store| store.root.clone())
+                                    .ok_or_else(|| ResolverError::MissingStore {
+                                        resource_id: resource_id.clone(),
+                                        store_id: id.clone(),
+                                    })
+                            },
                         )?;
                     }
                 }
@@ -687,12 +705,34 @@ fn resolve_for_apply_impl(
         checked_instances,
         task_artifact_exclusions,
     ) = resolve_resource_inputs(context, environment, selected_root_profile, allow_tasks)?;
+    build_apply_input(
+        root_profile,
+        resources
+            .into_iter()
+            .map(|resource| resolve_file_resource(resource, FileResolutionMode::Apply)),
+        tasks,
+        orchestration,
+        checked_instances,
+        task_artifact_exclusions,
+    )
+}
+
+fn build_apply_input(
+    root_profile: ProfileId,
+    resources: impl IntoIterator<
+        Item = Result<(ResolvedResource, Option<FileSourceProof>), ResolverError>,
+    >,
+    tasks: Vec<ResolvedTaskInput>,
+    orchestration: ResolvedOrchestration,
+    checked_instances: Vec<String>,
+    task_artifact_exclusions: Vec<ResolvedPath>,
+) -> Result<ResolvedApplyInput, ResolverError> {
     let mut resolved_resources = Vec::new();
     let mut verified_sources = BTreeMap::new();
     let mut verified_directory_sources = BTreeMap::new();
     let mut verified_task_sources = BTreeMap::new();
     for resource in resources {
-        let (resolved, proof) = resolve_file_resource(resource, FileResolutionMode::Apply)?;
+        let (resolved, proof) = resource?;
         match proof {
             Some(FileSourceProof::Regular(source)) => {
                 verified_sources.insert(resolved.resource_id().clone(), source);
@@ -730,8 +770,8 @@ pub(crate) fn resolve_with_tasks(
     resolve_for_apply_impl(context, environment, selected_root_profile, true)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum FileEffect {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FileEffect {
     Link,
     Copy,
     DirectoryLink,
@@ -747,6 +787,7 @@ struct BoundFileResource {
     source_components: SourceRelativePath,
 }
 
+#[derive(Clone, Copy)]
 enum FileResolutionMode {
     Desired,
     Apply,
@@ -863,6 +904,158 @@ fn bind_resource_inputs(
     profiles: BTreeMap<ProfileId, DiscoveredProfile>,
     generation: ProfileGeneration,
 ) -> Result<ResolvedResourceInputs, ResolverError> {
+    let declarations = bind_declarations(
+        context,
+        environment,
+        selected_root_profile,
+        profiles,
+        generation,
+        false,
+    )?;
+    resolve_bound_inputs(context, declarations, generation)
+}
+
+fn resolve_bound_inputs(
+    context: &ResolverContext,
+    declarations: DeclarationInputs,
+    generation: ProfileGeneration,
+) -> Result<ResolvedResourceInputs, ResolverError> {
+    let DeclarationInputs {
+        root_profile,
+        resources,
+        tasks,
+        checked_instances,
+        orchestration,
+        stores,
+        protected_paths,
+        ..
+    } = declarations;
+    // Existing file effects and Task artifacts keep exclusions against every configured store.
+    let verify_store_inventory = generation == ProfileGeneration::Current
+        || !tasks.is_empty()
+        || resources
+            .iter()
+            .any(|resource| resource.effect != FileEffect::DirectoryCopy);
+    let referenced = resources
+        .iter()
+        .map(|resource| &resource.store_id)
+        .collect::<BTreeSet<_>>();
+    let physical_stores = stores
+        .iter()
+        .filter(|(id, _)| verify_store_inventory || referenced.contains(id))
+        .map(|(id, path)| {
+            let store = verify_bound_store(id, path)?;
+            Ok((id.clone(), store))
+        })
+        .collect::<Result<BTreeMap<_, _>, ResolverError>>()?;
+    let resources = resources
+        .into_iter()
+        .map(|resource| {
+            let FileDeclarationInput {
+                resource_id,
+                effect,
+                target_path,
+                store_id,
+                source_components,
+            } = resource;
+            protected_paths.ensure_target_allowed(&target_path, &physical_stores)?;
+            let store = &physical_stores[&store_id];
+            let source_path = bind_source_path(&store.root, &source_components)?;
+            if source_path == target_path {
+                return Err(ResolverError::InvalidResolvedFileLink(
+                    ResolvedFileLinkError::SourceEqualsTarget,
+                ));
+            }
+            Ok(BoundFileResource {
+                resource_id,
+                effect,
+                source_path,
+                target_path,
+                store_root: store.root.clone(),
+                source_components,
+            })
+        })
+        .collect::<Result<Vec<_>, ResolverError>>()?;
+    let task_resources = resolve_bound_tasks(context, tasks, |id, resource_id| {
+        physical_stores
+            .get(id)
+            .map(|store| store.root.clone())
+            .ok_or_else(|| ResolverError::MissingStore {
+                resource_id: resource_id.clone(),
+                store_id: id.clone(),
+            })
+    })?;
+    let task_artifact_exclusions = physical_stores
+        .values()
+        .map(|store| store.root.as_path().clone())
+        .chain(std::iter::once(context.state_directory.clone()))
+        .chain(
+            context
+                .runtime_config_path
+                .as_path()
+                .parent()
+                .and_then(|parent| ResolvedPath::new(parent).ok()),
+        )
+        .collect();
+    Ok((
+        root_profile,
+        resources,
+        task_resources,
+        orchestration,
+        checked_instances,
+        task_artifact_exclusions,
+    ))
+}
+
+struct FileDeclarationInput {
+    resource_id: FullyQualifiedResourceId,
+    effect: FileEffect,
+    target_path: ResolvedPath,
+    store_id: StoreId,
+    source_components: SourceRelativePath,
+}
+
+type BoundTaskDeclaration = (
+    FullyQualifiedResourceId,
+    ResolvedInstance,
+    crate::declaration::task::TaskProperties,
+);
+
+struct DeclarationInputs {
+    root_profile: ProfileId,
+    resources: Vec<FileDeclarationInput>,
+    tasks: Vec<BoundTaskDeclaration>,
+    orchestration: ResolvedOrchestration,
+    checked_instances: Vec<String>,
+    stores: BTreeMap<StoreId, PathBuf>,
+    protected_paths: ProtectedPaths,
+    declared_profiles: Vec<PathBuf>,
+}
+
+fn resolve_bound_tasks(
+    context: &ResolverContext,
+    tasks: Vec<BoundTaskDeclaration>,
+    mut store: impl FnMut(
+        &StoreId,
+        &FullyQualifiedResourceId,
+    ) -> Result<PhysicalStoreRoot, ResolverError>,
+) -> Result<Vec<ResolvedTaskInput>, ResolverError> {
+    tasks
+        .into_iter()
+        .map(|(id, instance, properties)| {
+            task::resolve_task(id, &properties, &instance, context, &mut store)
+        })
+        .collect()
+}
+
+fn bind_declarations(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root_profile: Option<&str>,
+    profiles: BTreeMap<ProfileId, DiscoveredProfile>,
+    generation: ProfileGeneration,
+    recovery: bool,
+) -> Result<DeclarationInputs, ResolverError> {
     let root_profile = select_root_profile(environment, selected_root_profile, &profiles)?;
     let composed_profiles = compose_instances(&root_profile, &profiles)?;
     let checked_instances = composed_profiles
@@ -870,15 +1063,15 @@ fn bind_resource_inputs(
         .map(|instance| instance.name.to_string())
         .collect();
     let orchestration = resolve_orchestration(&composed_profiles, &profiles)?;
-    let stores = resolve_stores(context, environment)?;
+    let stores = bind_store_paths(context, environment)?;
     let profile_paths = profiles
         .values()
         .map(|profile| profile.file_path.clone())
         .collect::<Vec<_>>();
-    let protected_paths = ProtectedPaths::new(context, profile_paths)?;
+    let protected_paths = ProtectedPaths::bind(context, profile_paths, recovery)?;
 
     let mut resources = Vec::new();
-    let mut task_resources = Vec::new();
+    let mut tasks = Vec::new();
     for instance in composed_profiles {
         let profile = profiles
             .get(&instance.definition)
@@ -943,12 +1136,12 @@ fn bind_resource_inputs(
                     source,
                 }
             })?;
-            let store = stores
-                .get(&store_id)
-                .ok_or_else(|| ResolverError::MissingStore {
-                    resource_id: resource_id.clone(),
+            if !stores.contains_key(&store_id) {
+                return Err(ResolverError::MissingStore {
+                    resource_id,
                     store_id,
-                })?;
+                });
+            }
             let source_components = parse_source_path(&resolve_string(
                 properties.source().path(),
                 &instance,
@@ -967,19 +1160,11 @@ fn bind_resource_inputs(
                 }
                 _ => bind_target_path(&raw_target, context)?,
             };
-            protected_paths.ensure_target_allowed(&target_path, &stores)?;
-            let source_path = bind_source_path(&store.root, &source_components)?;
-            if source_path == target_path {
-                return Err(ResolverError::InvalidResolvedFileLink(
-                    ResolvedFileLinkError::SourceEqualsTarget,
-                ));
-            }
-            resources.push(BoundFileResource {
+            resources.push(FileDeclarationInput {
                 resource_id,
                 effect,
-                source_path,
                 target_path,
-                store_root: store.root.clone(),
+                store_id,
                 source_components,
             });
         }
@@ -992,39 +1177,27 @@ fn bind_resource_inputs(
                 }
             })?;
             let resource_id = FullyQualifiedResourceId::in_instance(&instance.name, &local);
-            task_resources.push(task::resolve_task(
-                resource_id,
-                resource.properties(),
-                &instance,
-                context,
-                &stores,
-            )?);
+            tasks.push((resource_id, instance.clone(), resource.properties().clone()));
         }
     }
-    let task_artifact_exclusions = stores
-        .values()
-        .map(|store| store.root.as_path().clone())
-        .chain(std::iter::once(context.state_directory.clone()))
-        .chain(
-            context
-                .runtime_config_path
-                .as_path()
-                .parent()
-                .and_then(|parent| ResolvedPath::new(parent).ok()),
-        )
-        .collect();
-    Ok((
+    Ok(DeclarationInputs {
         root_profile,
         resources,
-        task_resources,
+        tasks,
         orchestration,
         checked_instances,
-        task_artifact_exclusions,
-    ))
+        stores,
+        protected_paths,
+        declared_profiles: profiles
+            .values()
+            .map(|profile| profile.declared_path.clone())
+            .collect(),
+    })
 }
 
 #[derive(Debug)]
 struct DiscoveredProfile {
+    declared_path: PathBuf,
     declaration: ProfileDeclaration,
     file_path: ResolvedPath,
 }
@@ -1150,9 +1323,11 @@ fn discover_profiles_for_generation(
                     }
                 })?;
             }
+            let declared_path = discovery_path.join(entry.file_name());
             let file_path = ResolvedPath::from_platform_canonicalized(profile_path)
                 .map_err(ResolverError::InvalidPath)?;
             candidates.entry(id).or_default().push(DiscoveredProfile {
+                declared_path,
                 declaration,
                 file_path,
             });
@@ -1910,6 +2085,27 @@ fn resolve_stores(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
 ) -> Result<BTreeMap<StoreId, ResolvedStore>, ResolverError> {
+    bind_store_paths(context, environment)?
+        .into_iter()
+        .map(|(id, path)| {
+            let store = verify_bound_store(&id, &path)?;
+            Ok((id, store))
+        })
+        .collect()
+}
+
+fn verify_bound_store(id: &StoreId, path: &Path) -> Result<ResolvedStore, ResolverError> {
+    let root = resolve_store_root(path).map_err(|source| ResolverError::StoreVerification {
+        store_id: id.clone(),
+        source,
+    })?;
+    Ok(ResolvedStore { root })
+}
+
+fn bind_store_paths(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+) -> Result<BTreeMap<StoreId, PathBuf>, ResolverError> {
     let config_directory = context
         .environment_config_path
         .as_ref()
@@ -1926,13 +2122,7 @@ fn resolve_stores(
             }
         })?;
         let declared_root = bind_configuration_path(store.path(), config_directory, context)?;
-        let root = resolve_store_root(&declared_root).map_err(|source| {
-            ResolverError::StoreVerification {
-                store_id: store_id.clone(),
-                source,
-            }
-        })?;
-        stores.insert(store_id, ResolvedStore { root });
+        stores.insert(store_id, declared_root);
     }
 
     Ok(stores)
@@ -2027,6 +2217,7 @@ fn bind_target_below(raw_target: &str, home: &ResolvedPath) -> Result<ResolvedPa
 struct ProtectedPaths {
     declared_home: ResolvedPath,
     canonical_home: ResolvedPath,
+    home_bound: bool,
     runtime_config_path: ResolvedPath,
     environment_config_path: ResolvedPath,
     runtime_config_directory: ResolvedPath,
@@ -2039,7 +2230,19 @@ impl ProtectedPaths {
         context: &ResolverContext,
         profile_paths: Vec<ResolvedPath>,
     ) -> Result<Self, ResolverError> {
-        let canonical_home = canonical_home_directory(&context.home_directory)?;
+        Self::bind(context, profile_paths, false)
+    }
+
+    fn bind(
+        context: &ResolverContext,
+        profile_paths: Vec<ResolvedPath>,
+        recovery: bool,
+    ) -> Result<Self, ResolverError> {
+        let (canonical_home, home_bound) = match canonical_home_directory(&context.home_directory) {
+            Ok(home) => (home, true),
+            Err(_) if recovery => (context.home_directory.clone(), false),
+            Err(error) => return Err(error),
+        };
         let runtime_config_path = resolve_home_alias(
             &context.home_directory,
             &canonical_home,
@@ -2068,6 +2271,7 @@ impl ProtectedPaths {
         Ok(Self {
             declared_home: context.home_directory.clone(),
             canonical_home,
+            home_bound,
             runtime_config_path,
             environment_config_path,
             runtime_config_directory,
@@ -2163,7 +2367,7 @@ fn canonical_home_directory(home_directory: &ResolvedPath) -> Result<ResolvedPat
     ResolvedPath::from_platform_canonicalized(canonical_home).map_err(ResolverError::InvalidPath)
 }
 
-fn resolve_home_alias(
+pub(crate) fn resolve_home_alias(
     declared_home: &ResolvedPath,
     canonical_home: &ResolvedPath,
     path: &ResolvedPath,
@@ -2321,6 +2525,10 @@ pub(crate) enum ResolverError {
     ProtectedTarget {
         target_path: ResolvedPath,
         protected_by: &'static str,
+    },
+    TargetOverlapsProtectedPath {
+        target_path: ResolvedPath,
+        protected_path: ResolvedPath,
     },
     UnsupportedFileOperation {
         resource_id: FullyQualifiedResourceId,
@@ -2554,6 +2762,13 @@ impl fmt::Display for ResolverError {
                 formatter,
                 "target {target_path} is protected {protected_by}"
             ),
+            Self::TargetOverlapsProtectedPath {
+                target_path,
+                protected_path,
+            } => write!(
+                formatter,
+                "Directory Copy Target {target_path} overlaps protected path {protected_path}"
+            ),
             Self::UnsupportedFileOperation {
                 resource_id,
                 operation,
@@ -2628,6 +2843,7 @@ impl std::error::Error for ResolverError {
             | Self::InvalidTargetPath { .. }
             | Self::TargetOutsideHome { .. }
             | Self::ProtectedTarget { .. }
+            | Self::TargetOverlapsProtectedPath { .. }
             | Self::UnsupportedFileOperation { .. } => None,
         }
     }
@@ -2887,6 +3103,7 @@ mod tests {
                 (
                     id,
                     DiscoveredProfile {
+                        declared_path: std::env::temp_dir().join(format!("{name}.yaml")),
                         declaration,
                         file_path: ResolvedPath::new(
                             std::env::temp_dir().join(format!("{name}.yaml")),
@@ -3698,13 +3915,14 @@ resource_dependencies: [{ before: before, after: nested/config }]
         assert_eq!(copy.source_tree.entries().len(), 3);
         assert_eq!(candidate.store_roots.len(), 1);
         assert_ne!(
-            candidate.existing.orchestration(),
+            candidate.existing.desired().orchestration(),
             &ResolvedOrchestration::default()
         );
         let definition =
             crate::domain::hashes::directory_copy_definition_hash(&copy.definition).unwrap();
         let desired = candidate.desired_hash().unwrap();
-        let existing_definition = crate::domain::hashes::desired_hash(&candidate.existing).unwrap();
+        let existing_definition =
+            crate::domain::hashes::desired_hash(candidate.existing.desired()).unwrap();
 
         workspace.write("store/tree/settings", "different");
         workspace.write(
@@ -3721,8 +3939,8 @@ resource_dependencies: [{ before: before, after: nested/config }]
             new.source_tree.fingerprint()
         );
         assert_ne!(
-            candidate.existing.orchestration(),
-            modified.existing.orchestration()
+            candidate.existing.desired().orchestration(),
+            modified.existing.desired().orchestration()
         );
         assert_eq!(
             crate::domain::hashes::directory_copy_definition_hash(&new.definition).unwrap(),
@@ -3730,7 +3948,7 @@ resource_dependencies: [{ before: before, after: nested/config }]
         );
         assert_eq!(modified.desired_hash().unwrap(), desired);
         assert_eq!(
-            crate::domain::hashes::desired_hash(&modified.existing).unwrap(),
+            crate::domain::hashes::desired_hash(modified.existing.desired()).unwrap(),
             existing_definition
         );
 
@@ -3750,6 +3968,118 @@ resource_dependencies: [{ before: before, after: nested/config }]
         assert!(matches!(
             directory_copy::resolve_candidate(&context, &environment, None),
             Err(ResolverError::InvalidDirectoryCopyDefinition(_) | ResolverError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn directory_copy_candidate_rejects_missing_target_overlap_before_source_resolution() {
+        let workspace = TestWorkspace::new();
+        let context = workspace.context();
+        let environment = environment(Some("base"), &["../profiles"], "../missing-store");
+        let profile = |tree: &str, file: &str| {
+            format!(
+                r#"
+schema_version: 8
+id: base
+resources:
+  file:
+    type: file
+    properties: {{ kind: file, operation: link, source: {{ store: dotfiles, path: file }}, target: {file} }}
+  tree:
+    type: file
+    properties: {{ kind: directory, operation: copy, source: {{ store: dotfiles, path: tree }}, target: {tree} }}
+"#
+            )
+        };
+
+        let _forbid_target = crate::test_support::forbid_target_inspection();
+        for (tree, file) in [
+            ("~/target", "~/target/child"),
+            ("~/target/child", "~/target"),
+        ] {
+            workspace.write("profiles/base.yaml", &profile(tree, file));
+            let result = directory_copy::resolve_candidate(&context, &environment, None);
+            assert!(matches!(
+                result,
+                Err(ResolverError::InvalidDesired(ResolvedDesiredError::OverlappingTargets {
+                    first_resource_id, second_resource_id, ..
+                })) if first_resource_id.as_str() == "base/tree" && second_resource_id.as_str() == "base/file"
+            ));
+        }
+        workspace.write("profiles/base.yaml", &profile("~/target", "~/target"));
+        assert!(matches!(
+            directory_copy::resolve_candidate(&context, &environment, None),
+            Err(ResolverError::InvalidDesired(
+                ResolvedDesiredError::DuplicateTarget { .. }
+            ))
+        ));
+        workspace.write("profiles/base.yaml", &profile("~/target", "~/target-other"));
+        assert!(matches!(
+            directory_copy::resolve_candidate(&context, &environment, None),
+            Err(ResolverError::StoreVerification { .. })
+        ));
+    }
+
+    #[test]
+    fn directory_copy_candidate_rejects_lexical_overlap_with_protected_paths() {
+        let workspace = TestWorkspace::new();
+        workspace.write(
+            "home/profile-area/profiles/unselected.yaml",
+            "schema_version: 8\nid: unselected\nresources: {}\n",
+        );
+        let context = ResolverContext::new(
+            workspace.path("home"),
+            workspace.path("home/runtime-area/runtime/loadout.yaml"),
+            workspace.path("home/config-area/config.yaml"),
+            workspace.path("home/target/state"),
+        )
+        .unwrap();
+        let home = canonical_home_directory(&context.home_directory).unwrap();
+        let environment = environment(
+            Some("base"),
+            &["~/profiles", "~/profile-area/profiles"],
+            "~/store-area/store",
+        );
+        let write_profile = |target| {
+            workspace.write("home/profiles/base.yaml", &format!(
+            r#"
+schema_version: 8
+id: base
+resources:
+  tree:
+    type: file
+    properties: {{ kind: directory, operation: copy, source: {{ store: dotfiles, path: tree }}, target: {target} }}
+"#
+        ))
+        };
+
+        let _forbid_target = crate::test_support::forbid_target_inspection();
+        for (target, protected) in [
+            ("target", "target/state"),
+            ("target/state", "target/state"),
+            ("target/state/child", "target/state"),
+            ("runtime-area", "runtime-area/runtime"),
+            ("config-area", "config-area/config.yaml"),
+            ("config-area/config.yaml", "config-area/config.yaml"),
+            ("profile-area", "profile-area/profiles/unselected.yaml"),
+            ("store-area", "store-area/store"),
+        ] {
+            write_profile(format!("~/{target}"));
+            assert!(
+                matches!(
+                    directory_copy::resolve_candidate(&context, &environment, None),
+                    Err(ResolverError::TargetOverlapsProtectedPath { target_path, protected_path })
+                        if target_path.as_path() == home.as_path().join(target)
+                            && protected_path.as_path() == home.as_path().join(protected)
+                ),
+                "expected {target} to overlap {protected}"
+            );
+        }
+
+        write_profile("~/target-other".to_owned());
+        assert!(matches!(
+            directory_copy::resolve_candidate(&context, &environment, None),
+            Err(ResolverError::StoreVerification { .. })
         ));
     }
 

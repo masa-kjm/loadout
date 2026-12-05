@@ -42,3 +42,6 @@ pub(crate) mod task;
 // Directory Copy is wired through the private schema-8 candidate until lifecycle cutover.
 #[allow(dead_code)]
 pub(crate) mod directory_copy;
+
+#[allow(dead_code)]
+pub(crate) mod path_claims;

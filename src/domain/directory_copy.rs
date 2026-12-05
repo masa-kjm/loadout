@@ -84,6 +84,16 @@ pub(crate) enum DirectoryCopyPredicate {
     },
 }
 
+/// The planner sees a complete digest or a typed obstruction without filesystem handles.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DirectoryCopyTarget {
+    Missing,
+    Complete(TreeFingerprint),
+    NonDirectory,
+    Unsafe,
+    Unavailable,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DirectoryCopyTemporary {
     pub(crate) path: ResolvedPath,

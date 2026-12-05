@@ -127,6 +127,9 @@ pub(super) fn action_name(kind: ActionKind) -> &'static str {
         ActionKind::RunTask => "run_task",
         ActionKind::RemoveTask => "remove_task",
         ActionKind::ReleaseTask => "release_task",
+        ActionKind::CreateDirectoryCopy => "create_directory_copy",
+        ActionKind::ReplaceDirectoryCopy => "replace_directory_copy",
+        ActionKind::RemoveDirectoryCopy => "remove_directory_copy",
         ActionKind::Noop => "noop",
     }
 }
@@ -653,6 +656,17 @@ pub(super) fn planned(
                 resource_id,
                 reason,
             } => writeln!(err, "blocked: {resource_id}: {reason:?}")?,
+            Diagnostic::DirectoryCopyBlocked {
+                resource_id,
+                target_path,
+                reason,
+            } => {
+                writeln!(
+                    err,
+                    "blocked Directory Copy {resource_id} at {}: {reason:?}",
+                    target_path.as_path().display()
+                )?;
+            }
             Diagnostic::TargetCollision {
                 target_path,
                 resource_ids,

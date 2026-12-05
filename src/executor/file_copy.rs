@@ -63,7 +63,8 @@ impl FileCopyExecutor {
             },
             PlannedResourceAction::FileLink(_)
             | PlannedResourceAction::DirectoryLink(_)
-            | PlannedResourceAction::Task(_) => {
+            | PlannedResourceAction::Task(_)
+            | PlannedResourceAction::DirectoryCopy(_) => {
                 return Err(CopyPreflightError::WrongAction);
             }
         };
@@ -156,7 +157,8 @@ impl FileCopyExecutor {
             PlannedResourceAction::ReplaceEffect(_) => self.ensure_copy_mutation_capability(action),
             PlannedResourceAction::FileLink(_)
             | PlannedResourceAction::DirectoryLink(_)
-            | PlannedResourceAction::Task(_) => Err(CopyPreflightError::WrongAction),
+            | PlannedResourceAction::Task(_)
+            | PlannedResourceAction::DirectoryCopy(_) => Err(CopyPreflightError::WrongAction),
         }
     }
 
@@ -213,7 +215,8 @@ impl FileCopyExecutor {
             PlannedResourceAction::ReplaceEffect(action) => action.final_effect().target_path(),
             PlannedResourceAction::FileLink(_)
             | PlannedResourceAction::DirectoryLink(_)
-            | PlannedResourceAction::Task(_) => None,
+            | PlannedResourceAction::Task(_)
+            | PlannedResourceAction::DirectoryCopy(_) => None,
         }
         .ok_or(CopyPreflightError::WrongAction)?;
         ensure_file_copy_publication_supported(

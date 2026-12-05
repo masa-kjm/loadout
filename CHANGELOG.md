@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.10.4
+
+- Fixed Windows PowerShell execution for bundled task scripts by using a verified ordinary drive path when available. This lets PowerShell run local scripts whose extended drive paths it would otherwise treat as remote.
+- Simplified task output in `plan` and `apply --dry-run`, placed verbose phase and dependency details below the corresponding task action, and preserved observation diagnostics on stderr when planning fails.
+
 ## v0.10.3
 
 - Fixed bundled task scripts on Windows so Loadout can run PowerShell observations and execute apply and remove commands.

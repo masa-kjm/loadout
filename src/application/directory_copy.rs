@@ -10,13 +10,17 @@ use crate::domain::directory_copy::{
 use crate::domain::directory_link::ActualDirectoryLinkState;
 use crate::domain::known::KnownState;
 use crate::domain::path_claims::{ClaimContext, FileClaim, FileClaimKind};
-use crate::domain::plan::{ActionKind, Plan, PlannedResourceAction};
+use crate::domain::plan::{ActionKind, Plan, PlannedDirectoryCopyAction, PlannedResourceAction};
 use crate::domain::task::{KnownTask, TaskActualState};
 use crate::inspection::directory_copy::{TreeObservation, observe_target};
 use crate::inspection::path_claims::{ClaimIssue, ClaimIssueKind};
 use crate::resolver::ResolverError;
 use crate::resolver::directory_copy::DirectoryCopyCandidate;
+use crate::state::directory_copy::{DirectoryCopyRecordError, PersistedDirectoryCopyAction};
 use crate::state::operation::RecordedAction;
+use crate::state::repository::{StateRepositoryError, build_file_records_for_task};
+use crate::state::task_document::{TaskDocumentError, TaskOperationDocument};
+use crate::state::task_record::TaskActionRecord;
 
 pub(super) struct RecordedTreePaths<'a> {
     pub(super) action: &'a DirectoryCopyAction,
@@ -295,6 +299,9 @@ pub(super) enum TemporaryReservationError {
     BlockedPlan,
     Claim(ClaimIssue),
     Resolution(ResolverError),
+    TreeRecord(DirectoryCopyRecordError),
+    Operation(TaskDocumentError),
+    Repository(StateRepositoryError),
 }
 
 impl From<ResolverError> for TemporaryReservationError {
@@ -310,10 +317,80 @@ impl From<ClaimIssue> for TemporaryReservationError {
 }
 
 impl CandidatePlan {
-    /// Freezes exact action-local names before a schema-8 operation may be recorded.
-    pub(super) fn with_reserved_temporaries(
+    /// Seals the operation and its physical preflight inventory using the same recorded paths.
+    pub(super) fn prepare_operation(
         self,
-        legacy_records: &[RecordedAction],
+        id: String,
+        desired_hash: String,
+        known_files: &KnownState,
+        tasks: BTreeMap<String, TaskActionRecord>,
+        mut temporaries: BTreeMap<String, DirectoryCopyTemporary>,
+    ) -> Result<(TaskOperationDocument, ClaimContext), TemporaryReservationError> {
+        if !self.plan.is_executable() {
+            return Err(TemporaryReservationError::BlockedPlan);
+        }
+        let graph = self
+            .plan
+            .graph()
+            .ok_or(TemporaryReservationError::BlockedPlan)?
+            .clone();
+        let mut records = BTreeMap::new();
+        let mut claims = Vec::new();
+        let mut file_actions = Vec::new();
+        for planned in self.plan.resource_actions() {
+            if planned.kind() == ActionKind::Noop
+                || matches!(planned, PlannedResourceAction::Task(_))
+            {
+                continue;
+            }
+            let node = graph
+                .actions
+                .iter()
+                .find(|node| &node.resource_id == planned.resource_id())
+                .ok_or(TemporaryReservationError::BlockedPlan)?;
+            let PlannedResourceAction::DirectoryCopy(tree) = planned else {
+                file_actions.push((node.id.clone(), planned.clone()));
+                continue;
+            };
+            let PlannedDirectoryCopyAction::Mutation(action) = tree.as_ref() else {
+                return Err(TemporaryReservationError::BlockedPlan);
+            };
+            let temporary = temporaries.remove(&node.id);
+            let wire = PersistedDirectoryCopyAction::new(action, temporary.as_ref())
+                .map_err(TemporaryReservationError::TreeRecord)?;
+            let recorded = wire
+                .decode()
+                .map_err(TemporaryReservationError::TreeRecord)?;
+            if let Some(temporary) = recorded.temporary() {
+                claims.push(FileClaim {
+                    resource_id: recorded.resource_id().clone(),
+                    path: temporary.path.clone(),
+                    kind: FileClaimKind::TreeTemporary,
+                });
+            }
+            records.insert(node.id.clone(), wire);
+        }
+        if !temporaries.is_empty() {
+            return Err(TemporaryReservationError::BlockedPlan);
+        }
+        let files = build_file_records_for_task(known_files, &file_actions)
+            .map_err(TemporaryReservationError::Repository)?;
+        let claims = self.with_reserved_temporaries(files.values(), claims)?;
+        let operation = TaskOperationDocument::new_directory_copy(
+            id,
+            desired_hash,
+            records,
+            tasks,
+            files,
+            &graph,
+        )
+        .map_err(TemporaryReservationError::Operation)?;
+        Ok((operation, claims))
+    }
+
+    fn with_reserved_temporaries<'a>(
+        self,
+        legacy_records: impl IntoIterator<Item = &'a RecordedAction>,
         tree_temporaries: impl IntoIterator<Item = FileClaim>,
     ) -> Result<ClaimContext, TemporaryReservationError> {
         use std::collections::BTreeSet;
@@ -353,14 +430,15 @@ impl CandidatePlan {
         }
 
         let mut tree_reservations = BTreeSet::new();
-        for mut entry in tree_temporaries {
-            entry.path = crate::resolver::resolve_home_alias(
+        for entry in tree_temporaries {
+            let canonical_path = crate::resolver::resolve_home_alias(
                 &claims.declared_home,
                 &claims.canonical_home,
                 &entry.path,
             )?;
             let eligible = self.plan.resource_actions().iter().any(|action| {
-                action.resource_id() == &entry.resource_id
+                canonical_path == entry.path
+                    && action.resource_id() == &entry.resource_id
                     && entry.kind == FileClaimKind::TreeTemporary
                     && requires_tree_temporary(action)
                     && action
@@ -575,10 +653,40 @@ mod tests {
             }))
         ));
         let temporary = fixture.claim("STAGE", FileClaimKind::TreeTemporary);
-        let claims = plan(&candidate, &[])
-            .with_reserved_temporaries(&[], [temporary.clone()])
-            .unwrap();
+        let record_temporary = DirectoryCopyTemporary {
+            path: temporary.path.clone(),
+            fingerprint: candidate.directory_copies[0]
+                .source_tree
+                .fingerprint()
+                .clone(),
+        };
+        let prepare = |record_temporary| {
+            plan(&candidate, &[]).prepare_operation(
+                "operation".into(),
+                format!("sha256:{}", "0".repeat(64)),
+                &KnownState::empty(),
+                BTreeMap::new(),
+                BTreeMap::from([("base/tree".into(), record_temporary)]),
+            )
+        };
+        let (operation, claims) = prepare(record_temporary.clone()).unwrap();
         assert!(claims.verify_disjoint(&temporary).is_ok());
+        assert_eq!(
+            operation
+                .directory_copy_action("base/tree")
+                .unwrap()
+                .unwrap()
+                .temporary(),
+            Some(&record_temporary),
+        );
+        let invalid_reservation = DirectoryCopyTemporary {
+            path: fixture.claim("target", FileClaimKind::Tree).path,
+            ..record_temporary
+        };
+        assert!(matches!(
+            prepare(invalid_reservation),
+            Err(TemporaryReservationError::TreeRecord(_))
+        ));
 
         let unexpected = fixture.0.join("home/target");
         fs::create_dir(&unexpected).unwrap();

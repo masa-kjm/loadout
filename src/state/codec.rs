@@ -136,8 +136,8 @@ pub(super) struct PersistedTopology {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 enum PersistedTopologyFact {
-    Direct(PersistedDirectEdge),
-    Barrier(PersistedBarrier),
+    Direct(#[serde(deserialize_with = "crate::strict_json::object")] PersistedDirectEdge),
+    Barrier(#[serde(deserialize_with = "crate::strict_json::object")] PersistedBarrier),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -360,6 +360,7 @@ enum PersistedKnownMember {
 #[serde(deny_unknown_fields)]
 pub(super) struct PersistedKnownResource {
     definition_hash: String,
+    #[serde(deserialize_with = "crate::strict_json::object")]
     effect: PersistedKnownEffect,
 }
 
@@ -564,16 +565,21 @@ struct PersistedOperationRecord {
     actions: BTreeMap<String, PersistedRecordedAction>,
     schedule: Vec<String>,
     skip_reasons: BTreeMap<String, PersistedSkipReason>,
+    #[serde(deserialize_with = "crate::strict_json::object")]
     graph: PersistedOperationGraph,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PersistedOperationGraph {
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     actions: Vec<PersistedGraphAction>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     direct_edges: Vec<PersistedGraphDirectEdge>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     barriers: Vec<PersistedGraphBarrier>,
     schedule: Vec<String>,
+    #[serde(deserialize_with = "crate::strict_json::object")]
     stale_topology_snapshot: PersistedTopology,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -582,7 +588,9 @@ struct PersistedGraphAction {
     id: String,
     resource_id: String,
     role: String,
+    #[serde(deserialize_with = "crate::strict_json::object")]
     topology_authority: PersistedTopology,
+    #[serde(deserialize_with = "crate::strict_json::object")]
     topology_delta: PersistedTopologyDelta,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -604,23 +612,37 @@ struct PersistedGraphBarrier {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedBarrierReplacement {
+    #[serde(deserialize_with = "crate::strict_json::object")]
     before: PersistedBarrier,
+    #[serde(deserialize_with = "crate::strict_json::object")]
     after: PersistedBarrier,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PersistedTopologyDelta {
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     add_current_direct: Vec<PersistedDirectEdge>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     remove_current_direct: Vec<PersistedDirectEdge>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     add_historical_direct: Vec<PersistedDirectEdge>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     remove_historical_direct: Vec<PersistedDirectEdge>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     add_current_barriers: Vec<PersistedBarrier>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     remove_current_barriers: Vec<PersistedBarrier>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     add_historical_barriers: Vec<PersistedBarrier>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     remove_historical_barriers: Vec<PersistedBarrier>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     advance_current_barriers: Vec<PersistedBarrierReplacement>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     advance_historical_barriers: Vec<PersistedBarrierReplacement>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     replace_current_barriers: Vec<PersistedBarrierReplacement>,
+    #[serde(deserialize_with = "crate::strict_json::objects")]
     replace_historical_barriers: Vec<PersistedBarrierReplacement>,
 }
 
@@ -1010,9 +1032,17 @@ pub(crate) struct PersistedRecordedAction {
     superseded_resource_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     old_target_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::strict_json::required_nullable_object",
+        skip_serializing_if = "Option::is_none"
+    )]
     old_effect: Option<PersistedKnownEffect>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::strict_json::required_nullable_object",
+        skip_serializing_if = "Option::is_none"
+    )]
     final_effect: Option<PersistedKnownEffect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_path: Option<String>,
@@ -1028,7 +1058,11 @@ pub(crate) struct PersistedRecordedAction {
     temporary_staged: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication_attempted: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::strict_json::required_nullable_object",
+        skip_serializing_if = "Option::is_none"
+    )]
     temporary: Option<PersistedDirectoryTemporary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     new_resource_id: Option<String>,
@@ -1038,29 +1072,38 @@ pub(crate) struct PersistedRecordedAction {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 enum PersistedActionCondition {
-    Legacy(PersistedTargetCondition),
+    Legacy(#[serde(deserialize_with = "crate::strict_json::object")] PersistedTargetCondition),
     Directory(PersistedDirectoryCondition),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(untagged)]
 enum PersistedDirectoryCondition {
-    Single(PersistedDirectoryPredicate),
-    Relocate(PersistedDirectoryRelocateCondition),
-    Final(PersistedDirectoryFinalCondition),
+    Single(#[serde(deserialize_with = "crate::strict_json::object")] PersistedDirectoryPredicate),
+    Relocate(
+        #[serde(deserialize_with = "crate::strict_json::object")]
+        PersistedDirectoryRelocateCondition,
+    ),
+    Final(
+        #[serde(deserialize_with = "crate::strict_json::object")] PersistedDirectoryFinalCondition,
+    ),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PersistedDirectoryRelocateCondition {
+    #[serde(deserialize_with = "crate::strict_json::object")]
     old: PersistedDirectoryPredicate,
+    #[serde(deserialize_with = "crate::strict_json::object")]
     new: PersistedDirectoryPredicate,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PersistedDirectoryFinalCondition {
+    #[serde(deserialize_with = "crate::strict_json::object")]
     target: PersistedDirectoryPredicate,
+    #[serde(deserialize_with = "crate::strict_json::object")]
     temporary: PersistedDirectoryPredicate,
 }
 
@@ -1068,6 +1111,7 @@ struct PersistedDirectoryFinalCondition {
 #[serde(deny_unknown_fields)]
 struct PersistedDirectoryTemporary {
     path: String,
+    #[serde(deserialize_with = "crate::strict_json::object")]
     predicate: PersistedDirectoryPredicate,
 }
 
@@ -1972,7 +2016,7 @@ fn definition_hash_for_known_resource(
     }
 }
 
-fn encode_path(path: &ResolvedPath) -> Result<String, CommitError> {
+pub(super) fn encode_path(path: &ResolvedPath) -> Result<String, CommitError> {
     path.as_path()
         .to_str()
         .map(ToOwned::to_owned)
@@ -1981,7 +2025,7 @@ fn encode_path(path: &ResolvedPath) -> Result<String, CommitError> {
         })
 }
 
-fn decode_path(value: String) -> Result<ResolvedPath, StateDecodeError> {
+pub(super) fn decode_path(value: String) -> Result<ResolvedPath, StateDecodeError> {
     let path = PathBuf::from(&value);
     if path
         .components()

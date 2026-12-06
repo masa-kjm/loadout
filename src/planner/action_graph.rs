@@ -85,6 +85,25 @@ pub(super) fn schedule_with_known_ids<'a>(
     additional_known: impl IntoIterator<Item = &'a FullyQualifiedResourceId>,
     actions: &[PlannedResourceAction],
 ) -> ActionGraph {
+    schedule_with_phase_proof(desired, known, additional_known, actions, false)
+}
+
+pub(super) fn schedule_directory_copy_candidate<'a>(
+    desired: &ResolvedDesired,
+    known: &KnownState,
+    additional_known: impl IntoIterator<Item = &'a FullyQualifiedResourceId>,
+    actions: &[PlannedResourceAction],
+) -> ActionGraph {
+    schedule_with_phase_proof(desired, known, additional_known, actions, true)
+}
+
+fn schedule_with_phase_proof<'a>(
+    desired: &ResolvedDesired,
+    known: &KnownState,
+    additional_known: impl IntoIterator<Item = &'a FullyQualifiedResourceId>,
+    actions: &[PlannedResourceAction],
+    order_published_phase_members: bool,
+) -> ActionGraph {
     let mut result = ActionGraph::default();
     let additional_known_ids = additional_known
         .into_iter()
@@ -229,29 +248,103 @@ pub(super) fn schedule_with_known_ids<'a>(
     result.graph.barriers.extend(stale_constraints);
     result.graph.barriers.sort_by(|l, r| l.id.cmp(&r.id));
     result.graph.stale_topology_snapshot = stale_snapshot;
-    result.graph.schedule =
-        topological_schedule(&action_ids, &direct_edges, &result.graph.barriers, &[]);
-    if result.graph.schedule.len() != action_ids.len() {
-        result.graph.schedule.clear();
-        if let Some(id) = action_ids.first() {
-            result
-                .diagnostics
-                .push(blocking(id, OrderingBlockReason::Cycle));
+    loop {
+        result.graph.schedule =
+            topological_schedule(&action_ids, &direct_edges, &result.graph.barriers, &[]);
+        if result.graph.schedule.len() != action_ids.len() {
+            result.graph.schedule.clear();
+            if let Some(id) = action_ids.first() {
+                result
+                    .diagnostics
+                    .push(blocking(id, OrderingBlockReason::Cycle));
+            }
+            break;
+        }
+        let publication_blocks = select_topology_publication(
+            &mut result.graph,
+            &satisfied_direct,
+            orchestration,
+            &resources,
+            known,
+        );
+        if order_published_phase_members
+            && attach_published_phase_inputs(&mut result.graph, known, &roles)
+        {
+            continue;
+        }
+        result.diagnostics.extend(
+            publication_blocks
+                .iter()
+                .map(|id| blocking(id, OrderingBlockReason::UnprovedTopologyPublication)),
+        );
+        break;
+    }
+    result
+}
+
+/// Orders an output after current actions for the recorded members of a newly published predecessor.
+fn attach_published_phase_inputs(
+    graph: &mut PlannedActionGraph,
+    known: &KnownState,
+    roles: &BTreeMap<FullyQualifiedResourceId, ActionRole>,
+) -> bool {
+    let recorded = known
+        .topology()
+        .current_barriers()
+        .iter()
+        .chain(known.topology().historical_barriers())
+        .map(|phase| (phase.id.as_str(), phase))
+        .collect::<BTreeMap<_, _>>();
+    let mut inputs = BTreeMap::<&str, BTreeSet<String>>::new();
+    for delta in graph.actions.iter().map(|node| &node.topology_delta) {
+        let published = delta
+            .add_current_barriers
+            .iter()
+            .map(|phase| (phase, &[][..]))
+            .chain(
+                delta
+                    .advance_current_barriers
+                    .iter()
+                    .chain(&delta.advance_historical_barriers)
+                    .map(|advance| (&advance.after, advance.before.after.as_slice())),
+            );
+        for (phase, previous_after) in published {
+            for predecessor in phase.after.iter().filter(|id| !previous_after.contains(id)) {
+                let Some(fact) = recorded.get(predecessor.as_str()) else {
+                    continue;
+                };
+                let scheduled_outputs = graph
+                    .barriers
+                    .iter()
+                    .find(|barrier| barrier.id == *predecessor)
+                    .map(|barrier| barrier.output.as_slice())
+                    .unwrap_or_default();
+                for member in &fact.members {
+                    if roles.get(member).is_some_and(|role| is_current(*role))
+                        && scheduled_outputs
+                            .binary_search_by(|id| id.as_str().cmp(member.as_str()))
+                            .is_err()
+                    {
+                        inputs
+                            .entry(phase.id.as_str())
+                            .or_default()
+                            .insert(member.as_str().to_owned());
+                    }
+                }
+            }
         }
     }
-    let publication_blocks = select_topology_publication(
-        &mut result.graph,
-        &satisfied_direct,
-        orchestration,
-        &resources,
-        known,
-    );
-    result.diagnostics.extend(
-        publication_blocks
-            .iter()
-            .map(|id| blocking(id, OrderingBlockReason::UnprovedTopologyPublication)),
-    );
-    result
+    let mut changed = false;
+    for barrier in &mut graph.barriers {
+        if let Some(additions) = inputs.remove(barrier.id.as_str()) {
+            let len = barrier.input.len();
+            barrier.input.extend(additions);
+            barrier.input.sort();
+            barrier.input.dedup();
+            changed |= barrier.input.len() != len;
+        }
+    }
+    changed
 }
 
 /// Retains old barrier order when a new member joins a previously recorded phase.
@@ -663,6 +756,8 @@ fn select_topology_publication(
         let Some(node) = graph.actions.iter_mut().find(|node| node.id == action_id) else {
             continue;
         };
+        node.topology_authority = Default::default();
+        node.topology_delta = Default::default();
         if is_current(node.role) {
             for (from, to) in direct_facts
                 .iter()
@@ -992,20 +1087,25 @@ fn topological_schedule(
     barriers: &[GraphBarrier],
     stale_barriers: &[GraphBarrier],
 ) -> Vec<String> {
+    enum Successor<'a> {
+        Action(&'a FullyQualifiedResourceId),
+        Barrier(&'a str),
+    }
+
     let mut incoming = action_ids
         .iter()
         .cloned()
         .map(|id| (id, 0usize))
         .collect::<BTreeMap<_, _>>();
-    let mut outgoing = BTreeMap::<String, Vec<String>>::new();
+    let mut outgoing = BTreeMap::<&str, Vec<Successor<'_>>>::new();
     let mut barrier_remaining = BTreeMap::<String, usize>::new();
     let mut barrier_outputs = BTreeMap::<String, Vec<String>>::new();
     for (from, to) in direct_edges {
         *incoming.get_mut(to).expect("graph edges name actions") += 1;
         outgoing
-            .entry(from.as_str().to_owned())
+            .entry(from.as_str())
             .or_default()
-            .push(to.as_str().to_owned());
+            .push(Successor::Action(to));
     }
     for barrier in barriers
         .iter()
@@ -1016,9 +1116,9 @@ fn topological_schedule(
         barrier_outputs.insert(barrier.id.clone(), barrier.output.clone());
         for input in &barrier.input {
             outgoing
-                .entry(input.clone())
+                .entry(input.as_str())
                 .or_default()
-                .push(barrier.id.clone());
+                .push(Successor::Barrier(&barrier.id));
         }
         for output in &barrier.output {
             *incoming
@@ -1098,28 +1198,28 @@ fn topological_schedule(
             }
         }
         for successor in outgoing.get(id.as_str()).into_iter().flatten() {
-            if let Some(remaining) = barrier_remaining.get_mut(successor) {
-                *remaining -= 1;
-                if *remaining == 0 {
-                    for output in &barrier_outputs[successor] {
-                        let output =
-                            FullyQualifiedResourceId::parse(output).expect("canonical action ID");
-                        let count = incoming.get_mut(&output).expect("barriers name actions");
-                        *count -= 1;
-                        if *count == 0 {
-                            ready.insert(output);
+            match *successor {
+                Successor::Barrier(barrier) => {
+                    let remaining = barrier_remaining.get_mut(barrier).expect("known barrier");
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        for output in &barrier_outputs[barrier] {
+                            let output = FullyQualifiedResourceId::parse(output)
+                                .expect("canonical action ID");
+                            let count = incoming.get_mut(&output).expect("barriers name actions");
+                            *count -= 1;
+                            if *count == 0 {
+                                ready.insert(output);
+                            }
                         }
                     }
                 }
-            } else {
-                let successor =
-                    FullyQualifiedResourceId::parse(successor).expect("graph edges name actions");
-                let count = incoming
-                    .get_mut(&successor)
-                    .expect("graph edges name actions");
-                *count -= 1;
-                if *count == 0 {
-                    ready.insert(successor);
+                Successor::Action(action) => {
+                    let count = incoming.get_mut(action).expect("graph edges name actions");
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.insert(action.clone());
+                    }
                 }
             }
         }
@@ -1164,59 +1264,12 @@ fn stale_snapshot(
     known: &KnownState,
     roles: &BTreeMap<FullyQualifiedResourceId, ActionRole>,
 ) -> StaleTopologySnapshot {
-    let stale = |id: &FullyQualifiedResourceId| {
+    known.topology().stale_snapshot(|id| {
         matches!(
             roles.get(id),
             Some(ActionRole::StaleRemove | ActionRole::ForgetMissing)
         )
-    };
-    let select_direct = |facts: &[AppliedDirectEdge]| {
-        facts
-            .iter()
-            .filter(|fact| stale(&fact.from) || stale(&fact.to))
-            .cloned()
-            .collect()
-    };
-    let all_barriers = known
-        .topology()
-        .current_barriers()
-        .iter()
-        .chain(known.topology().historical_barriers())
-        .map(|fact| (fact.id.clone(), fact))
-        .collect::<BTreeMap<_, _>>();
-    let mut selected = all_barriers
-        .values()
-        .filter(|fact| fact.members.iter().any(stale))
-        .map(|fact| fact.id.clone())
-        .collect::<BTreeSet<_>>();
-    loop {
-        let mut additions = BTreeSet::new();
-        for fact in all_barriers.values() {
-            if selected.contains(&fact.id) {
-                additions.extend(fact.after.iter().cloned());
-            } else if fact.after.iter().any(|after| selected.contains(after)) {
-                additions.insert(fact.id.clone());
-            }
-        }
-        let previous_len = selected.len();
-        selected.extend(additions);
-        if selected.len() == previous_len {
-            break;
-        }
-    }
-    let select_barriers = |facts: &[AppliedBarrier]| {
-        facts
-            .iter()
-            .filter(|fact| selected.contains(&fact.id))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    StaleTopologySnapshot {
-        current_direct: select_direct(known.topology().current_direct()),
-        historical_direct: select_direct(known.topology().historical_direct()),
-        current_barriers: select_barriers(known.topology().current_barriers()),
-        historical_barriers: select_barriers(known.topology().historical_barriers()),
-    }
+    })
 }
 
 fn stale_constraints(
@@ -2348,6 +2401,141 @@ mod tests {
             output.topology_authority.current_barriers.as_slice(),
             std::slice::from_ref(&advance.before)
         );
+    }
+
+    #[test]
+    fn scheduling_distinguishes_action_and_barrier_destinations_with_the_same_id() {
+        let source = FullyQualifiedResourceId::parse("stage/source").unwrap();
+        let action = FullyQualifiedResourceId::parse("stage/stage/late").unwrap();
+        let output = FullyQualifiedResourceId::parse("stage/output").unwrap();
+        let barrier = GraphBarrier {
+            id: action.as_str().into(),
+            after: vec![],
+            input: vec![source.as_str().into()],
+            output: vec![output.as_str().into()],
+            provenance: vec![],
+        };
+        let actions = BTreeSet::from([source.clone(), action.clone(), output]);
+        assert_eq!(
+            topological_schedule(
+                &actions,
+                &BTreeSet::from([(source, action)]),
+                &[barrier],
+                &[]
+            ),
+            ["stage/source", "stage/output", "stage/stage/late"],
+        );
+    }
+
+    #[test]
+    fn directory_copy_candidate_orders_recorded_members_of_a_new_phase_predecessor() {
+        use crate::domain::known::{AppliedLifecycleTopology, KnownFileLink};
+
+        let output = resource("root/a-output");
+        let predecessor = resource("root/y-predecessor");
+        let historical_ancestor = resource("root/z-ancestor");
+        let old = |resource: &ResolvedFileLink| {
+            KnownFileLink::from_resolved(
+                &ResolvedFileLink::new(
+                    resource.resource_id().clone(),
+                    ResolvedPath::new(resource.source_path().as_path().with_extension("old"))
+                        .unwrap(),
+                    resource.target_path().clone(),
+                )
+                .unwrap(),
+            )
+        };
+        let old_predecessor = old(&predecessor);
+        let old_ancestor = old(&historical_ancestor);
+        let ancestor_phase = "stage/root/early";
+        let predecessor_phase = "stage/root/middle";
+        let output_phase = "stage/root/late";
+        let known = KnownState::new([old_predecessor.clone(), old_ancestor.clone()])
+            .unwrap()
+            .with_topology(AppliedLifecycleTopology::new(
+                vec![],
+                vec![],
+                vec![
+                    AppliedBarrier {
+                        id: ancestor_phase.into(),
+                        after: vec![],
+                        members: vec![historical_ancestor.resource_id().clone()],
+                        origin: "stage",
+                    },
+                    AppliedBarrier {
+                        id: predecessor_phase.into(),
+                        after: vec![ancestor_phase.into()],
+                        members: vec![predecessor.resource_id().clone()],
+                        origin: "stage",
+                    },
+                ],
+                vec![],
+            ));
+        let desired = desired(
+            vec![
+                output.clone(),
+                predecessor.clone(),
+                historical_ancestor.clone(),
+            ],
+            ResolvedOrchestration::new(
+                vec![
+                    ResolvedStage::new(predecessor_phase.into(), vec![]),
+                    ResolvedStage::new(output_phase.into(), vec![predecessor_phase.into()]),
+                ],
+                vec![
+                    ResolvedResourceOrchestration::new(
+                        output.resource_id().clone(),
+                        Some(output_phase.into()),
+                        vec![],
+                    ),
+                    ResolvedResourceOrchestration::new(
+                        predecessor.resource_id().clone(),
+                        None,
+                        vec![],
+                    ),
+                    ResolvedResourceOrchestration::new(
+                        historical_ancestor.resource_id().clone(),
+                        None,
+                        vec![],
+                    ),
+                ],
+            ),
+        );
+        let actions = [
+            PlannedAction::create_link(output).into(),
+            PlannedAction::replace_link(predecessor, old_predecessor)
+                .unwrap()
+                .into(),
+            PlannedAction::replace_link(historical_ancestor, old_ancestor)
+                .unwrap()
+                .into(),
+        ];
+        let legacy = schedule(&desired, &known, &actions);
+        assert!(legacy.diagnostics().is_empty());
+        assert_eq!(
+            legacy.plan_graph().schedule,
+            ["root/a-output", "root/y-predecessor", "root/z-ancestor"]
+        );
+
+        let candidate = schedule_directory_copy_candidate(&desired, &known, [], &actions);
+        assert!(
+            candidate.diagnostics().is_empty(),
+            "{:?}",
+            candidate.diagnostics()
+        );
+        let graph = candidate.plan_graph();
+        assert_eq!(
+            graph.schedule,
+            ["root/y-predecessor", "root/a-output", "root/z-ancestor"]
+        );
+        let barrier = graph
+            .barriers
+            .iter()
+            .find(|barrier| barrier.id == output_phase)
+            .unwrap();
+        assert_eq!(barrier.input, ["root/y-predecessor"]);
+        let publication = &graph.actions[0].topology_delta.add_current_barriers[0];
+        assert_eq!(publication.after, [predecessor_phase]);
     }
 
     #[test]

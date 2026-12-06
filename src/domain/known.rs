@@ -182,6 +182,59 @@ impl AppliedLifecycleTopology {
         next.validate()?;
         Ok(next)
     }
+    /// Captures the exact incident and related facts used by stale actions.
+    pub(crate) fn stale_snapshot(
+        &self,
+        is_stale: impl Fn(&FullyQualifiedResourceId) -> bool,
+    ) -> StaleTopologySnapshot {
+        let select_direct = |facts: &[AppliedDirectEdge]| {
+            facts
+                .iter()
+                .filter(|fact| is_stale(&fact.from) || is_stale(&fact.to))
+                .cloned()
+                .collect()
+        };
+        let all_barriers = self
+            .current_barriers()
+            .iter()
+            .chain(self.historical_barriers())
+            .map(|fact| (fact.id.clone(), fact))
+            .collect::<BTreeMap<_, _>>();
+        let mut selected = all_barriers
+            .values()
+            .filter(|fact| fact.members.iter().any(&is_stale))
+            .map(|fact| fact.id.clone())
+            .collect::<BTreeSet<_>>();
+        loop {
+            let mut additions = BTreeSet::new();
+            for fact in all_barriers.values() {
+                if selected.contains(&fact.id) {
+                    additions.extend(fact.after.iter().cloned());
+                } else if fact.after.iter().any(|after| selected.contains(after)) {
+                    additions.insert(fact.id.clone());
+                }
+            }
+            let previous_len = selected.len();
+            selected.extend(additions);
+            if selected.len() == previous_len {
+                break;
+            }
+        }
+        let select_barriers = |facts: &[AppliedBarrier]| {
+            facts
+                .iter()
+                .filter(|fact| selected.contains(&fact.id))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        StaleTopologySnapshot {
+            current_direct: select_direct(self.current_direct()),
+            historical_direct: select_direct(self.historical_direct()),
+            current_barriers: select_barriers(self.current_barriers()),
+            historical_barriers: select_barriers(self.historical_barriers()),
+        }
+    }
+
     pub(crate) fn current_direct(&self) -> &[AppliedDirectEdge] {
         &self.current_direct
     }

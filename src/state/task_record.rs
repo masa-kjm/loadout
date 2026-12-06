@@ -10,6 +10,7 @@ use crate::domain::hashes::{DefinitionHash, ObserveHash};
 use crate::domain::ids::FullyQualifiedResourceId;
 use crate::domain::paths::{ResolvedPath, SourceRelativePath};
 pub(crate) use crate::state::task_artifact::ArtifactReference as TaskArtifactReference;
+use crate::strict_json;
 
 fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -38,9 +39,9 @@ pub(crate) struct TaskExecutionRecord {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TaskRunRecord {
-    Process(TaskProcessRecord),
-    Shell(TaskShellRecord),
-    Script(TaskScriptRecord),
+    Process(#[serde(deserialize_with = "strict_json::object")] TaskProcessRecord),
+    Shell(#[serde(deserialize_with = "strict_json::object")] TaskShellRecord),
+    Script(#[serde(deserialize_with = "strict_json::object")] TaskScriptRecord),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -61,8 +62,11 @@ pub(crate) struct TaskShellRecord {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskScriptRecord {
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) source: TaskPinnedFileRecord,
+    #[serde(deserialize_with = "strict_json::objects")]
     pub(crate) helpers: Vec<TaskPinnedFileRecord>,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) interpreter: TaskInterpreterRecord,
     pub(crate) arguments: Vec<TaskArgumentRecord>,
 }
@@ -85,7 +89,7 @@ pub(crate) struct TaskInterpreterRecord {
 #[serde(untagged)]
 pub(crate) enum TaskArgumentRecord {
     Literal(String),
-    ManagedData(TaskManagedDataReference),
+    ManagedData(#[serde(deserialize_with = "strict_json::object")] TaskManagedDataReference),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -104,10 +108,11 @@ pub(crate) enum TaskStdinRecord {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskApplyRecord {
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) execution: TaskExecutionRecord,
     #[serde(
         default,
-        deserialize_with = "present",
+        deserialize_with = "strict_json::present_object_values",
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) capture: Option<BTreeMap<String, TaskCaptureRecord>>,
@@ -147,7 +152,10 @@ pub(crate) enum TaskCaptureTypeRecord {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum TaskRemovalRecord {
     Persistent,
-    Remove { execution: Box<TaskExecutionRecord> },
+    Remove {
+        #[serde(deserialize_with = "strict_json::object")]
+        execution: Box<TaskExecutionRecord>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -161,9 +169,13 @@ pub(crate) enum TaskRemovalModeRecord {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskArtifactManifestRecord {
     pub(crate) format: String,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) observe: TaskExecutionRecord,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) apply: TaskApplyRecord,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) removal: TaskRemovalRecord,
+    #[serde(deserialize_with = "strict_json::objects")]
     pub(crate) files: Vec<TaskArtifactFileRecord>,
 }
 
@@ -187,6 +199,7 @@ pub(crate) enum TaskArtifactRoleRecord {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskKnownMember {
     pub(crate) definition_hash: String,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) effect: TaskKnownEffect,
 }
 
@@ -198,7 +211,7 @@ pub(crate) struct TaskKnownEffect {
     pub(crate) observe_hash: String,
     #[serde(
         default,
-        deserialize_with = "present",
+        deserialize_with = "strict_json::present_object",
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) observe: Option<TaskExecutionRecord>,
@@ -208,7 +221,9 @@ pub(crate) struct TaskKnownEffect {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) effect_key: Option<String>,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) artifact: TaskArtifactReference,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) removal: TaskRemovalModeRecord,
     pub(crate) managed_data: BTreeMap<String, Value>,
     pub(crate) origin: TaskKnownOrigin,
@@ -239,6 +254,7 @@ pub(crate) struct TaskEffectTemplate {
     pub(crate) kind: TaskEffectKind,
     pub(crate) environment_config: String,
     pub(crate) observe_hash: String,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) observe: TaskExecutionRecord,
     #[serde(
         default,
@@ -246,7 +262,9 @@ pub(crate) struct TaskEffectTemplate {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) effect_key: Option<String>,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) artifact: TaskArtifactReference,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) removal: TaskRemovalModeRecord,
 }
 
@@ -301,6 +319,7 @@ pub(crate) enum TaskObservationResultRecord {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskVerifiedOutcome {
     pub(crate) exit_code: i32,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) post_observation: TaskPostObservation,
     pub(crate) managed_data: BTreeMap<String, Value>,
 }
@@ -327,43 +346,38 @@ pub(crate) struct TaskActionRecord {
     pub(crate) old_definition_hash: Option<String>,
     #[serde(
         default,
-        deserialize_with = "present",
+        deserialize_with = "strict_json::present_object",
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) old_effect: Option<TaskKnownEffect>,
     #[serde(
         default,
-        deserialize_with = "present",
+        deserialize_with = "strict_json::present_object",
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) final_effect: Option<TaskEffectTemplate>,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) artifact: TaskArtifactReference,
     #[serde(
         default,
-        deserialize_with = "present",
+        deserialize_with = "strict_json::present_object",
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) execution: Option<TaskExecutionRecord>,
     #[serde(
         default,
-        deserialize_with = "present",
+        deserialize_with = "strict_json::present_object_values",
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) capture: Option<BTreeMap<String, TaskCaptureRecord>>,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) precondition: TaskConditionRecord,
+    #[serde(deserialize_with = "strict_json::object")]
     pub(crate) postcondition: TaskConditionRecord,
     pub(crate) launch_attempted: bool,
-    #[serde(deserialize_with = "nullable")]
+    #[serde(deserialize_with = "strict_json::required_nullable_object")]
     pub(crate) verified_outcome: Option<TaskVerifiedOutcome>,
     pub(crate) status: TaskActionStatusRecord,
-}
-
-fn nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -101,11 +101,7 @@ where
                 .document()
                 .operation()
                 .expect("operation was checked");
-            let terminal_file = operation
-                .actions
-                .get(&id)
-                .is_some_and(|member| member.terminal_file());
-            if terminal_file {
+            if operation.terminal_file_action(&id) {
                 continue;
             }
             return Err(TaskRecoveryError::State(TaskDocumentError::Invalid(
@@ -5085,7 +5081,7 @@ resources:
         state["active_operation"]["schedule"] = serde_json::json!(["a0", "base/job"]);
         std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
         let reopened = TaskLockedDocument::open(ResolvedPath::new(&state_path).unwrap()).unwrap();
-        assert_eq!(reopened.document().operation().unwrap().actions.len(), 2);
+        assert_eq!(reopened.document().operation().unwrap().schedule().len(), 2);
         drop(reopened);
         state["active_operation"]["actions"]["base/job"]["status"] = serde_json::json!("running");
         std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();

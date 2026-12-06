@@ -106,6 +106,7 @@ pub(crate) fn plan_with_tasks(
         task_actual,
         PlanContribution::new([], []),
         &[],
+        false,
     )
 }
 
@@ -140,6 +141,7 @@ pub(crate) fn plan_with_directory_copies(
         task_actual,
         directory_copy::contribute(trees, known_trees, tree_actual),
         known_trees,
+        true,
     )
 }
 
@@ -153,6 +155,7 @@ fn plan_with_contributions(
     task_actual: &TaskActualState,
     trees: PlanContribution,
     known_trees: &[crate::domain::directory_copy::KnownDirectoryCopy],
+    directory_copy_candidate: bool,
 ) -> Plan {
     let links = file_link::contribute(desired, known, actual);
     let copies = file_copy::contribute(desired, known, actual);
@@ -163,15 +166,15 @@ fn plan_with_contributions(
     actions.extend(directories.resource_actions);
     actions.extend(tasks.resource_actions);
     actions.extend(trees.resource_actions);
-    let graph = action_graph::schedule_with_known_ids(
-        desired,
-        known,
-        known_tasks
-            .iter()
-            .map(|task| &task.resource_id)
-            .chain(known_trees.iter().map(|tree| &tree.resource_id)),
-        &actions,
-    );
+    let known_ids = known_tasks
+        .iter()
+        .map(|task| &task.resource_id)
+        .chain(known_trees.iter().map(|tree| &tree.resource_id));
+    let graph = if directory_copy_candidate {
+        action_graph::schedule_directory_copy_candidate(desired, known, known_ids, &actions)
+    } else {
+        action_graph::schedule_with_known_ids(desired, known, known_ids, &actions)
+    };
     let graph_diagnostics = graph.diagnostics().to_vec();
     let graph_plan = graph.plan_graph();
     actions = graph.into_actions(actions);

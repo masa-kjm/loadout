@@ -3412,7 +3412,7 @@ pub(super) fn topology_belongs_to_node(
             .remove_current_barriers
             .iter()
             .chain(&delta.remove_historical_barriers)
-            .any(|fact| !owns_barrier(fact))
+            .any(|fact| fact.members.as_slice() != std::slice::from_ref(&node.resource_id))
         || delta
             .replace_current_barriers
             .iter()
@@ -3527,6 +3527,7 @@ pub(super) fn role_matches(role: ActionRole, kind: ActionKind) -> bool {
             ActionKind::CreateLink
                 | ActionKind::CreateCopy
                 | ActionKind::CreateDirectoryLink
+                | ActionKind::CreateDirectoryCopy
                 | ActionKind::RunTask
         ) | (
             ActionRole::CurrentChange,
@@ -3536,6 +3537,7 @@ pub(super) fn role_matches(role: ActionRole, kind: ActionKind) -> bool {
                 | ActionKind::RelocateCopy
                 | ActionKind::ReplaceDirectoryLink
                 | ActionKind::RelocateDirectoryLink
+                | ActionKind::ReplaceDirectoryCopy
                 | ActionKind::RunTask
         ) | (
             ActionRole::CurrentHandoff,
@@ -3545,6 +3547,7 @@ pub(super) fn role_matches(role: ActionRole, kind: ActionKind) -> bool {
             ActionKind::RemoveLink
                 | ActionKind::RemoveCopy
                 | ActionKind::RemoveDirectoryLink
+                | ActionKind::RemoveDirectoryCopy
                 | ActionKind::RemoveTask
                 | ActionKind::ReleaseTask
         ) | (ActionRole::ForgetMissing, ActionKind::ForgetMissing)

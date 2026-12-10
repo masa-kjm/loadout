@@ -158,7 +158,15 @@ pub(crate) fn discovered_roots(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
 ) -> Result<Vec<ProfileId>, ResolverError> {
-    let profiles = discover_profiles_impl(context, environment, true)?;
+    discovered_roots_for_generation(context, environment, ProfileGeneration::Current)
+}
+
+pub(crate) fn discovered_roots_for_generation(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    generation: ProfileGeneration,
+) -> Result<Vec<ProfileId>, ResolverError> {
+    let profiles = discover_profiles_for_generation(context, environment, true, generation)?;
     resolve_stores(context, environment)?;
     Ok(profiles
         .into_iter()
@@ -290,7 +298,15 @@ pub(crate) fn declared_profiles(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
 ) -> Result<Vec<DeclaredProfile>, ResolverError> {
-    discover_profiles_impl(context, environment, true)?
+    declared_profiles_for_generation(context, environment, ProfileGeneration::Current)
+}
+
+pub(crate) fn declared_profiles_for_generation(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    generation: ProfileGeneration,
+) -> Result<Vec<DeclaredProfile>, ResolverError> {
+    discover_profiles_for_generation(context, environment, true, generation)?
         .into_values()
         .map(|profile| {
             let resources = profile
@@ -382,6 +398,41 @@ pub(crate) fn validate_migration_inventory(
     target_generation: u32,
     default_profile: Option<&str>,
 ) -> Result<(), ResolverError> {
+    validate_migration_inventory_for_generation(
+        context,
+        environment,
+        declarations,
+        target_generation,
+        default_profile,
+        &BTreeSet::new(),
+    )
+}
+
+pub(crate) fn validate_directory_copy_migration_inventory(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    declarations: &BTreeMap<ProfileId, (ProfileDeclaration, PathBuf)>,
+    default_profile: Option<&str>,
+    schema_eight_profiles: &BTreeSet<ProfileId>,
+) -> Result<(), ResolverError> {
+    validate_migration_inventory_for_generation(
+        context,
+        environment,
+        declarations,
+        8,
+        default_profile,
+        schema_eight_profiles,
+    )
+}
+
+fn validate_migration_inventory_for_generation(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    declarations: &BTreeMap<ProfileId, (ProfileDeclaration, PathBuf)>,
+    target_generation: u32,
+    default_profile: Option<&str>,
+    schema_eight_profiles: &BTreeSet<ProfileId>,
+) -> Result<(), ResolverError> {
     let profiles = declarations
         .iter()
         .map(|(id, (declaration, path))| {
@@ -414,6 +465,52 @@ pub(crate) fn validate_migration_inventory(
         }
         let result = (|| -> Result<Vec<ResolvedInstance>, ResolverError> {
             let instances = compose_instances(root, &profiles)?;
+            if target_generation == 8 {
+                let generation = ProfileGeneration::DirectoryCopyCandidate;
+                let declarations = bind_declarations(
+                    context,
+                    environment,
+                    Some(root.as_str()),
+                    profiles.clone(),
+                    generation,
+                    false,
+                )?;
+                directory_copy::validate_target_claims(&declarations.claim_context(context)?)?;
+                // Bind file Sources and validate Task bindings without observing trees or launching Tasks.
+                let (_, resources, _, _, _, _) = resolve_bound_inputs(
+                    context,
+                    declarations,
+                    generation,
+                    TaskResolution::Migration,
+                )?;
+                let schema_eight_instances = instances
+                    .iter()
+                    .filter(|instance| schema_eight_profiles.contains(&instance.definition))
+                    .map(|instance| instance.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                for resource in resources {
+                    if resource.effect == FileEffect::DirectoryCopy {
+                        let id = resource.resource_id.as_str();
+                        if !id
+                            .match_indices('/')
+                            .any(|(end, _)| schema_eight_instances.contains(&id[..end]))
+                        {
+                            return Err(ResolverError::InvalidMigrationCandidate {
+                                root: root.clone(),
+                                reason: format!(
+                                    "legacy profile bindings resolve {id} to directory copy, which requires a schema-8 declaration or binding"
+                                ),
+                            });
+                        }
+                        crate::domain::directory_copy::DirectoryCopyDefinition::new(
+                            resource.source_path,
+                            resource.target_path,
+                        )
+                        .map_err(ResolverError::InvalidDirectoryCopyDefinition)?;
+                    }
+                }
+                return Ok(instances);
+            }
             resolve_orchestration(&instances, &profiles)?;
             let protected_store_paths = if target_generation >= 6 {
                 let stores = resolve_stores(context, environment)?;
@@ -542,8 +639,8 @@ pub(crate) fn validate_migration_inventory(
                             })?;
                         let resource_id =
                             FullyQualifiedResourceId::in_instance(&instance.name, &local_id);
-                        task::resolve_task(
-                            resource_id,
+                        task::validate_migration_task(
+                            &resource_id,
                             resource.properties(),
                             instance,
                             context,
@@ -575,6 +672,7 @@ pub(crate) fn validate_migration_inventory(
                 // This profile needs a phase supplied by an enclosing root.
                 continue;
             }
+            Err(error @ ResolverError::InvalidMigrationCandidate { .. }) => return Err(error),
             Err(error) if target_generation >= 6 => {
                 return Err(ResolverError::InvalidMigrationCandidate {
                     root: root.clone(),
@@ -912,13 +1010,19 @@ fn bind_resource_inputs(
         generation,
         false,
     )?;
-    resolve_bound_inputs(context, declarations, generation)
+    resolve_bound_inputs(context, declarations, generation, TaskResolution::Runtime)
+}
+
+enum TaskResolution {
+    Runtime,
+    Migration,
 }
 
 fn resolve_bound_inputs(
     context: &ResolverContext,
     declarations: DeclarationInputs,
     generation: ProfileGeneration,
+    task_resolution: TaskResolution,
 ) -> Result<ResolvedResourceInputs, ResolverError> {
     let DeclarationInputs {
         root_profile,
@@ -976,7 +1080,7 @@ fn resolve_bound_inputs(
             })
         })
         .collect::<Result<Vec<_>, ResolverError>>()?;
-    let task_resources = resolve_bound_tasks(context, tasks, |id, resource_id| {
+    let mut task_store = |id: &StoreId, resource_id: &FullyQualifiedResourceId| {
         physical_stores
             .get(id)
             .map(|store| store.root.clone())
@@ -984,7 +1088,22 @@ fn resolve_bound_inputs(
                 resource_id: resource_id.clone(),
                 store_id: id.clone(),
             })
-    })?;
+    };
+    let task_resources = match task_resolution {
+        TaskResolution::Runtime => resolve_bound_tasks(context, tasks, task_store)?,
+        TaskResolution::Migration => {
+            for (id, instance, properties) in tasks {
+                task::validate_migration_task(
+                    &id,
+                    &properties,
+                    &instance,
+                    context,
+                    &mut task_store,
+                )?;
+            }
+            Vec::new()
+        }
+    };
     let task_artifact_exclusions = physical_stores
         .values()
         .map(|store| store.root.as_path().clone())
@@ -1195,7 +1314,7 @@ fn bind_declarations(
     })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct DiscoveredProfile {
     declared_path: PathBuf,
     declaration: ProfileDeclaration,
@@ -2346,7 +2465,9 @@ impl ProtectedPaths {
     }
 }
 
-fn canonical_home_directory(home_directory: &ResolvedPath) -> Result<ResolvedPath, ResolverError> {
+pub(crate) fn canonical_home_directory(
+    home_directory: &ResolvedPath,
+) -> Result<ResolvedPath, ResolverError> {
     let canonical_home = fs::canonicalize(home_directory.as_ref()).map_err(|source| {
         ResolverError::HomeDirectoryIo {
             path: home_directory.as_ref().to_path_buf(),

@@ -454,6 +454,13 @@ impl TaskStateDocument {
         Self::decode_generation(bytes, state_directory, DIRECTORY_COPY_STATE_SCHEMA)
     }
 
+    pub(crate) fn decode_schema_seven(
+        bytes: &[u8],
+        state_directory: &Path,
+    ) -> Result<Self, TaskDocumentError> {
+        Self::decode_generation(bytes, state_directory, LEGACY_TASK_STATE_SCHEMA)
+    }
+
     fn decode_generation(
         bytes: &[u8],
         state_directory: &Path,

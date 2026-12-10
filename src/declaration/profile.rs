@@ -113,14 +113,30 @@ impl ProfileDeclaration {
         yaml: &str,
         generation: ProfileGeneration,
     ) -> Result<Self, ProfileParseError> {
+        Self::parse_expected(yaml, generation.version(), |actual| {
+            generation.unsupported(actual)
+        })
+    }
+
+    pub(crate) fn parse_schema_seven(yaml: &str) -> Result<Self, ProfileParseError> {
+        Self::parse_expected(yaml, 7, |actual| ProfileParseError::UnsupportedSchema {
+            actual,
+        })
+    }
+
+    fn parse_expected(
+        yaml: &str,
+        expected: u32,
+        unsupported: impl Fn(u32) -> ProfileParseError,
+    ) -> Result<Self, ProfileParseError> {
         let mut value: Value = serde_yaml::from_str(yaml)?;
         if let Some(actual) = value
             .get("schema_version")
             .and_then(Value::as_u64)
             .and_then(|version| u32::try_from(version).ok())
-            && actual != generation.version()
+            && actual != expected
         {
-            return Err(generation.unsupported(actual));
+            return Err(unsupported(actual));
         }
         let mut task_resources = BTreeMap::new();
         if let Some(resources) = value
@@ -157,8 +173,8 @@ impl ProfileDeclaration {
             }
         }
         let mut profile: Self = serde_yaml::from_value(value)?;
-        if profile.schema_version != generation.version() {
-            return Err(generation.unsupported(profile.schema_version));
+        if profile.schema_version != expected {
+            return Err(unsupported(profile.schema_version));
         }
         profile.task_resources = task_resources;
         Ok(profile)

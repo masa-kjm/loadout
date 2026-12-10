@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::domain::actual::ParentSafety;
 use crate::domain::directory_copy::{TreeEntry, TreeEntryKind, TreeManifest};
 use crate::domain::file_copy::ContentFingerprint;
 use crate::domain::paths::{ResolvedPath, is_native_tree_component};
@@ -110,6 +111,36 @@ pub(crate) fn observe_target(
     #[cfg(test)]
     crate::test_support::assert_target_inspection_allowed();
     observe(declared_home.as_path(), canonical_home, target, &mut |_| {})
+}
+
+pub(crate) fn target_parent_safety(
+    home: &ResolvedPath,
+    target: &ResolvedPath,
+    observation: &TreeObservation,
+) -> Option<(PathBuf, ParentSafety)> {
+    let target = target.as_path();
+    if target == home.as_path() || !target.starts_with(home.as_path()) {
+        return Some((target.to_owned(), ParentSafety::OutsideHome));
+    }
+    match observation {
+        TreeObservation::Unsafe { path, reason } if path != target && target.starts_with(path) => {
+            let safety = match reason {
+                UnsafeTreeEntry::LinkOrReparsePoint if cfg!(windows) => ParentSafety::ReparsePoint,
+                UnsafeTreeEntry::LinkOrReparsePoint => ParentSafety::Symlink,
+                UnsafeTreeEntry::SpecialEntry => ParentSafety::NotDirectory,
+                _ => return None,
+            };
+            Some((path.clone(), safety))
+        }
+        TreeObservation::Unavailable { path, source }
+            if path != target
+                && target.starts_with(path)
+                && source.kind() == io::ErrorKind::NotFound =>
+        {
+            Some((path.clone(), ParentSafety::Missing))
+        }
+        _ => None,
+    }
 }
 
 fn observe(

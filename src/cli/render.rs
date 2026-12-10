@@ -1,18 +1,26 @@
+#[cfg(test)]
+mod candidate_tests;
 mod inspection;
 mod json;
 
+#[allow(unused_imports)] // Selected by the CLI at cutover.
+pub(super) use inspection::candidate_inspection;
 pub(super) use inspection::{diff, status, task_inspection};
 
 use super::args::OutputFormat;
 use crate::application::queries::{
     ConfigurationReport, ConfigurationValue, DesiredResourcesReport, KnownResourcesReport,
     PlanReport, ProfileListReport, ProfileShowReport, QueryError, ValidationReport,
+    directory_copy::{CandidateDesiredResourcesReport, CandidateKnownResourcesReport},
 };
 use crate::declaration::profile::ProfileParseError;
 use crate::domain::{
     actual::{ActualResource, CopyTargetObservation, TargetObservation},
-    desired::ResolvedResourceOrchestration,
-    diagnostic::{Diagnostic, OrderingBlockReason},
+    desired::{ResolvedResource, ResolvedResourceOrchestration},
+    diagnostic::{Diagnostic, DirectoryCopyBlockReason, OrderingBlockReason},
+    directory_copy::{
+        DirectoryCopyDefinition, DirectoryCopyTarget, KnownDirectoryCopy, ResolvedDirectoryCopy,
+    },
     known::KnownResource,
     plan::{ActionKind, ActionReason, Plan, PlannedResourceAction},
 };
@@ -27,6 +35,17 @@ use std::{
 };
 
 const LOCAL_STORE_KIND: &str = "local";
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // The public CLI selects v2 at cutover.
+pub(super) enum JsonVersion {
+    V1,
+    V2,
+}
+
+impl JsonVersion {
+    const CURRENT: Self = Self::V1;
+}
 
 pub(super) struct MigrationRenderDocument {
     pub(super) path: String,
@@ -276,8 +295,17 @@ pub(super) fn profile_list(
     report: &ProfileListReport,
     format: OutputFormat,
 ) -> io::Result<()> {
+    profile_list_with_version(out, report, format, JsonVersion::CURRENT)
+}
+
+pub(super) fn profile_list_with_version(
+    out: &mut impl Write,
+    report: &ProfileListReport,
+    format: OutputFormat,
+    version: JsonVersion,
+) -> io::Result<()> {
     if format == OutputFormat::Json {
-        return json::profile_list(out, report);
+        return json::profile_list(out, report, version);
     }
     writeln!(out, "Profiles: {}", report.profiles.len())?;
     for profile in &report.profiles {
@@ -321,17 +349,75 @@ pub(super) fn desired_resources(
     report: &DesiredResourcesReport,
     format: OutputFormat,
 ) -> io::Result<()> {
+    desired_resources_with_directory_copies(out, report, &[], format, JsonVersion::CURRENT)
+}
+
+enum DesiredListEntry<'a> {
+    Existing(&'a ResolvedResource),
+    DirectoryCopy(&'a ResolvedDirectoryCopy),
+}
+
+impl<'a> DesiredListEntry<'a> {
+    fn resource_id(&self) -> &'a crate::domain::ids::FullyQualifiedResourceId {
+        match self {
+            Self::Existing(resource) => resource.resource_id(),
+            Self::DirectoryCopy(resource) => &resource.resource_id,
+        }
+    }
+
+    fn render(&self, out: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Existing(resource) => render_resolved_resource(out, resource),
+            Self::DirectoryCopy(resource) => render_directory_copy(
+                out,
+                resource.resource_id.as_str(),
+                &resource.definition,
+                resource.source_tree.fingerprint().as_str(),
+            ),
+        }
+    }
+}
+
+#[allow(dead_code)] // Selected by the CLI at cutover.
+pub(super) fn candidate_desired_resources(
+    out: &mut impl Write,
+    report: &CandidateDesiredResourcesReport,
+    format: OutputFormat,
+) -> io::Result<()> {
+    desired_resources_with_directory_copies(
+        out,
+        &report.existing,
+        &report.directory_copies,
+        format,
+        JsonVersion::V2,
+    )
+}
+
+fn desired_resources_with_directory_copies(
+    out: &mut impl Write,
+    report: &DesiredResourcesReport,
+    directory_copies: &[ResolvedDirectoryCopy],
+    format: OutputFormat,
+    version: JsonVersion,
+) -> io::Result<()> {
+    let mut resources: Vec<_> = report
+        .resources
+        .iter()
+        .map(DesiredListEntry::Existing)
+        .chain(directory_copies.iter().map(DesiredListEntry::DirectoryCopy))
+        .collect();
+    resources.sort_unstable_by(|left, right| left.resource_id().cmp(right.resource_id()));
     if format == OutputFormat::Json {
-        return json::desired_resources(out, report);
+        return json::desired_resources(out, report, &resources, version);
     }
     writeln!(
         out,
         "Desired resources for {}: {}",
         report.root_profile,
-        report.resources.len()
+        resources.len()
     )?;
-    for resource in &report.resources {
-        render_resolved_resource(out, resource)?;
+    for resource in resources {
+        resource.render(out)?;
         if let Some(facts) = report
             .orchestration
             .iter()
@@ -351,6 +437,21 @@ pub(super) fn desired_resource(
 ) -> io::Result<()> {
     writeln!(out, "Desired resource for {root_profile}:")?;
     render_resolved_resource(out, resource)?;
+    if let Some(facts) = orchestration {
+        render_orchestration(out, facts)?;
+    }
+    Ok(())
+}
+
+#[allow(dead_code)] // Selected by the CLI at cutover.
+pub(super) fn desired_directory_copy(
+    out: &mut impl Write,
+    root_profile: &crate::domain::ids::ProfileId,
+    resource: &ResolvedDirectoryCopy,
+    orchestration: Option<&ResolvedResourceOrchestration>,
+) -> io::Result<()> {
+    writeln!(out, "Desired resource for {root_profile}:")?;
+    DesiredListEntry::DirectoryCopy(resource).render(out)?;
     if let Some(facts) = orchestration {
         render_orchestration(out, facts)?;
     }
@@ -387,6 +488,7 @@ pub(super) fn render_orchestration(
 
 enum KnownListEntry<'a> {
     File(&'a KnownResource),
+    DirectoryCopy(&'a KnownDirectoryCopy),
     Task {
         id: &'a str,
         task: &'a TaskKnownMember,
@@ -397,6 +499,7 @@ impl<'a> KnownListEntry<'a> {
     fn resource_id(&self) -> &'a str {
         match self {
             Self::File(resource) => resource.resource_id().as_str(),
+            Self::DirectoryCopy(resource) => resource.resource_id.as_str(),
             Self::Task { id, .. } => id,
         }
     }
@@ -407,10 +510,36 @@ pub(super) fn known_resources(
     report: &KnownResourcesReport,
     format: OutputFormat,
 ) -> io::Result<()> {
+    known_resources_with_directory_copies(out, report, &[], format, JsonVersion::CURRENT)
+}
+
+#[allow(dead_code)] // Selected by the CLI at cutover.
+pub(super) fn candidate_known_resources(
+    out: &mut impl Write,
+    report: &CandidateKnownResourcesReport,
+    format: OutputFormat,
+) -> io::Result<()> {
+    known_resources_with_directory_copies(
+        out,
+        &report.existing,
+        &report.directory_copies,
+        format,
+        JsonVersion::V2,
+    )
+}
+
+fn known_resources_with_directory_copies(
+    out: &mut impl Write,
+    report: &KnownResourcesReport,
+    directory_copies: &[KnownDirectoryCopy],
+    format: OutputFormat,
+    version: JsonVersion,
+) -> io::Result<()> {
     let mut entries = report
         .resources
         .iter()
         .map(KnownListEntry::File)
+        .chain(directory_copies.iter().map(KnownListEntry::DirectoryCopy))
         .chain(
             report
                 .tasks
@@ -420,12 +549,13 @@ pub(super) fn known_resources(
         .collect::<Vec<_>>();
     entries.sort_unstable_by_key(KnownListEntry::resource_id);
     if format == OutputFormat::Json {
-        return json::known_resources(out, &entries);
+        return json::known_resources(out, &entries, version);
     }
     writeln!(out, "Known resources: {}", entries.len())?;
     for entry in entries {
         match entry {
             KnownListEntry::File(resource) => render_known_resource(out, resource)?,
+            KnownListEntry::DirectoryCopy(resource) => known_directory_copy(out, resource)?,
             KnownListEntry::Task { id, task } => known_task(out, id, task)?,
         }
     }
@@ -458,6 +588,31 @@ pub(super) fn known_resource(
     resource: &crate::domain::known::KnownResource,
 ) -> io::Result<()> {
     render_known_resource(out, resource)
+}
+
+pub(super) fn known_directory_copy(
+    out: &mut impl Write,
+    resource: &KnownDirectoryCopy,
+) -> io::Result<()> {
+    render_directory_copy(
+        out,
+        resource.resource_id.as_str(),
+        &resource.definition,
+        resource.applied_tree.fingerprint().as_str(),
+    )
+}
+
+fn render_directory_copy(
+    out: &mut impl Write,
+    id: &str,
+    definition: &DirectoryCopyDefinition,
+    fingerprint: &str,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "{id}: directory copy: source {}: target {}: content {fingerprint}",
+        definition.source_path, definition.target_path
+    )
 }
 
 fn render_resolved_resource(
@@ -537,7 +692,16 @@ pub(super) fn plan_json(
     report: &PlanReport,
     observations: &[super::task_observe::ObservationSummary],
 ) -> io::Result<u8> {
-    json::plan(out, report, observations)?;
+    plan_json_with_version(out, report, observations, JsonVersion::CURRENT)
+}
+
+pub(super) fn plan_json_with_version(
+    out: &mut impl Write,
+    report: &PlanReport,
+    observations: &[super::task_observe::ObservationSummary],
+    version: JsonVersion,
+) -> io::Result<u8> {
+    json::plan(out, report, observations, version)?;
     Ok(if report.plan.is_executable() { 0 } else { 2 })
 }
 
@@ -661,9 +825,43 @@ pub(super) fn planned(
                 target_path,
                 reason,
             } => {
+                let detail = match reason {
+                    DirectoryCopyBlockReason::EffectHandoff => {
+                        "effect or identity handoff is unsupported".into()
+                    }
+                    DirectoryCopyBlockReason::Relocation => "relocation is unsupported".into(),
+                    DirectoryCopyBlockReason::InvalidDefinition => "invalid definition".into(),
+                    DirectoryCopyBlockReason::PathConflict(path) => {
+                        format!("conflicting path {}", path.display())
+                    }
+                    DirectoryCopyBlockReason::DisjointnessUnavailable(path) => {
+                        format!("cannot establish disjointness from {}", path.display())
+                    }
+                    DirectoryCopyBlockReason::MatchingUnmanaged(fingerprint) => {
+                        format!("matching unmanaged tree ({})", fingerprint.as_str())
+                    }
+                    DirectoryCopyBlockReason::UnexpectedTarget(observation) => match observation {
+                        DirectoryCopyTarget::Missing => "Target is missing".into(),
+                        DirectoryCopyTarget::NonDirectory => {
+                            "Target is a non-directory entry".into()
+                        }
+                        DirectoryCopyTarget::Complete(fingerprint) => {
+                            format!("unexpected tree ({})", fingerprint.as_str())
+                        }
+                        DirectoryCopyTarget::Unsafe { path } => {
+                            format!("unsafe tree entry at {}", path.display())
+                        }
+                        DirectoryCopyTarget::UnsafeParent { path, safety } => {
+                            format!("unsafe Target parent ({safety:?}) at {}", path.display())
+                        }
+                        DirectoryCopyTarget::Unavailable { path } => {
+                            format!("Target observation unavailable at {}", path.display())
+                        }
+                    },
+                };
                 writeln!(
                     err,
-                    "blocked Directory Copy {resource_id} at {}: {reason:?}",
+                    "blocked Directory Copy {resource_id} at {}: {detail}",
                     target_path.as_path().display()
                 )?;
             }
@@ -848,8 +1046,17 @@ pub(super) fn config_list(
     report: &ConfigurationReport,
     format: OutputFormat,
 ) -> io::Result<u8> {
+    config_list_with_version(out, report, format, JsonVersion::CURRENT)
+}
+
+pub(super) fn config_list_with_version(
+    out: &mut impl Write,
+    report: &ConfigurationReport,
+    format: OutputFormat,
+    version: JsonVersion,
+) -> io::Result<u8> {
     if format == OutputFormat::Json {
-        return json::config_list(out, report).map(|()| 0);
+        return json::config_list(out, report, version).map(|()| 0);
     }
     writeln!(out, "configuration: {}", report.configuration_path)?;
     match &report.default_profile {

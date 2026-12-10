@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::declaration::profile::ProfileDeclaration;
-use crate::state::validate_current_state_bytes;
+use crate::state::validate_schema_seven_file_state_bytes;
 
 const FROM: u32 = 6;
 const TO: u32 = 7;
@@ -11,7 +11,7 @@ const TO: u32 = 7;
 pub(crate) fn validate_schema_six_profile(source: &str) -> Result<(), String> {
     validate_schema_six_file_shape(source)?;
     let candidate = replace_profile_version(source, FROM, TO)?;
-    ProfileDeclaration::parse(&candidate)
+    ProfileDeclaration::parse_schema_seven(&candidate)
         .map(|_| ())
         .map_err(|error| format!("invalid schema-6 profile: {error}"))
 }
@@ -45,11 +45,6 @@ pub(crate) fn convert_profile(source: &str) -> Result<String, String> {
     replace_profile_version(source, FROM, TO)
 }
 
-pub(crate) fn project_profile_to_six(source: &str) -> Result<String, String> {
-    ProfileDeclaration::parse(source).map_err(|error| error.to_string())?;
-    replace_profile_version(source, TO, FROM)
-}
-
 fn replace_profile_version(source: &str, from: u32, to: u32) -> Result<String, String> {
     super::schema_4_to_5::replace_root_schema_version(
         source,
@@ -61,13 +56,13 @@ fn replace_profile_version(source: &str, from: u32, to: u32) -> Result<String, S
 
 pub(crate) fn validate_schema_six_state(source: &[u8]) -> Result<(), String> {
     let candidate = state_candidate(source)?;
-    validate_current_state_bytes(&candidate)
+    validate_schema_seven_file_state_bytes(&candidate)
         .map_err(|error| format!("invalid schema-6 state: {error}"))
 }
 
 pub(crate) fn convert_state(source: &[u8]) -> Result<Vec<u8>, String> {
     let candidate = state_candidate(source)?;
-    validate_current_state_bytes(&candidate)
+    validate_schema_seven_file_state_bytes(&candidate)
         .map_err(|error| format!("invalid schema-6 state: {error}"))?;
     Ok(candidate)
 }

@@ -939,11 +939,18 @@ fn task_state_exit_code(error: &crate::state::task_document::TaskDocumentError) 
 }
 
 fn resolver_exit_code(error: &crate::resolver::ResolverError) -> u8 {
+    use crate::inspection::directory_copy::TreeObservation;
     use crate::resolver::ResolverError;
     match error {
         ResolverError::ReadProfile { .. } | ResolverError::HomeDirectoryIo { .. } => 1,
         ResolverError::ProfileDiscoveryIo { source, .. }
             if source.kind() != io::ErrorKind::NotFound =>
+        {
+            1
+        }
+        ResolverError::DirectoryCopySource { source, .. }
+            if matches!(source.as_ref(), TreeObservation::Unavailable { source, .. }
+                if source.kind() != io::ErrorKind::NotFound) =>
         {
             1
         }
@@ -954,6 +961,28 @@ fn resolver_exit_code(error: &crate::resolver::ResolverError) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_copy_source_io_failure_preserves_inspection_exit_status() {
+        use crate::inspection::directory_copy::TreeObservation;
+        use crate::resolver::ResolverError;
+
+        let fixture = Fixture::new();
+        let path = crate::domain::paths::ResolvedPath::new(fixture.root.join("source")).unwrap();
+        for (kind, expected) in [
+            (io::ErrorKind::PermissionDenied, 1),
+            (io::ErrorKind::NotFound, 2),
+        ] {
+            let error = QueryError::Resolution(ResolverError::DirectoryCopySource {
+                path: path.clone(),
+                source: Box::new(TreeObservation::Unavailable {
+                    path: path.as_path().join("entry"),
+                    source: kind.into(),
+                }),
+            });
+            assert_eq!(query_exit_code(&error), expected);
+        }
+    }
 
     #[test]
     fn task_state_schema_gate_has_distinct_exit_status() {
@@ -2891,3 +2920,6 @@ resources:
         assert!(errors.is_empty());
     }
 }
+
+#[cfg(test)]
+mod migration_candidate_tests;

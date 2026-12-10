@@ -23,6 +23,7 @@ use crate::domain::actual::{CopyTargetObservation, OtherEntryKind, TargetObserva
 use crate::domain::file_copy::ContentFingerprint;
 use crate::domain::file_link::LinkTarget;
 use crate::domain::paths::ResolvedPath;
+use crate::filesystem::MutationCheck;
 use crate::filesystem::normalize_observed_absolute_path;
 
 /// An execution-only parent chain and final name below a canonical root.
@@ -31,6 +32,7 @@ pub(crate) struct ExecutionTarget {
     root_path: ResolvedPath,
     declared_root: ResolvedPath,
     target_path: ResolvedPath,
+    mutation_check: Option<MutationCheck>,
     directories: Vec<OwnedFd>,
     parent_names: Vec<OsString>,
     name: OsString,
@@ -65,6 +67,7 @@ impl ExecutionTarget {
             root_path: root.clone(),
             declared_root: root.clone(),
             target_path: target.clone(),
+            mutation_check: None,
             directories,
             parent_names: names,
             name,
@@ -84,6 +87,39 @@ impl ExecutionTarget {
         context.declared_root = declared_root.clone();
         context.check_association()?;
         Ok(context)
+    }
+
+    pub(crate) fn with_mutation_check(mut self, check: MutationCheck) -> Self {
+        self.mutation_check = Some(check);
+        self
+    }
+
+    fn check_mutation(&self, sibling: Option<&ResolvedPath>) -> io::Result<()> {
+        if let Some(check) = &self.mutation_check {
+            if let Some(sibling) = sibling {
+                check(sibling)?;
+            }
+            check(&self.target_path)?;
+            self.check_association()?;
+        }
+        Ok(())
+    }
+
+    fn check_copy_write(&self, temporary: &OwnedFd) -> io::Result<()> {
+        if self.mutation_check.is_some() {
+            self.check_mutation(None)?;
+            let retained = fstat(temporary)?;
+            let current = statat(self.parent(), &self.name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(current.st_mode) != FileType::RegularFile
+                || current.st_dev != retained.st_dev
+                || current.st_ino != retained.st_ino
+            {
+                return Err(invalid(
+                    "created copy temporary no longer matches its recorded path",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn parent(&self) -> &OwnedFd {
@@ -303,6 +339,7 @@ impl ExecutionTarget {
         Ok(CheckedReplace {
             target: self,
             temporary_name,
+            temporary_path: temporary.clone(),
         })
     }
 
@@ -323,6 +360,7 @@ impl ExecutionTarget {
         Ok(CheckedReplace {
             target: self,
             temporary_name,
+            temporary_path: temporary.clone(),
         })
     }
 
@@ -371,12 +409,18 @@ impl ExecutionTarget {
             ));
         }
         before_attempt()?;
+        self.check_mutation(None)?;
         let temporary = openat(
             self.parent(),
             &self.name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )?;
+        #[cfg(test)]
+        crate::test_support::execution_boundary(
+            crate::test_support::ExecutionBoundary::BeforeTemporaryWrite,
+        )?;
+        self.check_copy_write(&temporary)?;
         let fingerprint = copy_and_fingerprint(source_file, temporary)?;
         if &fingerprint != expected_fingerprint {
             return Err(io::Error::new(
@@ -419,6 +463,7 @@ impl ExecutionTarget {
         #[cfg(target_os = "macos")]
         self.ensure_copy_publication_capability()?;
         before_attempt()?;
+        self.check_mutation(Some(temporary_path))?;
         #[cfg(target_os = "linux")]
         {
             use rustix::fs::{RenameFlags, renameat_with};
@@ -487,6 +532,7 @@ impl ExecutionTarget {
             ));
         }
         before_attempt()?;
+        self.check_mutation(Some(temporary_path))?;
         let result = renameat(self.parent(), &temporary_name, self.parent(), &self.name)
             .map_err(io::Error::from);
         after_attempt(result)
@@ -514,6 +560,7 @@ impl ExecutionTarget {
             ));
         }
         before_attempt()?;
+        self.check_mutation(Some(temporary_path))?;
         let result = renameat(self.parent(), &temporary_name, self.parent(), &self.name)
             .map_err(io::Error::from);
         after_attempt(result)
@@ -536,6 +583,7 @@ impl ExecutionTarget {
             ));
         }
         before_attempt()?;
+        self.check_mutation(None)?;
         let result = symlinkat(link_target.as_path().as_ref(), self.parent(), &self.name)
             .map_err(io::Error::from);
         after_attempt(result)
@@ -563,6 +611,7 @@ impl ExecutionTarget {
         }
         self.require_link(&temporary_name, new_link_target)?;
         before_attempt()?;
+        self.check_mutation(Some(temporary_path))?;
         let result = renameat(self.parent(), &temporary_name, self.parent(), &self.name)
             .map_err(io::Error::from);
         after_attempt(result)
@@ -586,6 +635,7 @@ impl ExecutionTarget {
             ));
         }
         before_attempt()?;
+        self.check_mutation(None)?;
         let result = unlinkat(self.parent(), &self.name, AtFlags::empty()).map_err(io::Error::from);
         after_attempt(result)
     }
@@ -706,6 +756,7 @@ impl CheckedCreate<'_> {
 
     pub(crate) fn attempt(self) -> io::Result<()> {
         before_attempt()?;
+        self.target.check_mutation(None)?;
         let result = symlinkat(
             self.link.as_path().as_ref(),
             self.target.parent(),
@@ -724,6 +775,7 @@ impl CheckedRemove<'_> {
     #[allow(dead_code)] // Consumed by S3/S4; kept executable in primitive tests.
     pub(crate) fn attempt(self) -> io::Result<()> {
         before_attempt()?;
+        self.target.check_mutation(None)?;
         let result = unlinkat(self.target.parent(), &self.target.name, AtFlags::empty())
             .map_err(io::Error::from);
         after_attempt(result)
@@ -734,11 +786,13 @@ impl CheckedRemove<'_> {
 pub(crate) struct CheckedReplace<'a> {
     target: &'a ExecutionTarget,
     temporary_name: OsString,
+    temporary_path: ResolvedPath,
 }
 impl CheckedReplace<'_> {
     #[allow(dead_code)] // Consumed by S4; no lifecycle capability is enabled here.
     pub(crate) fn attempt(self) -> io::Result<()> {
         before_attempt()?;
+        self.target.check_mutation(Some(&self.temporary_path))?;
         let result = renameat(
             self.target.parent(),
             &self.temporary_name,

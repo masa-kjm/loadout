@@ -1,5 +1,6 @@
 //! Unix execution for already-recorded DirectoryLink actions.
 
+use super::file_link::open_mutation_target;
 use crate::domain::actual::TargetObservation;
 use crate::domain::plan::PlannedDirectoryLinkAction;
 use crate::filesystem::ExecutionTarget;
@@ -25,14 +26,22 @@ impl std::fmt::Display for DirectoryLinkExecutionError {
 }
 impl std::error::Error for DirectoryLinkExecutionError {}
 
+#[derive(Clone)]
 pub(crate) struct DirectoryLinkExecutor {
     inspector: FileLinkInspector,
+    mutation_guard: Option<super::MutationGuard>,
 }
 impl DirectoryLinkExecutor {
     pub(crate) fn new(home: &Path) -> Result<Self, TargetInspectionError> {
         Ok(Self {
             inspector: FileLinkInspector::new(home)?,
+            mutation_guard: None,
         })
+    }
+
+    pub(crate) fn with_mutation_guard(mut self, guard: super::MutationGuard) -> Self {
+        self.mutation_guard = Some(guard);
+        self
     }
     fn context(
         &self,
@@ -42,12 +51,8 @@ impl DirectoryLinkExecutor {
             .inspector
             .physical_target_path_for_execution(path)
             .map_err(DirectoryLinkExecutionError::Inspection)?;
-        ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &physical,
-        )
-        .map_err(DirectoryLinkExecutionError::Io)
+        open_mutation_target(&self.inspector, &physical, self.mutation_guard.as_ref())
+            .map_err(DirectoryLinkExecutionError::Io)
     }
     fn expected(
         &self,

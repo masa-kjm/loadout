@@ -112,6 +112,113 @@ pub(crate) fn apply_request(
     apply_request_with_hooks(request, confirm, |_, _| {})
 }
 
+/// File-only entry point for the coordinated schema-8 cutover.
+#[allow(dead_code)]
+pub(crate) fn apply_directory_copy_candidate(
+    request: &super::queries::DeclarationRequest,
+    confirm: impl FnOnce(&Plan) -> bool,
+    report_recovery: &mut dyn FnMut(&str),
+    report_cleanup_issue: &mut dyn FnMut(&crate::inspection::path_claims::ClaimIssue),
+    report_tree_issue: &mut dyn FnMut(&str),
+) -> Result<CandidateFileApply, CandidateFileApplyError> {
+    use super::{directory_copy, task_backend};
+    use crate::inspection::task_approval::ApprovalSet;
+
+    let locked = directory_copy::lock_candidate_apply(request, false)
+        .map_err(CandidateFileApplyError::Preparation)?;
+    if locked.document().contains_task_history() {
+        return Err(CandidateFileApplyError::Preparation(
+            task_backend::TaskApplyPreparationError::Lock(
+                crate::state::task_document::TaskDocumentError::Invalid(
+                    "recorded Task state requires Task-aware apply",
+                ),
+            ),
+        ));
+    }
+    let recovering = locked
+        .document()
+        .operation()
+        .map(|operation| operation.id().to_owned());
+    let prepared = task_backend::prepare_candidate_mixed_recovery(request, locked, false)
+        .map_err(CandidateFileApplyError::Input)?;
+    let approvals = ApprovalSet::new(&[]);
+    let locked = task_backend::recover_candidate_mixed_operation(
+        request,
+        prepared,
+        &approvals,
+        &mut |_, _, _| {},
+        report_cleanup_issue,
+        report_tree_issue,
+    )
+    .map_err(CandidateFileApplyError::Preparation)?;
+    if let Some(id) = recovering {
+        report_recovery(&id);
+    }
+
+    let candidate = directory_copy::resolve_fresh_candidate(request, false)
+        .map_err(CandidateFileApplyError::Input)?;
+    let known = locked
+        .document()
+        .file_known()
+        .map_err(super::queries::QueryError::TaskState)
+        .map_err(CandidateFileApplyError::Input)?;
+    let known_trees = locked
+        .document()
+        .directory_copy_known()
+        .map_err(super::queries::QueryError::TaskState)
+        .map_err(CandidateFileApplyError::Input)?;
+    let candidate_plan =
+        directory_copy::plan_candidate(&candidate, &known, &known_trees, &[], || {
+            let (actual, directory_actual) = directory_copy::observe_existing_files(
+                candidate.existing.desired(),
+                &known,
+                request.context.home_directory().as_path(),
+            )?;
+            Ok((
+                actual,
+                directory_actual,
+                crate::domain::task::TaskActualState::default(),
+            ))
+        })
+        .map_err(CandidateFileApplyError::Input)?;
+    let plan = candidate_plan.plan.clone();
+    let outcome = if plan.is_executable() {
+        Some(
+            task_backend::execute_candidate_mixed_plan(
+                &request.context,
+                locked,
+                &candidate,
+                candidate_plan,
+                approvals,
+                || confirm(&plan),
+                &mut |_, _, _| {},
+                |_, _| {},
+                report_tree_issue,
+            )
+            .map_err(CandidateFileApplyError::Execution)?,
+        )
+    } else {
+        None
+    };
+    Ok(CandidateFileApply { plan, outcome })
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct CandidateFileApply {
+    pub(crate) plan: Plan,
+    /// A blocked plan has no execution outcome.
+    pub(crate) outcome: Option<super::task_backend::MixedApplyOutcome>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) enum CandidateFileApplyError {
+    Input(super::queries::QueryError),
+    Preparation(super::task_backend::TaskApplyPreparationError),
+    Execution(super::task_backend::MixedApplyError),
+}
+
 /// Presents the exact resolved ordering facts belonging to the confirmed Plan.
 pub(crate) fn apply_request_with_desired(
     request: &super::queries::DeclarationRequest,
@@ -1713,18 +1820,30 @@ where
                         false
                     } else if action.directory_link_facts().is_some() {
                         cleanup_executor().is_some_and(|executor| {
+                            let executor = cleanup.mutation_guard(&action).map_or_else(
+                                || executor.clone(),
+                                |guard| executor.clone().with_mutation_guard(guard),
+                            );
                             executor
                                 .cleanup_recorded_directory_link_temporary(&action)
                                 .is_ok()
                         })
                     } else if action.replacement_facts().is_some() {
                         cleanup_executor().is_some_and(|executor| {
+                            let executor = cleanup.mutation_guard(&action).map_or_else(
+                                || executor.clone(),
+                                |guard| executor.clone().with_mutation_guard(guard),
+                            );
                             executor
                                 .cleanup_recorded_replacement_temporary(&action)
                                 .is_ok()
                         })
                     } else {
                         FileCopyExecutor::new(home_directory).is_ok_and(|executor| {
+                            let executor = cleanup.mutation_guard(&action).map_or_else(
+                                || executor.clone(),
+                                |guard| executor.clone().with_mutation_guard(guard),
+                            );
                             executor.cleanup_recorded_temporary(&action).is_ok()
                         })
                     };

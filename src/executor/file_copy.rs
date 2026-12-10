@@ -6,13 +6,13 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+use super::file_link::open_mutation_target;
 use crate::domain::actual::{CopyTargetObservation, TargetObservation};
 use crate::domain::desired::ResolvedResource;
 use crate::domain::file_copy::ContentFingerprint;
 use crate::domain::plan::{
     ActionKind, PlannedEffectHandoff, PlannedFileCopyAction, PlannedResourceAction, TargetCondition,
 };
-use crate::filesystem::ExecutionTarget;
 #[cfg(target_os = "macos")]
 use crate::filesystem::ensure_file_copy_publication_supported;
 use crate::inspection::file_link::{FileLinkInspector, TargetInspectionError};
@@ -23,6 +23,7 @@ use crate::state::operation::RecordedAction;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FileCopyExecutor {
     inspector: FileLinkInspector,
+    mutation_guard: Option<super::MutationGuard>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,7 +37,13 @@ impl FileCopyExecutor {
     pub(crate) fn new(home_directory: &Path) -> Result<Self, TargetInspectionError> {
         Ok(Self {
             inspector: FileLinkInspector::new(home_directory)?,
+            mutation_guard: None,
         })
+    }
+
+    pub(crate) fn with_mutation_guard(mut self, guard: super::MutationGuard) -> Self {
+        self.mutation_guard = Some(guard);
+        self
     }
 
     /// Performs the non-mutating source, target, and platform checks required before recording a copy action.
@@ -298,18 +305,12 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(facts.temporary_path())
             .map_err(CreateCopyExecutionError::TemporaryInspection)?;
-        let target_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &target,
-        )
-        .map_err(CreateCopyExecutionError::Filesystem)?;
-        let temporary_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &temporary,
-        )
-        .map_err(CreateCopyExecutionError::Filesystem)?;
+        let target_context =
+            open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+                .map_err(CreateCopyExecutionError::Filesystem)?;
+        let temporary_context =
+            open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                .map_err(CreateCopyExecutionError::Filesystem)?;
 
         temporary_context
             .copy_source_to_temporary(
@@ -422,18 +423,12 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(facts.temporary_path())
             .map_err(ReplaceCopyExecutionError::TemporaryInspection)?;
-        let target_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &target,
-        )
-        .map_err(ReplaceCopyExecutionError::Filesystem)?;
-        let temporary_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &temporary,
-        )
-        .map_err(ReplaceCopyExecutionError::Filesystem)?;
+        let target_context =
+            open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+                .map_err(ReplaceCopyExecutionError::Filesystem)?;
+        let temporary_context =
+            open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                .map_err(ReplaceCopyExecutionError::Filesystem)?;
         temporary_context
             .copy_source_to_temporary(
                 reverified.physical_root(),
@@ -516,12 +511,8 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(previous.target_path())
             .map_err(RemoveCopyExecutionError::TargetInspection)?;
-        let context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &target,
-        )
-        .map_err(RemoveCopyExecutionError::Filesystem)?;
+        let context = open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+            .map_err(RemoveCopyExecutionError::Filesystem)?;
         context
             .remove_expected_copy(previous.content_fingerprint())
             .map_err(RemoveCopyExecutionError::Filesystem)?;
@@ -623,24 +614,15 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(facts.temporary_path())
             .map_err(RelocateCopyExecutionError::TemporaryInspection)?;
-        let old_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &old_target,
-        )
-        .map_err(RelocateCopyExecutionError::Filesystem)?;
-        let new_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &new_target,
-        )
-        .map_err(RelocateCopyExecutionError::Filesystem)?;
-        let temporary_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &temporary,
-        )
-        .map_err(RelocateCopyExecutionError::Filesystem)?;
+        let old_context =
+            open_mutation_target(&self.inspector, &old_target, self.mutation_guard.as_ref())
+                .map_err(RelocateCopyExecutionError::Filesystem)?;
+        let new_context =
+            open_mutation_target(&self.inspector, &new_target, self.mutation_guard.as_ref())
+                .map_err(RelocateCopyExecutionError::Filesystem)?;
+        let temporary_context =
+            open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                .map_err(RelocateCopyExecutionError::Filesystem)?;
         temporary_context
             .copy_source_to_temporary(
                 source.physical_root(),
@@ -764,18 +746,12 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(temporary_path)
             .map_err(LinkToCopyHandoffExecutionError::TemporaryInspection)?;
-        let target_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &target,
-        )
-        .map_err(LinkToCopyHandoffExecutionError::Filesystem)?;
-        let temporary_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &temporary,
-        )
-        .map_err(LinkToCopyHandoffExecutionError::Filesystem)?;
+        let target_context =
+            open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+                .map_err(LinkToCopyHandoffExecutionError::Filesystem)?;
+        let temporary_context =
+            open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                .map_err(LinkToCopyHandoffExecutionError::Filesystem)?;
         temporary_context
             .copy_source_to_temporary(
                 source.physical_root(),
@@ -898,12 +874,9 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(final_link.target_path())
             .map_err(CopyToLinkHandoffExecutionError::TargetInspection)?;
-        let target_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &target,
-        )
-        .map_err(CopyToLinkHandoffExecutionError::Filesystem)?;
+        let target_context =
+            open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+                .map_err(CopyToLinkHandoffExecutionError::Filesystem)?;
         target_context
             .remove_expected_copy(old_copy.content_fingerprint())
             .map_err(CopyToLinkHandoffExecutionError::Filesystem)?;
@@ -946,12 +919,9 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(temporary_path)
             .map_err(CopyTemporaryCleanupError::Inspection)?;
-        let context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &temporary,
-        )
-        .map_err(CopyTemporaryCleanupError::Filesystem)?;
+        let context =
+            open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                .map_err(CopyTemporaryCleanupError::Filesystem)?;
         match final_effect {
             crate::domain::known::KnownResource::FileCopy(copy) => {
                 let observation = self

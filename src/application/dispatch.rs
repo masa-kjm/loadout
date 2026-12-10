@@ -91,6 +91,28 @@ fn source<'a>(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_guarded(
+    link_executor: &FileLinkExecutor,
+    copy_executor: &FileCopyExecutor,
+    directory_executor: &DirectoryLinkExecutor,
+    resource_action: &PlannedResourceAction,
+    recorded: &RecordedAction,
+    resolved: &ResolvedApplyInput,
+    progress: &mut dyn FnMut(CopyExecutionProgress) -> io::Result<()>,
+    guard: crate::executor::MutationGuard,
+) -> Result<(), ResourceExecutionError> {
+    execute(
+        &link_executor.clone().with_mutation_guard(guard.clone()),
+        &copy_executor.clone().with_mutation_guard(guard.clone()),
+        &directory_executor.clone().with_mutation_guard(guard),
+        resource_action,
+        recorded,
+        resolved,
+        progress,
+    )
+}
+
 pub(super) fn preflight(
     link_executor: &FileLinkExecutor,
     copy_executor: &FileCopyExecutor,

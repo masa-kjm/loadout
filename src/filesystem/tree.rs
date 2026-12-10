@@ -1,4 +1,4 @@
-//! Read-only, retained-handle primitives for complete directory-tree observation.
+//! Retained-handle primitives for complete directory-tree observation and mutation.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -23,6 +23,8 @@ use macos as platform;
 mod unverified;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use unverified as platform;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_mutation;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnsafeTreeEntry {
@@ -38,6 +40,7 @@ pub(crate) enum UnsafeTreeEntry {
 #[derive(Debug)]
 pub(crate) enum EntryError {
     Unsafe(UnsafeTreeEntry),
+    ChangedIdentity,
     Io(io::Error),
 }
 
@@ -64,7 +67,16 @@ pub(crate) struct MountIdentity {
 
 impl TreeHandle {
     pub(crate) fn open_anchor(path: &Path) -> Result<Self, EntryError> {
-        let mut entry = Self::check(platform::open_anchor(path)?)?;
+        Self::check_anchor(platform::open_anchor(path)?)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn open_writable_anchor(path: &Path) -> Result<Self, EntryError> {
+        Self::check_anchor(platform::open_writable_anchor(path)?)
+    }
+
+    fn check_anchor(file: File) -> Result<Self, EntryError> {
+        let mut entry = Self::check(file)?;
         entry.mount = Some(platform::verify_volume(&entry.file)?);
         if !entry.directory {
             return Err(EntryError::Unsafe(UnsafeTreeEntry::SpecialEntry));
@@ -74,6 +86,13 @@ impl TreeHandle {
 
     pub(crate) fn open_child(&self, name: &OsStr) -> Result<Self, EntryError> {
         Self::check(platform::open_child(&self.file, name)?)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn open_writable_directory(&self, name: &OsStr) -> Result<Self, EntryError> {
+        Self::check(super::windows::open_writable_tree_directory(
+            &self.file, name,
+        )?)
     }
 
     fn check(file: File) -> Result<Self, EntryError> {
@@ -107,5 +126,71 @@ impl TreeHandle {
 
     pub(crate) fn require_primary_payload(&self) -> Result<(), EntryError> {
         platform::require_primary_payload(&self.file)
+    }
+
+    pub(crate) fn require_mutation_capability(&self, write: bool) -> Result<(), EntryError> {
+        platform::verify_volume(&self.file)?;
+        platform::require_mutation_capability(&self.file, write)?;
+        Ok(())
+    }
+
+    pub(crate) fn create_directory(&self, name: &OsStr) -> Result<Self, EntryError> {
+        #[cfg(test)]
+        crate::test_support::assert_mutation_allowed();
+        Self::check(platform::create_directory(&self.file, name)?)
+    }
+
+    pub(crate) fn create_file(&self, name: &OsStr) -> Result<Self, EntryError> {
+        #[cfg(test)]
+        crate::test_support::assert_mutation_allowed();
+        Self::check(platform::create_file(&self.file, name)?)
+    }
+
+    pub(crate) fn set_staged_permissions(&self) -> io::Result<()> {
+        #[cfg(test)]
+        crate::test_support::assert_mutation_allowed();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = if self.directory { 0o700 } else { 0o600 };
+            if self.file.metadata()?.permissions().mode() & 0o7777 != mode {
+                self.file
+                    .set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_removal(&self, name: &OsStr, entry: Self) -> Result<Self, EntryError> {
+        let Some(file) = platform::delete_handle(&self.file, name, entry.directory)? else {
+            return Ok(entry);
+        };
+        let current = Self::check(file)?;
+        if entry.directory != current.directory || entry.identity != current.identity {
+            return Err(EntryError::ChangedIdentity);
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn remove_child(&self, name: &OsStr, entry: Self) -> io::Result<()> {
+        #[cfg(test)]
+        crate::test_support::assert_mutation_allowed();
+        platform::remove_child(&self.file, name, &entry.file, entry.directory)
+    }
+
+    pub(crate) fn publish_child(
+        &self,
+        old_name: &OsStr,
+        entry: Self,
+        new_name: &OsStr,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        crate::test_support::assert_mutation_allowed();
+        platform::publish_child(&self.file, old_name, &entry.file, new_name)
+    }
+
+    pub(crate) fn sync_directory(&self) -> io::Result<()> {
+        platform::sync_directory(&self.file)
     }
 }

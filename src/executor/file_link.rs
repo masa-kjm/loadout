@@ -8,6 +8,7 @@ use crate::domain::actual::TargetObservation;
 use crate::domain::file_link::LinkTarget;
 use crate::domain::paths::ResolvedPath;
 use crate::domain::plan::{ActionKind, PlannedAction, TargetCondition};
+use crate::filesystem::ExecutionTarget;
 use crate::filesystem::{
     ensure_file_symbolic_link_creation_supported, ensure_file_symbolic_link_removal_supported,
     ensure_file_symbolic_link_replacement_supported,
@@ -16,10 +17,27 @@ use crate::inspection::file_link::{FileLinkInspector, TargetInspectionError};
 use crate::inspection::source::{SourceVerificationError, VerifiedSource};
 use crate::state::operation::{RecordedAction, RelocationFacts};
 
+pub(super) fn open_mutation_target(
+    inspector: &FileLinkInspector,
+    path: &ResolvedPath,
+    guard: Option<&super::MutationGuard>,
+) -> io::Result<ExecutionTarget> {
+    let mut target = ExecutionTarget::open_with_declared_root(
+        inspector.canonical_home(),
+        inspector.declared_home(),
+        path,
+    )?;
+    if let Some(guard) = guard.cloned() {
+        target = target.with_mutation_check(std::sync::Arc::new(move |path| guard.check(path)));
+    }
+    Ok(target)
+}
+
 /// Executes filesystem effects selected by the planner for one home directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FileLinkExecutor {
     inspector: FileLinkInspector,
+    mutation_guard: Option<super::MutationGuard>,
     #[cfg(test)]
     force_capability_failure: bool,
     #[cfg(test)]
@@ -33,6 +51,7 @@ impl FileLinkExecutor {
     pub(crate) fn new(home_directory: &Path) -> Result<Self, TargetInspectionError> {
         Ok(Self {
             inspector: FileLinkInspector::new(home_directory)?,
+            mutation_guard: None,
             #[cfg(test)]
             force_capability_failure: false,
             #[cfg(test)]
@@ -40,6 +59,11 @@ impl FileLinkExecutor {
             #[cfg(test)]
             force_directory_temporary_cleanup_failure: false,
         })
+    }
+
+    pub(crate) fn with_mutation_guard(mut self, guard: super::MutationGuard) -> Self {
+        self.mutation_guard = Some(guard);
+        self
     }
 
     /// Rechecks and creates exactly one planned `create_link` action.
@@ -59,15 +83,14 @@ impl FileLinkExecutor {
         self.ensure_create_capability(&target_path, &physical_target_path)?;
         #[cfg(any(unix, windows))]
         {
-            use crate::filesystem::ExecutionTarget;
             let inspection_error = |source| TargetInspectionError::TargetMetadata {
                 target_path: target_path.clone(),
                 source,
             };
-            let context = ExecutionTarget::open_with_declared_root(
-                self.inspector.canonical_home(),
-                self.inspector.declared_home(),
+            let context = open_mutation_target(
+                &self.inspector,
                 &physical_target_path,
+                self.mutation_guard.as_ref(),
             )
             .map_err(|error| CreateLinkExecutionError::TargetInspection(inspection_error(error)))?;
             // A rejected recheck is not an attempted create. In particular it
@@ -192,29 +215,22 @@ impl FileLinkExecutor {
         self.ensure_replace_capability(facts.target_path(), &target)?;
         #[cfg(any(unix, windows))]
         {
-            use crate::filesystem::ExecutionTarget;
-            let target_context = ExecutionTarget::open_with_declared_root(
-                self.inspector.canonical_home(),
-                self.inspector.declared_home(),
-                &target,
-            )
-            .map_err(|source| {
-                ReplaceLinkExecutionError::TargetInspection(execution_target_inspection(
-                    facts.target_path(),
-                    source,
-                ))
-            })?;
-            let temporary_context = ExecutionTarget::open_with_declared_root(
-                self.inspector.canonical_home(),
-                self.inspector.declared_home(),
-                &temporary,
-            )
-            .map_err(|source| {
-                ReplaceLinkExecutionError::TemporaryInspection(execution_target_inspection(
-                    facts.temporary_path(),
-                    source,
-                ))
-            })?;
+            let target_context =
+                open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+                    .map_err(|source| {
+                        ReplaceLinkExecutionError::TargetInspection(execution_target_inspection(
+                            facts.target_path(),
+                            source,
+                        ))
+                    })?;
+            let temporary_context =
+                open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                    .map_err(|source| {
+                        ReplaceLinkExecutionError::TemporaryInspection(execution_target_inspection(
+                            facts.temporary_path(),
+                            source,
+                        ))
+                    })?;
             let create = temporary_context
                 .prepare_create(source.physical_root(), facts.new_link_target())
                 .and_then(|checked| checked.attempt_temporary());
@@ -507,33 +523,24 @@ impl FileLinkExecutor {
             .map_err(RelocateLinkExecutionError::NewTargetInspection)?;
         #[cfg(any(unix, windows))]
         {
-            use crate::filesystem::ExecutionTarget;
-            let new_context = ExecutionTarget::open_with_declared_root(
-                self.inspector.canonical_home(),
-                self.inspector.declared_home(),
-                &new_physical,
-            )
-            .map_err(|source| {
-                RelocateLinkExecutionError::NewTargetInspection(execution_target_inspection(
-                    facts.new_target_path(),
-                    source,
-                ))
-            })?;
+            let new_context =
+                open_mutation_target(&self.inspector, &new_physical, self.mutation_guard.as_ref())
+                    .map_err(|source| {
+                        RelocateLinkExecutionError::NewTargetInspection(
+                            execution_target_inspection(facts.new_target_path(), source),
+                        )
+                    })?;
             let old_physical = self
                 .inspector
                 .physical_target_path_for_execution(facts.old_target_path())
                 .map_err(RelocateLinkExecutionError::OldTargetInspection)?;
-            let old_context = ExecutionTarget::open_with_declared_root(
-                self.inspector.canonical_home(),
-                self.inspector.declared_home(),
-                &old_physical,
-            )
-            .map_err(|source| {
-                RelocateLinkExecutionError::OldTargetInspection(execution_target_inspection(
-                    facts.old_target_path(),
-                    source,
-                ))
-            })?;
+            let old_context =
+                open_mutation_target(&self.inspector, &old_physical, self.mutation_guard.as_ref())
+                    .map_err(|source| {
+                        RelocateLinkExecutionError::OldTargetInspection(
+                            execution_target_inspection(facts.old_target_path(), source),
+                        )
+                    })?;
             let create = new_context
                 .prepare_create(source.physical_root(), facts.new_link_target())
                 .and_then(|checked| checked.attempt());
@@ -628,11 +635,10 @@ impl FileLinkExecutor {
 
         #[cfg(any(unix, windows))]
         {
-            use crate::filesystem::ExecutionTarget;
-            let context = ExecutionTarget::open_with_declared_root(
-                self.inspector.canonical_home(),
-                self.inspector.declared_home(),
+            let context = open_mutation_target(
+                &self.inspector,
                 &physical_target_path,
+                self.mutation_guard.as_ref(),
             )
             .map_err(|source| {
                 RemoveLinkExecutionError::TargetInspection(execution_target_inspection(
@@ -691,29 +697,20 @@ impl FileLinkExecutor {
 
         #[cfg(any(unix, windows))]
         {
-            use crate::filesystem::ExecutionTarget;
-            let target_context = ExecutionTarget::open_with_declared_root(
-                self.inspector.canonical_home(),
-                self.inspector.declared_home(),
-                &target,
-            )
-            .map_err(|source| {
-                ReplacementTemporaryCleanupError::TargetInspection(execution_target_inspection(
-                    facts.target_path(),
-                    source,
-                ))
-            })?;
-            let temporary_context = ExecutionTarget::open_with_declared_root(
-                self.inspector.canonical_home(),
-                self.inspector.declared_home(),
-                &temporary,
-            )
-            .map_err(|source| {
-                ReplacementTemporaryCleanupError::TemporaryInspection(execution_target_inspection(
-                    facts.temporary_path(),
-                    source,
-                ))
-            })?;
+            let target_context =
+                open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+                    .map_err(|source| {
+                        ReplacementTemporaryCleanupError::TargetInspection(
+                            execution_target_inspection(facts.target_path(), source),
+                        )
+                    })?;
+            let temporary_context =
+                open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                    .map_err(|source| {
+                        ReplacementTemporaryCleanupError::TemporaryInspection(
+                            execution_target_inspection(facts.temporary_path(), source),
+                        )
+                    })?;
 
             // A missing recorded temporary needs no cleanup. The following recovery
             // classification decides whether the action can be marked failed.
@@ -826,8 +823,6 @@ impl FileLinkExecutor {
 
         #[cfg(windows)]
         {
-            use crate::filesystem::ExecutionTarget;
-
             let target_path = self
                 .inspector
                 .physical_target_path_for_execution(old.target_path())
@@ -836,21 +831,18 @@ impl FileLinkExecutor {
                 .inspector
                 .physical_target_path_for_execution(temporary)
                 .map_err(ReplacementTemporaryCleanupError::TemporaryInspection)?;
-            let target_context = ExecutionTarget::open_with_declared_root(
-                self.inspector.canonical_home(),
-                self.inspector.declared_home(),
-                &target_path,
-            )
-            .map_err(|source| {
-                ReplacementTemporaryCleanupError::TargetInspection(execution_target_inspection(
-                    old.target_path(),
-                    source,
-                ))
-            })?;
-            let temporary_context = ExecutionTarget::open_with_declared_root(
-                self.inspector.canonical_home(),
-                self.inspector.declared_home(),
+            let target_context =
+                open_mutation_target(&self.inspector, &target_path, self.mutation_guard.as_ref())
+                    .map_err(|source| {
+                    ReplacementTemporaryCleanupError::TargetInspection(execution_target_inspection(
+                        old.target_path(),
+                        source,
+                    ))
+                })?;
+            let temporary_context = open_mutation_target(
+                &self.inspector,
                 &temporary_path,
+                self.mutation_guard.as_ref(),
             )
             .map_err(|source| {
                 ReplacementTemporaryCleanupError::TemporaryInspection(execution_target_inspection(
@@ -1614,6 +1606,46 @@ pub(crate) enum ReplacementTemporaryCleanupError {
     },
 }
 
+impl fmt::Display for ReplacementTemporaryCleanupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingRecordedFacts => {
+                formatter.write_str("replacement action has no recorded temporary sibling")
+            }
+            Self::TargetInspection(error) | Self::TemporaryInspection(error) => {
+                error.fmt(formatter)
+            }
+            Self::RemoveCapability(error) => error.fmt(formatter),
+            Self::RemoveAttemptFailed {
+                temporary_path,
+                source,
+                aftermath,
+            } => write!(
+                formatter,
+                "cannot clean up temporary {temporary_path}: {source}; observed {aftermath:?}"
+            ),
+            Self::PostconditionNotMet {
+                temporary_path,
+                observation,
+            } => write!(
+                formatter,
+                "temporary {temporary_path} was not safely observed missing after cleanup: {observation:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReplacementTemporaryCleanupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::TargetInspection(error) | Self::TemporaryInspection(error) => Some(error),
+            Self::RemoveCapability(error) => Some(error),
+            Self::RemoveAttemptFailed { source, .. } => Some(source),
+            Self::MissingRecordedFacts | Self::PostconditionNotMet { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ReplacementMutation {
     TemporaryCreate,
@@ -2086,6 +2118,62 @@ mod tests {
         fn executor(&self) -> FileLinkExecutor {
             FileLinkExecutor::new(&self.path("home")).unwrap()
         }
+
+        #[cfg(target_os = "linux")]
+        fn competing_tree_claims(
+            &self,
+            recorded: &RecordedAction,
+        ) -> crate::domain::path_claims::ClaimContext {
+            use crate::domain::path_claims::{ClaimContext, FileClaim, FileClaimKind};
+
+            fs::create_dir_all(self.path("home/other/tree")).unwrap();
+            let home = ResolvedPath::new(self.path("home")).unwrap();
+            let mut files = [
+                FileClaim {
+                    resource_id: recorded.resource_id().clone(),
+                    path: recorded.target_path().clone(),
+                    kind: FileClaimKind::Target,
+                },
+                FileClaim {
+                    resource_id: FullyQualifiedResourceId::parse("base/competing").unwrap(),
+                    path: ResolvedPath::new(self.path("home/other/tree")).unwrap(),
+                    kind: FileClaimKind::Tree,
+                },
+            ]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+            if let Some(temporary) = recorded.temporary_path() {
+                files.insert(FileClaim {
+                    resource_id: recorded.resource_id().clone(),
+                    path: temporary.clone(),
+                    kind: FileClaimKind::Temporary,
+                });
+            }
+            ClaimContext {
+                declared_home: home.clone(),
+                canonical_home: home,
+                files,
+                protected: Default::default(),
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn change_competing_tree_at_mutation(&self) -> crate::test_support::ExecutionHookGuard {
+            use crate::test_support::{ExecutionBoundary, on_execution_boundary};
+
+            let other = self.path("home/other");
+            let moved = self.path("moved");
+            on_execution_boundary(ExecutionBoundary::AfterFinalRecheck, move || {
+                fs::rename(&other, &moved)?;
+                std::os::unix::fs::symlink(&moved, other)
+            })
+        }
+
+        #[cfg(target_os = "linux")]
+        fn restore_competing_tree(&self) {
+            fs::remove_file(self.path("home/other")).unwrap();
+            fs::rename(self.path("moved"), self.path("home/other")).unwrap();
+        }
     }
 
     impl Drop for TestWorkspace {
@@ -2117,6 +2205,97 @@ mod tests {
         assert_eq!(
             fs::read_link(&target).unwrap(),
             workspace.path("store/git/config")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_guard_rechecks_competing_tree_at_the_mutation_boundary() {
+        use crate::executor::MutationGuard;
+
+        let workspace = TestWorkspace::new();
+        workspace.write("store/git/config", "planned file");
+        let action = workspace.create_action();
+        let recorded = RecordedAction::from_action(&action).unwrap();
+        let source = workspace.verified_source();
+        let guard =
+            MutationGuard::for_action(&workspace.competing_tree_claims(&recorded), &recorded);
+        guard.check(recorded.target_path()).unwrap();
+        let hook = workspace.change_competing_tree_at_mutation();
+
+        let error = workspace
+            .executor()
+            .with_mutation_guard(guard.clone())
+            .execute_create(&action, &source)
+            .unwrap_err();
+        assert!(error.to_string().contains("Directory Copy disjointness"));
+        assert!(fs::symlink_metadata(recorded.target_path().as_ref()).is_err());
+        drop(hook);
+
+        workspace.restore_competing_tree();
+        workspace
+            .executor()
+            .with_mutation_guard(guard)
+            .execute_create(&action, &source)
+            .unwrap();
+        assert_eq!(
+            fs::read_link(recorded.target_path().as_ref()).unwrap(),
+            workspace.path("store/git/config")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_cleanup_rechecks_competing_tree_before_unlink() {
+        use crate::executor::MutationGuard;
+        use std::os::unix::fs::symlink;
+
+        let workspace = TestWorkspace::new();
+        let resource_id = FullyQualifiedResourceId::parse("base/git-config").unwrap();
+        let target = ResolvedPath::new(workspace.path("home/.gitconfig")).unwrap();
+        let temporary = ResolvedPath::new(workspace.path("home/.loadout-temp")).unwrap();
+        let old_source = ResolvedPath::new(workspace.path("store/git/old")).unwrap();
+        let new_source = ResolvedPath::new(workspace.path("store/git/new")).unwrap();
+        workspace.write("store/git/old", "old");
+        workspace.write("store/git/new", "new");
+        symlink(old_source.as_ref(), target.as_ref()).unwrap();
+        symlink(new_source.as_ref(), temporary.as_ref()).unwrap();
+        let action = PlannedAction::replace_link(
+            ResolvedFileLink::new(resource_id.clone(), new_source.clone(), target.clone()).unwrap(),
+            KnownFileLink::from_resolved(
+                &ResolvedFileLink::new(resource_id, old_source.clone(), target.clone()).unwrap(),
+            ),
+        )
+        .unwrap();
+        let recorded = RecordedAction::replace_link(&action, temporary.clone()).unwrap();
+        let guard =
+            MutationGuard::for_action(&workspace.competing_tree_claims(&recorded), &recorded);
+        guard.check(&temporary).unwrap();
+        let hook = workspace.change_competing_tree_at_mutation();
+
+        let executor = workspace.executor().with_mutation_guard(guard);
+        let error = executor
+            .cleanup_recorded_replacement_temporary(&recorded)
+            .unwrap_err();
+        assert!(error.to_string().contains("Directory Copy disjointness"));
+        assert_eq!(
+            fs::read_link(temporary.as_ref()).unwrap(),
+            new_source.as_path()
+        );
+        assert_eq!(
+            fs::read_link(target.as_ref()).unwrap(),
+            old_source.as_path()
+        );
+        drop(hook);
+
+        workspace.restore_competing_tree();
+        executor
+            .cleanup_recorded_replacement_temporary(&recorded)
+            .unwrap();
+        assert!(fs::symlink_metadata(temporary.as_ref()).is_err());
+        assert_eq!(
+            fs::read_link(target.as_ref()).unwrap(),
+            old_source.as_path()
         );
     }
 

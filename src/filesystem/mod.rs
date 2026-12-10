@@ -32,6 +32,10 @@ use windows as platform;
 #[cfg(not(any(unix, windows)))]
 compile_error!("Loadout v0.2 supports only Unix and Windows filesystems");
 
+/// Executor-provided proof checked at a retained-parent mutation boundary.
+pub(crate) type MutationCheck =
+    std::sync::Arc<dyn Fn(&ResolvedPath) -> io::Result<()> + Send + Sync>;
+
 /// The no-follow kind of one filesystem entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NoFollowEntryKind {

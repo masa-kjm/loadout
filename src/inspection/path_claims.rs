@@ -319,6 +319,16 @@ enum NameShape {
     Unproved,
 }
 
+/// A reserved sibling uses the same native name class when a missing final name needs a proof.
+pub(crate) fn use_short_temporary_name(target: &ResolvedPath) -> bool {
+    cfg!(windows)
+        && target
+            .as_path()
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| windows_name_shape(name) == NameShape::Short)
+}
+
 fn windows_name_shape(name: &str) -> NameShape {
     let (stem, extension) = name.split_once('.').unwrap_or((name, ""));
     if stem.is_empty()

@@ -209,6 +209,105 @@ fn legacy_phase_skip_audit_replays_unchanged_in_both_state_generations() {
 }
 
 #[test]
+fn schema_seven_to_eight_migration_preserves_closed_task_audit_and_artifact() {
+    use crate::domain::file_link::ResolvedFileLink;
+    use crate::domain::known::{AppliedBarrier, KnownFileLink, KnownResource};
+    use crate::migration::{MigrationFacade, MigrationRequest};
+    use crate::resolver::ResolverContext;
+
+    let mut directory = Directory::new();
+    directory.0 =
+        ResolvedPath::from_platform_canonicalized(std::fs::canonicalize(&directory.0).unwrap())
+            .unwrap()
+            .into_path_buf();
+    for name in ["state", "profiles", "home"] {
+        std::fs::create_dir(directory.0.join(name)).unwrap();
+    }
+    let state = directory.0.join("state");
+    let config = directory.0.join("config.yaml");
+    std::fs::write(
+        &config,
+        "schema_version: 2\nprofile_discovery: { paths: [profiles] }\nstores: {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.0.join("profiles/root.yaml"),
+        "schema_version: 7\nid: root\nresources: {}\n",
+    )
+    .unwrap();
+    let mut document = TaskStateDocument::empty_generation(7);
+    let file_id = FullyQualifiedResourceId::parse("root/link").unwrap();
+    let file = ResolvedFileLink::new(
+        file_id.clone(),
+        ResolvedPath::new(directory.0.join("absent-source")).unwrap(),
+        ResolvedPath::new(directory.0.join("home").join("absent-target")).unwrap(),
+    )
+    .unwrap();
+    let known = KnownResource::FileLink(KnownFileLink::from_resolved(&file));
+    document.resources.insert(
+        file_id.as_str().to_owned(),
+        ResourceMember::File(PersistedKnownResource::from_known(&known).unwrap()),
+    );
+    document.applied_lifecycle_topology =
+        PersistedTopology::from_topology(&AppliedLifecycleTopology::new(
+            vec![],
+            vec![],
+            vec![AppliedBarrier {
+                id: "stage/root/setup".into(),
+                after: vec![],
+                members: vec![file_id],
+                origin: "stage",
+            }],
+            vec![],
+        ));
+    document
+        .set_operation(running_operation(&state, "legacy", &["root/job"], None))
+        .unwrap();
+    let path = state.join("state.json");
+    std::fs::write(&path, document.snapshot_bytes().unwrap()).unwrap();
+    let context = ResolverContext::new(
+        directory.0.join("home"),
+        directory.0.join("runtime.yaml"),
+        config,
+        state.clone(),
+    )
+    .unwrap();
+    let request = MigrationRequest::new(context, 8);
+    assert!(
+        MigrationFacade::present(&request)
+            .unwrap_err()
+            .to_string()
+            .contains("active operation")
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        document.snapshot_bytes().unwrap()
+    );
+    document
+        .resolve_action_with_id(
+            "legacy",
+            "root/job",
+            ResolutionChoice::Applied,
+            ResolutionObservation::Satisfied,
+            "legacy-audit".into(),
+        )
+        .unwrap();
+    let mut expected = serde_json::to_value(&document).unwrap();
+    let reference = expected["resources"]["root/job"]["effect"]["artifact"]["path"]
+        .as_str()
+        .unwrap();
+    let artifact = state.join(reference).join("manifest.json");
+    let artifact_bytes = std::fs::read(&artifact).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+    let presentation = MigrationFacade::present(&request).unwrap();
+    MigrationFacade::execute(request, &presentation).unwrap();
+    expected["schema_version"] = json!(8);
+    let actual: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(std::fs::read(artifact).unwrap(), artifact_bytes);
+}
+
+#[test]
 fn active_task_recovery_classifies_and_validates_skips_by_operation_generation() {
     let directory = Directory::new();
     let legacy = json!({"kind": "global_abort", "initiating_action_id": "root/a"});

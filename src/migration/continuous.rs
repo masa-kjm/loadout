@@ -14,13 +14,13 @@ use crate::filesystem::is_link_or_reparse_point;
 use crate::resolver::ResolverContext;
 use crate::schema_generation::CURRENT_MANAGED_GENERATION;
 
-use super::{schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7};
+use super::{schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7, schema_7_to_8};
 
 mod profiles;
 mod state;
 
 type ProfileRoute = fn(&str) -> Result<String, String>;
-type StateRoute = fn(&[u8]) -> Result<Vec<u8>, String>;
+type StateRoute = fn(&[u8], &Path) -> Result<Vec<u8>, String>;
 
 #[derive(Clone, Copy)]
 struct Route {
@@ -30,13 +30,13 @@ struct Route {
     state: StateRoute,
 }
 
-fn routes() -> [Route; 4] {
+fn routes() -> [Route; 5] {
     [
         Route {
             from: 3,
             to: 4,
             profile: |source| schema_3_to_4::convert_profile(source).map_err(|e| e.to_string()),
-            state: |source| schema_3_to_4::convert_state(source).map_err(|e| e.to_string()),
+            state: |source, _| schema_3_to_4::convert_state(source).map_err(|e| e.to_string()),
         },
         Route {
             from: 4,
@@ -44,19 +44,27 @@ fn routes() -> [Route; 4] {
             profile: |source| {
                 schema_4_to_5::convert_profile_continuous(source).map_err(|e| e.to_string())
             },
-            state: |source| schema_4_to_5::convert_state(source).map_err(|e| e.to_string()),
+            state: |source, _| schema_4_to_5::convert_state(source).map_err(|e| e.to_string()),
         },
         Route {
             from: 5,
             to: 6,
             profile: schema_5_to_6::profile::convert_profile,
-            state: |source| schema_5_to_6::state::convert_state(source).map_err(|e| e.to_string()),
+            state: |source, _| {
+                schema_5_to_6::state::convert_state(source).map_err(|e| e.to_string())
+            },
         },
         Route {
             from: 6,
             to: 7,
             profile: schema_6_to_7::convert_profile,
-            state: schema_6_to_7::convert_state,
+            state: |source, _| schema_6_to_7::convert_state(source),
+        },
+        Route {
+            from: 7,
+            to: 8,
+            profile: schema_7_to_8::convert_profile,
+            state: schema_7_to_8::convert_state,
         },
     ]
 }
@@ -334,71 +342,11 @@ impl MigrationPlan {
             profiles.push(document);
         }
         validate_composition(&profile_ids, &includes)?;
-        let broadening = if target >= 6
-            && !profiles.iter().any(|document| {
-                profiles::profile_version(std::str::from_utf8(&document.candidate).unwrap_or(""))
-                    .is_ok_and(|version| version == 5)
-            }) {
-            for document in &mut profiles {
-                if target == 7 && document.source_generation == 6 {
-                    let source = std::str::from_utf8(&document.candidate).map_err(|_| {
-                        PlanError::Invalid("converted profile is not UTF-8".to_owned())
-                    })?;
-                    document.candidate = schema_6_to_7::convert_profile(source)
-                        .map_err(PlanError::Invalid)?
-                        .into_bytes();
-                }
-            }
-            Vec::new()
-        } else if target >= 6 {
-            let inventory = profiles
-                .iter()
-                .map(|document| {
-                    let source = std::str::from_utf8(&document.candidate).map_err(|_| {
-                        PlanError::Invalid("converted profile is not UTF-8".to_owned())
-                    })?;
-                    let id = profiles::profile_facts(profiles::profile_version(source)?, source)?.0;
-                    let generation = profiles::profile_version(source)?;
-                    let converted = if generation == 7 {
-                        schema_6_to_7::project_profile_to_six(source).map_err(PlanError::Invalid)?
-                    } else {
-                        source.to_owned()
-                    };
-                    Ok((id, (generation.min(6), converted)))
-                })
-                .collect::<Result<BTreeMap<_, _>, PlanError>>()?;
-            let conversion = schema_5_to_6::profile::convert_inventory(&inventory)
-                .map_err(PlanError::Invalid)?;
-            for document in &mut profiles {
-                let source = std::str::from_utf8(&document.candidate)
-                    .map_err(|_| PlanError::Invalid("converted profile is not UTF-8".to_owned()))?;
-                let id = profiles::profile_facts(profiles::profile_version(source)?, source)?.0;
-                if document.source_generation == 7 {
-                    continue;
-                }
-                let six = &conversion.documents[&id];
-                profiles::profile_facts(6, six)?;
-                document.candidate = if target == 7 {
-                    schema_6_to_7::convert_profile(six)
-                        .map_err(PlanError::Invalid)?
-                        .into_bytes()
-                } else {
-                    six.as_bytes().to_vec()
-                };
-                profiles::profile_facts(
-                    target,
-                    std::str::from_utf8(&document.candidate).map_err(|_| {
-                        PlanError::Invalid("converted profile is not UTF-8".to_owned())
-                    })?,
-                )?;
-            }
-            conversion.broadening
-        } else {
-            Vec::new()
-        };
+        let broadening = profiles::complete_routes(&mut profiles, target, &registry)?;
         profiles::validate_completed_inventory(
             &profiles,
             target,
+            state_generation,
             environment.default_profile(),
             context,
             &environment,
@@ -685,6 +633,9 @@ mod tests {
             ));
             fs::create_dir_all(root.join("profiles")).unwrap();
             fs::create_dir_all(root.join("home")).unwrap();
+            let root = ResolvedPath::from_platform_canonicalized(fs::canonicalize(root).unwrap())
+                .unwrap()
+                .into_path_buf();
             fs::write(
                 root.join("config.yaml"),
                 "schema_version: 2\nprofile_discovery:\n  paths: [profiles]\nstores: {}\n",
@@ -716,6 +667,9 @@ mod tests {
                 ),
                 5 => "{\"schema_version\":5,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
                 6 => "{\"schema_version\":6,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
+                7 | 8 => format!(
+                    "{{\"schema_version\":{generation},\"resources\":{{}},\"applied_lifecycle_topology\":{{\"current\":[],\"historical\":[]}},\"active_operation\":null,\"manual_resolutions\":[]}}"
+                ),
                 _ => panic!("unsupported fixture generation"),
             };
             fs::write(self.root.join("state/state.json"), state).unwrap();
@@ -726,6 +680,80 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[test]
+    fn schema_eight_composes_every_adjacent_route() {
+        for generation in 3..=7 {
+            let fixture = Fixture::new();
+            fixture.state(generation);
+            fixture.profile("base", generation);
+            let mut plan = MigrationPlan::build(&fixture.context, 8).unwrap();
+            let expected: Vec<_> = (generation..8)
+                .map(|version| (version, version + 1))
+                .collect();
+            assert_eq!(plan.state.as_ref().unwrap().route, expected);
+            assert_eq!(plan.profiles[0].route, expected);
+            assert!(!plan.presentation().normal_commands_available);
+            plan.execute_confirmed(&fixture.context).unwrap();
+            assert_eq!(
+                state::state_version(&fs::read(fixture.root.join("state/state.json")).unwrap())
+                    .unwrap(),
+                8
+            );
+            assert_eq!(
+                profiles::profile_version(
+                    &fs::read_to_string(fixture.root.join("profiles/base.yaml")).unwrap()
+                )
+                .unwrap(),
+                8
+            );
+            assert!(
+                MigrationPlan::build(&fixture.context, 8)
+                    .unwrap()
+                    .profiles
+                    .iter()
+                    .all(|profile| !profile.needs_publication())
+            );
+            assert!(MigrationPlan::build(&fixture.context, 7).is_err());
+        }
+    }
+
+    #[test]
+    fn schema_eight_migration_publishes_state_first_and_can_resume_old_profiles() {
+        let fixture = Fixture::new();
+        fixture.state(7);
+        fixture.profile("base", 7);
+        fixture.profile("older", 5);
+        let state_path = fixture.root.join("state/state.json");
+        let base_path = fixture.root.join("profiles/base.yaml");
+        let before = fs::read(&base_path).unwrap();
+        let guard_path = fixture.root.join("profiles/unexpected");
+        let mut plan = MigrationPlan::build(&fixture.context, 8).unwrap();
+        let result = plan.execute_confirmed_with_hook(&fixture.context, |published| {
+            assert_eq!(published, state_path);
+            fs::write(&guard_path, "interrupt after state publication").unwrap();
+        });
+        assert!(matches!(result, Err(PlanError::ConfirmedSnapshotChanged)));
+        assert_eq!(
+            state::state_version(&fs::read(&state_path).unwrap()).unwrap(),
+            8
+        );
+        assert_eq!(fs::read(&base_path).unwrap(), before);
+        fs::remove_file(guard_path).unwrap();
+        let migrated_state = fs::read(&state_path).unwrap();
+        let mut resumed = MigrationPlan::build(&fixture.context, 8).unwrap();
+        assert!(!resumed.state.as_ref().unwrap().needs_publication());
+        resumed.execute_confirmed(&fixture.context).unwrap();
+        assert_eq!(fs::read(state_path).unwrap(), migrated_state);
+        assert_eq!(
+            fs::read_to_string(base_path).unwrap(),
+            String::from_utf8(before).unwrap().replacen(
+                "schema_version: 7",
+                "schema_version: 8",
+                1
+            )
+        );
     }
 
     #[test]

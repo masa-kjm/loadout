@@ -10,10 +10,15 @@ use super::{
     write_report,
 };
 use crate::{
-    application::queries::{QueryError, StatusActual, StatusUnavailable},
+    application::queries::{
+        QueryError, StatusActual, StatusUnavailable, directory_copy::TreeChange,
+    },
     cli::render::{
         KnownListEntry, action_name,
-        inspection::{FileObservation, Inspection, Operation, Row, Skipped, relationship_name},
+        inspection::{
+            FileActual, FileObservation, Inspection, Operation, Row, Skipped, change_name,
+            relationship_name,
+        },
         query_error,
     },
     domain::actual::ActualResource,
@@ -41,6 +46,10 @@ struct StatusRow<'a> {
     desired: Option<ResourceFacts<'a>>,
     known: Option<ResourceFacts<'a>>,
     observations: Vec<Observation<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_changes: Option<Vec<EntryChange<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_changes: Option<Vec<EntryChange<'a>>>,
 }
 
 #[derive(Serialize)]
@@ -48,6 +57,26 @@ struct DiffRow<'a> {
     resource_id: &'a str,
     kind: &'static str,
     observations: Vec<Observation<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_changes: Option<Vec<EntryChange<'a>>>,
+}
+
+#[derive(Serialize)]
+struct EntryChange<'a> {
+    path: &'a [String],
+    change: &'static str,
+}
+
+fn changes(changes: Option<&[TreeChange]>) -> Option<Vec<EntryChange<'_>>> {
+    changes.map(|entries| {
+        entries
+            .iter()
+            .map(|entry| EntryChange {
+                path: &entry.path,
+                change: change_name(entry.change),
+            })
+            .collect()
+    })
 }
 
 #[derive(Serialize)]
@@ -151,14 +180,17 @@ fn file_result<'a>(
             FileResult::Unavailable {
                 reason: "inspector_initialization",
                 message: initialization_error.map(ToString::to_string),
+                failing_path: None,
             }
         }
         StatusActual::Unavailable(StatusUnavailable::Observation(error)) => {
             FileResult::Unavailable {
                 reason: "observation_failed",
                 message: Some(error.to_string()),
+                failing_path: None,
             }
         }
+        StatusActual::NotObserved => unreachable!("an unselected effect has no observation"),
     }
 }
 
@@ -179,7 +211,10 @@ fn observations<'a>(
             comparison: comparison_name(file.source),
             kind: file.kind,
             target_path: ReportPath::new(file.target.as_path()),
-            result: file_result(file.actual, initialization_error),
+            result: match file.actual {
+                FileActual::Existing(actual) => file_result(actual, initialization_error),
+                FileActual::DirectoryCopy(actual) => actual.into(),
+            },
         }));
     }
     observations.sort_by_key(Observation::comparison);
@@ -195,6 +230,9 @@ fn desired<'a>(row: &'a Row<'_>) -> Option<ResourceFacts<'a>> {
             resolution_id: None,
         }));
     }
+    if let Some(tree) = row.directory_copy.and_then(|tree| tree.desired.as_ref()) {
+        return Some(tree.into());
+    }
     row.file
         .and_then(|file| file.desired.as_ref())
         .map(ResourceFacts::from)
@@ -208,6 +246,9 @@ fn known<'a>(row: &'a Row<'_>) -> Option<ResourceFacts<'a>> {
             origin: Some(task.origin.into()),
             resolution_id: task.resolution_id.as_deref(),
         }));
+    }
+    if let Some(tree) = row.directory_copy.and_then(|tree| tree.known.as_ref()) {
+        return Some(tree.into());
     }
     row.file
         .and_then(|file| file.known.as_ref())
@@ -230,11 +271,16 @@ pub(in crate::cli::render) fn render(
                     resource_id: id,
                     kind: file.as_ref().map_or("task", |file| file.kind),
                     observations: observations(id, row, file, report.initialization_error),
+                    target_changes: changes(
+                        row.directory_copy
+                            .and_then(|tree| tree.target_changes.as_deref()),
+                    ),
                 }
             })
             .collect();
         return write_report(
             out,
+            report.version,
             DiffOutput {
                 resources,
                 active_operation,
@@ -255,6 +301,14 @@ pub(in crate::cli::render) fn render(
                 row.file_observation(),
                 report.initialization_error,
             ),
+            source_changes: changes(
+                row.directory_copy
+                    .and_then(|tree| tree.source_changes.as_deref()),
+            ),
+            target_changes: changes(
+                row.directory_copy
+                    .and_then(|tree| tree.target_changes.as_deref()),
+            ),
         })
         .collect();
     let diagnostics = report
@@ -272,6 +326,7 @@ pub(in crate::cli::render) fn render(
         .collect();
     write_report(
         out,
+        report.version,
         StatusOutput {
             profile_id: report.profile_id,
             resources,

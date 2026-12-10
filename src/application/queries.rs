@@ -1,5 +1,8 @@
 //! Read-only application requests. Control-path discovery belongs to the loader.
 
+#[allow(dead_code)]
+pub(crate) mod directory_copy;
+
 use std::{fs, io};
 
 use crate::declaration::environment_config::{EnvironmentConfig, EnvironmentConfigError};
@@ -160,6 +163,7 @@ pub(crate) struct StatusResource {
 pub(crate) enum StatusActual {
     Available(ActualResource),
     Unavailable(StatusUnavailable),
+    NotObserved,
 }
 
 /// The typed reason an Actual observation is unavailable.
@@ -692,10 +696,17 @@ pub(crate) fn configuration_report(
     context: &ResolverContext,
 ) -> Result<ConfigurationReport, QueryError> {
     let configuration = configuration(context)?;
+    configuration_report_for(context, &configuration)
+}
+
+fn configuration_report_for(
+    context: &ResolverContext,
+    configuration: &EnvironmentConfig,
+) -> Result<ConfigurationReport, QueryError> {
     Ok(ConfigurationReport {
         configuration_path: context.environment_config_path().clone(),
         default_profile: configuration.default_profile().map(str::to_owned),
-        stores: resolver::resolved_store_paths(context, &configuration)
+        stores: resolver::resolved_store_paths(context, configuration)
             .map_err(QueryError::Resolution)?,
     })
 }
@@ -705,6 +716,14 @@ pub(crate) fn configuration_value(
     field: &str,
 ) -> Result<ConfigurationValueReport, QueryError> {
     let configuration = configuration(context)?;
+    configuration_value_for(context, &configuration, field)
+}
+
+fn configuration_value_for(
+    context: &ResolverContext,
+    configuration: &EnvironmentConfig,
+    field: &str,
+) -> Result<ConfigurationValueReport, QueryError> {
     if field == "default_profile" {
         return Ok(ConfigurationValueReport {
             configuration_path: context.environment_config_path().clone(),
@@ -719,7 +738,7 @@ pub(crate) fn configuration_value(
     else {
         return Err(QueryError::ConfigField(field.into()));
     };
-    let Some((_, path)) = resolver::resolved_store_paths(context, &configuration)
+    let Some((_, path)) = resolver::resolved_store_paths(context, configuration)
         .map_err(QueryError::Resolution)?
         .into_iter()
         .find(|(id, _)| id == store_id)
@@ -985,6 +1004,15 @@ fn file_status_resources(
     known: &KnownState,
     initialize_inspector: impl FnOnce() -> Result<FileLinkInspector, TargetInspectionError>,
 ) -> (Vec<StatusResource>, Option<TargetInspectionError>) {
+    file_status_resources_for_status(desired, known, initialize_inspector, &Default::default())
+}
+
+fn file_status_resources_for_status(
+    desired: Option<&ResolvedDesired>,
+    known: &KnownState,
+    initialize_inspector: impl FnOnce() -> Result<FileLinkInspector, TargetInspectionError>,
+    known_tree_ids: &std::collections::BTreeSet<&FullyQualifiedResourceId>,
+) -> (Vec<StatusResource>, Option<TargetInspectionError>) {
     let mut desired_by_id = desired
         .into_iter()
         .flat_map(ResolvedDesired::variants)
@@ -1005,13 +1033,17 @@ fn file_status_resources(
     if ids.is_empty() {
         return (Vec::new(), None);
     }
-    let inspector = initialize_inspector();
+    let inspector = ids
+        .iter()
+        .any(|id| !known_tree_ids.contains(id))
+        .then(initialize_inspector);
     let mut resources = Vec::new();
     for id in ids {
         let desired_resource = desired_by_id.remove(&id);
         let known_resource = known_by_id.remove(&id);
         let actual = match &inspector {
-            Ok(inspector) => {
+            _ if known_tree_ids.contains(&id) => StatusActual::NotObserved,
+            Some(Ok(inspector)) => {
                 let result = match (&known_resource, &desired_resource) {
                     (Some(KnownResource::FileLink(known)), _) => inspector
                         .inspect_target_for_expected_link(known.target_path(), known.link_target())
@@ -1050,7 +1082,7 @@ fn file_status_resources(
                     Err(error) => StatusActual::Unavailable(StatusUnavailable::Observation(error)),
                 }
             }
-            Err(_) => StatusActual::Unavailable(StatusUnavailable::InspectorInitialization),
+            _ => StatusActual::Unavailable(StatusUnavailable::InspectorInitialization),
         };
         resources.push(StatusResource {
             resource_id: id,
@@ -1059,7 +1091,7 @@ fn file_status_resources(
             actual,
         });
     }
-    (resources, inspector.err())
+    (resources, inspector.and_then(Result::err))
 }
 
 #[allow(clippy::too_many_arguments)]

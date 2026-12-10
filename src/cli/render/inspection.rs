@@ -3,11 +3,15 @@ use std::{
     io::{self, Write},
 };
 
-use super::{action_name, expected_category, json, observation, query_error};
+use super::{JsonVersion, action_name, expected_category, json, observation, query_error};
 use crate::{
     application::queries::{
         DiffReport, QueryError, StatusActual, StatusDesired, StatusRelationship, StatusReport,
         StatusResource, StatusUnavailable, TaskInspectionReport, TaskStatusResource,
+        directory_copy::{
+            CandidateInspectionReport, DirectoryCopyInspectionRow, DirectoryCopyObservation,
+            TreeChange,
+        },
     },
     cli::{
         args::{InspectionOutput, OutputFormat},
@@ -35,12 +39,14 @@ pub(super) struct Inspection<'a> {
     pub(super) rows: BTreeMap<&'a str, Row<'a>>,
     pub(super) operation: Option<Operation<'a>>,
     diff: bool,
+    pub(super) version: JsonVersion,
 }
 
 #[derive(Default)]
 pub(super) struct Row<'a> {
     pub(super) file: Option<&'a StatusResource>,
     pub(super) task: Option<&'a TaskStatusResource>,
+    pub(super) directory_copy: Option<&'a DirectoryCopyInspectionRow>,
     pub(super) task_observations: Vec<ObservationSummary>,
 }
 
@@ -48,12 +54,31 @@ pub(super) struct FileObservation<'a> {
     pub(super) target: &'a ResolvedPath,
     pub(super) kind: &'static str,
     pub(super) source: TaskObservationSource,
-    pub(super) actual: &'a StatusActual,
+    pub(super) actual: FileActual<'a>,
+}
+
+pub(super) enum FileActual<'a> {
+    Existing(&'a StatusActual),
+    DirectoryCopy(&'a DirectoryCopyObservation),
 }
 
 impl Row<'_> {
     pub(super) fn relationship(&self) -> StatusRelationship {
         use StatusRelationship::*;
+        if let Some(tree) = self.directory_copy {
+            if self.file.is_some() || self.task.is_some() {
+                return DefinitionChanged;
+            }
+            return match (&tree.desired, &tree.known) {
+                (Some(desired), Some(known)) if desired.definition == known.definition => {
+                    DefinitionsMatch
+                }
+                (Some(_), Some(_)) => DefinitionChanged,
+                (Some(_), None) => DesiredOnly,
+                (None, Some(_)) => KnownOnly,
+                (None, None) => unreachable!("directory copy row needs a definition"),
+            };
+        }
         match (self.file, self.task) {
             (Some(_), Some(_)) => DefinitionChanged,
             (Some(file), None) => file.relationship(),
@@ -69,7 +94,24 @@ impl Row<'_> {
     }
 
     pub(super) fn file_observation(&self) -> Option<FileObservation<'_>> {
+        if let Some(tree) = self.directory_copy
+            && let Some(actual) = tree.actual.as_ref()
+        {
+            return Some(FileObservation {
+                target: &tree.target_path,
+                kind: "directory_copy",
+                source: if tree.known.is_some() {
+                    TaskObservationSource::Old
+                } else {
+                    TaskObservationSource::Desired
+                },
+                actual: FileActual::DirectoryCopy(actual),
+            });
+        }
         let file = self.file?;
+        if matches!(file.actual, StatusActual::NotObserved) {
+            return None;
+        }
         let (target, kind, source) = if let Some(known) = &file.known {
             let kind = match known {
                 KnownResource::FileLink(_) => "file_link",
@@ -95,7 +137,7 @@ impl Row<'_> {
             target,
             kind,
             source,
-            actual: &file.actual,
+            actual: FileActual::Existing(&file.actual),
         })
     }
 
@@ -108,6 +150,17 @@ impl Row<'_> {
                 (task.desired.is_none() || task.desired_actual == Some(TaskActual::Satisfied))
                     && (task.known.is_none() || task.known_actual == Some(TaskActual::Satisfied))
             })
+            && self.directory_copy.is_none_or(|tree| {
+                matches!(tree.actual, Some(DirectoryCopyObservation::Expected(_)))
+            })
+    }
+
+    fn has_tree_changes(&self) -> bool {
+        self.directory_copy.is_some_and(|tree| {
+            [&tree.source_changes, &tree.target_changes]
+                .into_iter()
+                .any(|changes| changes.as_ref().is_some_and(|changes| !changes.is_empty()))
+        })
     }
 }
 
@@ -240,6 +293,7 @@ pub(in crate::cli) fn diff(
         rows: file_rows(&report.resources),
         operation: report.active_operation.as_ref().map(Operation::from),
         diff: true,
+        version: JsonVersion::CURRENT,
     };
     inspection.render(out, output)?;
     Ok(u8::from(
@@ -266,6 +320,7 @@ pub(in crate::cli) fn status(
         rows,
         operation: report.active_operation.as_ref().map(Operation::from),
         diff: false,
+        version: JsonVersion::CURRENT,
     }
     .render(out, output)
 }
@@ -277,7 +332,51 @@ pub(in crate::cli) fn task_inspection(
     output: InspectionOutput,
     observed: &[ObservationSummary],
 ) -> io::Result<u8> {
+    task_inspection_with_directory_copies(
+        out,
+        report,
+        &[],
+        diff,
+        output,
+        observed,
+        JsonVersion::CURRENT,
+    )
+}
+
+#[allow(dead_code)] // Selected by the CLI at cutover.
+pub(in crate::cli) fn candidate_inspection(
+    out: &mut impl Write,
+    report: &CandidateInspectionReport,
+    diff: bool,
+    output: InspectionOutput,
+    observed: &[ObservationSummary],
+) -> io::Result<u8> {
+    task_inspection_with_directory_copies(
+        out,
+        &report.existing,
+        &report.directory_copies,
+        diff,
+        output,
+        observed,
+        JsonVersion::V2,
+    )
+}
+
+fn task_inspection_with_directory_copies(
+    out: &mut impl Write,
+    report: &TaskInspectionReport,
+    directory_copies: &[DirectoryCopyInspectionRow],
+    diff: bool,
+    output: InspectionOutput,
+    observed: &[ObservationSummary],
+    version: JsonVersion,
+) -> io::Result<u8> {
     let mut rows = file_rows(&report.file_resources);
+    for tree in directory_copies {
+        rows.entry(tree.resource_id.as_str())
+            .or_default()
+            .directory_copy = Some(tree);
+    }
     let by_comparison: BTreeMap<_, _> = observed
         .iter()
         .map(|entry| ((entry.resource_id.as_str(), entry.source), entry))
@@ -310,10 +409,21 @@ pub(in crate::cli) fn task_inspection(
             .map(Operation::try_from)
             .transpose()?,
         diff,
+        version,
     }
     .render(out, output)?;
     Ok(report.desired_error.as_ref().map_or_else(
-        || u8::from(report.has_unavailable_observation),
+        || {
+            u8::from(
+                report.has_unavailable_observation
+                    || directory_copies.iter().any(|tree| {
+                        matches!(
+                            tree.actual,
+                            Some(DirectoryCopyObservation::Unavailable { .. })
+                        )
+                    }),
+            )
+        },
         crate::cli::query_exit_code,
     ))
 }
@@ -336,7 +446,7 @@ impl Inspection<'_> {
         for (id, row) in &self.rows {
             let expected = row.expected(self.diff);
             healthy += usize::from(expected);
-            if !expected || output.verbose {
+            if !expected || output.verbose || row.has_tree_changes() {
                 row.render(out, id, self.diff, expected, self.initialization_error)?;
             }
         }
@@ -392,11 +502,12 @@ impl Row<'_> {
         if diff {
             writeln!(out, "{id}:")?;
         } else {
-            let conflict = if self.file.is_some() && self.task.is_some() {
-                " (file/task type conflict)"
-            } else {
-                ""
-            };
+            let conflict =
+                if (self.file.is_some() || self.directory_copy.is_some()) && self.task.is_some() {
+                    " (file/task type conflict)"
+                } else {
+                    ""
+                };
             writeln!(
                 out,
                 "{id}: desired-to-known: {}{conflict}",
@@ -406,7 +517,10 @@ impl Row<'_> {
         if let Some(file) = self.file_observation() {
             let prefix = if self.task.is_some() { "file " } else { "" };
             let (category, detail) = match file.actual {
-                StatusActual::Available(actual) => {
+                FileActual::DirectoryCopy(actual) => {
+                    directory_copy_detail(actual, file.source, expected && !diff)
+                }
+                FileActual::Existing(StatusActual::Available(actual)) => {
                     let category = match (file.source, expected_category(actual)) {
                         (TaskObservationSource::Desired, _) => "desired_target_observation",
                         (_, Some(_)) if expected && !diff => "recorded_and_expected",
@@ -415,7 +529,7 @@ impl Row<'_> {
                     };
                     (category, observation(actual))
                 }
-                StatusActual::Unavailable(error) => {
+                FileActual::Existing(StatusActual::Unavailable(error)) => {
                     let message = match error {
                         StatusUnavailable::InspectorInitialization => initialization_error
                             .map_or_else(
@@ -433,6 +547,9 @@ impl Row<'_> {
                         ("unavailable", message)
                     }
                 }
+                FileActual::Existing(StatusActual::NotObserved) => {
+                    unreachable!("an unselected effect has no observation")
+                }
             };
             writeln!(
                 out,
@@ -440,6 +557,12 @@ impl Row<'_> {
                 text_comparison(file.source),
                 file.target
             )?;
+        }
+        if let Some(tree) = self.directory_copy {
+            if !diff {
+                render_tree_changes(out, "Source", tree.source_changes.as_deref())?;
+            }
+            render_tree_changes(out, "Target", tree.target_changes.as_deref())?;
         }
         for task in &self.task_observations {
             let (category, detail) = match (task.source, task.actual) {
@@ -473,6 +596,68 @@ impl Row<'_> {
             )?;
         }
         Ok(())
+    }
+}
+
+fn directory_copy_detail(
+    actual: &DirectoryCopyObservation,
+    source: TaskObservationSource,
+    expected: bool,
+) -> (&'static str, String) {
+    use DirectoryCopyObservation::*;
+    let category = match (source, actual) {
+        (TaskObservationSource::Desired, _) => "desired_target_observation",
+        (_, Expected(_)) if expected => "recorded_and_expected",
+        (_, Expected(_)) => "expected_directory_copy",
+        (_, Unavailable { .. }) => "unavailable",
+        _ => "drifted",
+    };
+    let detail = match actual {
+        Missing => "missing".into(),
+        NonDirectory => "other_entry: regular_file".into(),
+        Expected(fingerprint) => format!("expected_directory_copy ({})", fingerprint.as_str()),
+        MatchingUnmanaged(fingerprint) => format!(
+            "matching_unmanaged_directory_copy ({})",
+            fingerprint.as_str()
+        ),
+        OtherTree(fingerprint) => format!("other_directory_tree ({})", fingerprint.as_str()),
+        UnsafeTree { path } => format!("unsafe_tree at {}", path.display()),
+        UnsafeParent { path, safety } => format!("unsafe_path ({safety:?}) at {}", path.display()),
+        Unavailable { path, message, .. } => path.as_ref().map_or_else(
+            || format!("unavailable: {message}"),
+            |path| format!("unavailable at {}: {message}", path.display()),
+        ),
+    };
+    (category, detail)
+}
+
+fn render_tree_changes(
+    out: &mut impl Write,
+    label: &str,
+    changes: Option<&[TreeChange]>,
+) -> io::Result<()> {
+    if let Some(changes) = changes.filter(|changes| !changes.is_empty()) {
+        writeln!(out, "  {label} changes")?;
+        for change in changes {
+            writeln!(
+                out,
+                "    {} {}",
+                change_name(change.change),
+                change.path.join("/").escape_debug()
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn change_name(
+    change: crate::application::queries::directory_copy::TreeChangeKind,
+) -> &'static str {
+    use crate::application::queries::directory_copy::TreeChangeKind::*;
+    match change {
+        Added => "added",
+        Removed => "removed",
+        Changed => "changed",
     }
 }
 

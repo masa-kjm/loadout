@@ -4,7 +4,7 @@
 
 mod codec;
 pub(crate) mod directory_copy;
-pub(crate) use codec::validate_current_state_bytes;
+pub(crate) use codec::{validate_current_state_bytes, validate_schema_seven_file_state_bytes};
 pub(crate) mod operation;
 pub(crate) mod repository;
 pub(crate) mod task_artifact;

@@ -91,7 +91,11 @@ impl StateDocument {
     }
 
     pub(super) fn into_state(self) -> Result<PersistedState, StateDecodeError> {
-        if self.schema_version != CURRENT_MANAGED_GENERATION {
+        self.into_generation(CURRENT_MANAGED_GENERATION)
+    }
+
+    fn into_generation(self, generation: u32) -> Result<PersistedState, StateDecodeError> {
+        if self.schema_version != generation {
             return Err(StateDecodeError::UnsupportedSchemaVersion {
                 actual: self.schema_version,
             });
@@ -347,6 +351,13 @@ pub(crate) fn validate_current_state_bytes(bytes: &[u8]) -> Result<(), StateDeco
     let document = serde_json::from_slice::<StateDocument>(bytes)
         .map_err(|_| StateDecodeError::InvalidTargetCondition)?;
     document.into_state().map(|_| ())
+}
+
+/// Validates the file-only schema-7 shape used to verify a schema-6 migration candidate.
+pub(crate) fn validate_schema_seven_file_state_bytes(bytes: &[u8]) -> Result<(), StateDecodeError> {
+    let document = serde_json::from_slice::<StateDocument>(bytes)
+        .map_err(|_| StateDecodeError::InvalidTargetCondition)?;
+    document.into_generation(7).map(|_| ())
 }
 
 #[derive(Debug, Deserialize, Serialize)]

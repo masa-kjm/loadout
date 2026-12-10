@@ -1,18 +1,18 @@
 //! State-specific validation before migration publication.
 
-use super::super::{schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7};
+use super::super::{schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7, schema_7_to_8};
 use super::{MigrationPlan, PlanError, PlannedDocument, Route, select_routes};
 use crate::resolver::ResolverContext;
 use crate::state::repository::StateRepository;
-use crate::state::validate_current_state_bytes;
 use serde_json::Value as JsonValue;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(super) fn publish(
     plan: &MigrationPlan,
     context: &ResolverContext,
     document: &PlannedDocument,
 ) -> Result<(), PlanError> {
+    let state_directory = context.state_directory().as_path();
     let repository = StateRepository::new(context.state_directory().clone());
     let locked = repository
         .acquire_exclusive_for_migration()
@@ -27,13 +27,18 @@ pub(super) fn publish(
     }
     locked
         .publish_migration_candidate(&document.source, &document.candidate, |bytes| {
-            validate_state(document.target_generation, bytes).map_err(|error| error.to_string())
+            validate_state(document.target_generation, bytes, state_directory)
+                .map_err(|error| error.to_string())
         })
         .map_err(|error| PlanError::Invalid(error.to_string()))?;
     if super::read_regular(&document.path)? != document.candidate {
         return Err(PlanError::ConfirmedSnapshotChanged);
     }
-    validate_state(document.target_generation, &document.candidate)
+    validate_state(
+        document.target_generation,
+        &document.candidate,
+        state_directory,
+    )
 }
 
 pub(super) fn plan_document(
@@ -44,13 +49,16 @@ pub(super) fn plan_document(
     registry: &[Route],
 ) -> Result<PlannedDocument, PlanError> {
     let route = select_routes(registry, from, target)?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| PlanError::UnsafePath(path.clone()))?;
     let mut candidate = source.clone();
     for edge in &route {
-        candidate = (edge.state)(&candidate).map_err(PlanError::Invalid)?;
-        validate_state(edge.to, &candidate)?;
+        candidate = (edge.state)(&candidate, directory).map_err(PlanError::Invalid)?;
+        validate_state(edge.to, &candidate, directory)?;
     }
     if route.is_empty() {
-        validate_state(from, &candidate)?;
+        validate_state(from, &candidate, directory)?;
     }
     Ok(PlannedDocument {
         path,
@@ -71,7 +79,7 @@ pub(super) fn state_version(source: &[u8]) -> Result<u32, PlanError> {
         .ok_or_else(|| PlanError::Invalid("state has no valid schema_version".to_owned()))
 }
 
-pub(super) fn validate_state(version: u32, source: &[u8]) -> Result<(), PlanError> {
+fn validate_state(version: u32, source: &[u8], directory: &Path) -> Result<(), PlanError> {
     match version {
         3 => schema_3_to_4::convert_state(source)
             .map(|_| ())
@@ -81,21 +89,12 @@ pub(super) fn validate_state(version: u32, source: &[u8]) -> Result<(), PlanErro
         5 => schema_5_to_6::state::validate_schema_five_state(source)
             .map_err(|error| PlanError::Invalid(error.to_string())),
         6 => schema_6_to_7::validate_schema_six_state(source).map_err(PlanError::Invalid),
-        7 => {
-            validate_current_state_bytes(source)
-                .map_err(|error| PlanError::Invalid(error.to_string()))?;
-            let value: JsonValue = serde_json::from_slice(source)
-                .map_err(|error| PlanError::Invalid(error.to_string()))?;
-            if !value["active_operation"].is_null() {
-                return Err(PlanError::Invalid(
-                    "state has an active operation".to_owned(),
-                ));
-            }
-            Ok(())
+        7 | 8 => {
+            schema_7_to_8::validate_state(version, source, directory).map_err(PlanError::Invalid)
         }
         _ => Err(PlanError::UnsupportedGeneration {
             from: version,
-            target: 7,
+            target: 8,
         }),
     }
 }

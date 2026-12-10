@@ -271,19 +271,61 @@ pub(super) fn plan_candidate<E: From<ResolverError>>(
             .filter(|claim| claim.kind == FileClaimKind::Tree)
         {
             if let Err(issue) = claims.verify_disjoint(tree) {
-                diagnostics.push(diagnostic(issue));
+                // An unsafe Target parent prevents tracing this claim without authorizing a tree read.
+                let parent = if issue.kind == ClaimIssueKind::Unavailable
+                    && issue.other == tree.path.as_path()
+                {
+                    crate::inspection::directory_copy::TreePath::open(
+                        claims.declared_home.as_path(),
+                        &claims.canonical_home,
+                        &tree.path,
+                    )
+                    .err()
+                    .and_then(|observation| {
+                        crate::inspection::directory_copy::target_parent_safety(
+                            &claims.canonical_home,
+                            &tree.path,
+                            &observation,
+                        )
+                    })
+                } else {
+                    None
+                };
+                diagnostics.push(if let Some((path, safety)) = parent {
+                    Diagnostic::DirectoryCopyBlocked {
+                        resource_id: tree.resource_id.clone(),
+                        target_path: tree.path.clone(),
+                        reason: DirectoryCopyBlockReason::UnexpectedTarget(
+                            DirectoryCopyTarget::UnsafeParent { path, safety },
+                        ),
+                    }
+                } else {
+                    diagnostic(issue)
+                });
                 continue;
             }
-            let actual =
-                match observe_target(&claims.declared_home, &claims.canonical_home, &tree.path) {
+            let observation =
+                observe_target(&claims.declared_home, &claims.canonical_home, &tree.path);
+            let parent = crate::inspection::directory_copy::target_parent_safety(
+                &claims.canonical_home,
+                &tree.path,
+                &observation,
+            );
+            let actual = if let Some((path, safety)) = parent {
+                DirectoryCopyTarget::UnsafeParent { path, safety }
+            } else {
+                match observation {
                     TreeObservation::Missing => DirectoryCopyTarget::Missing,
                     TreeObservation::NonDirectory => DirectoryCopyTarget::NonDirectory,
                     TreeObservation::Complete(complete) => {
                         DirectoryCopyTarget::Complete(complete.manifest.fingerprint().clone())
                     }
-                    TreeObservation::Unsafe { .. } => DirectoryCopyTarget::Unsafe,
-                    TreeObservation::Unavailable { .. } => DirectoryCopyTarget::Unavailable,
-                };
+                    TreeObservation::Unsafe { path, .. } => DirectoryCopyTarget::Unsafe { path },
+                    TreeObservation::Unavailable { path, .. } => {
+                        DirectoryCopyTarget::Unavailable { path }
+                    }
+                }
+            };
             tree_actual.insert(tree.path.clone(), actual);
         }
     }
@@ -669,6 +711,406 @@ mod tests {
     }
 
     const MAIN: &str = "\n  main: { type: local, properties: { path: store } }\n";
+
+    #[test]
+    fn directory_copy_candidate_mixed_plan_checks_file_link_source_before_observe() {
+        use crate::application::queries::{
+            DeclarationRequest, QueryError, directory_copy as query,
+        };
+        use crate::inspection::task_approval::ApprovalSet;
+        use crate::test_support::{forbid_mutation, forbid_target_inspection};
+
+        let fixture = Fixture::new();
+        write_environment(&fixture, MAIN);
+        let profile = fixture.0.join("profiles/base.yaml");
+        let files = fs::read_to_string(&profile).unwrap() + "
+  link:
+    type: file
+    properties: { kind: file, operation: link, source: { store: main, path: absent }, target: ~/link }
+";
+        fs::write(&profile, &files).unwrap();
+        let request = DeclarationRequest {
+            context: fixture.context(),
+            root: None,
+        };
+        let approvals = ApprovalSet::new(&[]);
+        {
+            let _no_writes = forbid_mutation();
+            let plan = query::plan(&request, &approvals, &mut |_, _, _| {}).unwrap();
+            assert!(plan.plan.is_executable(), "{:?}", plan.plan.diagnostics());
+        }
+        fs::write(
+            &profile,
+            files
+                + "
+  job:
+    type: task
+    properties:
+      observe:
+        run: { process: { executable: /bin/check, arguments: [] } }
+        working_directory: ~/
+      apply:
+        run: { process: { executable: /bin/apply, arguments: [] } }
+        working_directory: ~/
+      persistent: true
+",
+        )
+        .unwrap();
+
+        {
+            let _no_writes = forbid_mutation();
+            let _no_targets = forbid_target_inspection();
+            let missing_source = |error| {
+                matches!(error,
+                    QueryError::Resolution(ResolverError::SourceVerification { resource_id, .. })
+                    if resource_id.as_str() == "base/link"
+                )
+            };
+            assert!(missing_source(query::prepare_plan(&request).unwrap_err()));
+            assert!(missing_source(
+                query::plan(&request, &approvals, &mut |_, _, _| {
+                    panic!("observe must not run when Source is missing");
+                })
+                .unwrap_err()
+            ));
+            assert_eq!(
+                fs::read_dir(request.context.state_directory().as_path())
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
+        fs::write(fixture.0.join("store/absent"), "available source").unwrap();
+        assert_eq!(query::prepare_plan(&request).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn directory_copy_candidate_plan_reports_an_unsafe_parent_before_reading_the_tree() {
+        use crate::application::queries::{DeclarationRequest, directory_copy as query};
+        use crate::domain::actual::ParentSafety;
+        use crate::inspection::task_approval::ApprovalSet;
+        use crate::test_support::{forbid_mutation, forbid_target_inspection};
+
+        let fixture = Fixture::new();
+        write_environment(&fixture, MAIN);
+        let parent = fixture.0.join("home").join("parent");
+        fs::write(&parent, "ordinary file").unwrap();
+        let profile = fixture.0.join("profiles/base.yaml");
+        let body = fs::read_to_string(&profile).unwrap();
+        fs::write(&profile, body.replace("~/target", "~/parent/target")).unwrap();
+        let request = DeclarationRequest {
+            context: fixture.context(),
+            root: None,
+        };
+        let _readonly = forbid_mutation();
+        let _no_tree = forbid_target_inspection();
+        let report = query::plan(&request, &ApprovalSet::new(&[]), &mut |_, _, _| {}).unwrap();
+        assert!(matches!(report.plan.diagnostics(),
+            [Diagnostic::DirectoryCopyBlocked {
+                reason: DirectoryCopyBlockReason::UnexpectedTarget(DirectoryCopyTarget::UnsafeParent {
+                    path, safety: ParentSafety::NotDirectory,
+                }), ..
+            }] if *path == parent
+        ));
+    }
+
+    #[test]
+    fn directory_copy_candidate_queries_keep_their_read_sets() {
+        use crate::application::queries::{
+            DeclarationRequest, ValidationRequest, ValidationSelection, directory_copy as query,
+        };
+        use crate::inspection::task_approval::ApprovalSet;
+        use crate::test_support::{
+            forbid_desired_dependencies, forbid_mutation, forbid_target_inspection,
+        };
+
+        let fixture = Fixture::new();
+        write_environment(&fixture, MAIN);
+        let request = DeclarationRequest {
+            context: fixture.context(),
+            root: None,
+        };
+        let state = request
+            .context
+            .state_directory()
+            .as_path()
+            .join("state.json");
+        fs::write(&state, "invalid state that Desired must ignore").unwrap();
+        {
+            let _readonly = forbid_mutation();
+            let _no_target = forbid_target_inspection();
+            let validation = query::validate(&ValidationRequest {
+                context: fixture.context(),
+                selection: ValidationSelection::All,
+            })
+            .unwrap();
+            assert_eq!(validation.profiles.len(), 2);
+            assert!(validation.profiles.iter().all(|(_, result)| result.is_ok()));
+            let desired = query::desired_resources(&request).unwrap();
+            assert_eq!(
+                desired.directory_copies[0].resource_id.as_str(),
+                "base/tree"
+            );
+            assert_eq!(desired.existing.orchestration.len(), 1);
+            assert!(query::known_resources(request.context.state_directory()).is_err());
+            assert!(query::status(&request, &ApprovalSet::new(&[]), &mut |_, _, _| {}).is_err());
+        }
+        fs::remove_file(&state).unwrap();
+        {
+            let _readonly = forbid_mutation();
+            let approvals = ApprovalSet::new(&[]);
+            let plan = query::plan(&request, &approvals, &mut |_, _, _| {}).unwrap();
+            assert_eq!(
+                plan.plan.resource_actions()[0].kind(),
+                ActionKind::CreateDirectoryCopy
+            );
+        }
+        assert_eq!(
+            fs::read_dir(request.context.state_directory().as_path())
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            fs::read_dir(request.context.home_directory().as_path())
+                .unwrap()
+                .count(),
+            0
+        );
+
+        apply_fixture(&fixture, true, &mut Vec::new()).unwrap();
+        fs::rename(fixture.0.join("store"), fixture.0.join("old-store")).unwrap();
+        fs::rename(fixture.0.join("profiles"), fixture.0.join("old-profiles")).unwrap();
+        fs::remove_file(fixture.0.join("environment.yaml")).unwrap();
+        let before = fs::read(&state).unwrap();
+        {
+            let _readonly = forbid_mutation();
+            let _no_declarations = forbid_desired_dependencies();
+            {
+                let _no_target = forbid_target_inspection();
+                let known = query::known_resources(request.context.state_directory()).unwrap();
+                assert_eq!(known.directory_copies[0].resource_id.as_str(), "base/tree");
+            }
+            let approvals = ApprovalSet::new(&[]);
+            let diff = query::diff(
+                request.context.home_directory(),
+                request.context.state_directory(),
+                &approvals,
+                &mut |_, _, _| {},
+            )
+            .unwrap();
+            let tree = &diff.directory_copies[0];
+            assert!(matches!(
+                tree.actual,
+                Some(query::DirectoryCopyObservation::Expected(_))
+            ));
+            assert_eq!(tree.target_changes, Some(Vec::new()));
+            assert_eq!(tree.source_changes, None);
+        }
+        assert_eq!(fs::read(&state).unwrap(), before);
+        let _no_target = forbid_target_inspection();
+        let partial = query::status(&request, &ApprovalSet::new(&[]), &mut |_, _, _| {}).unwrap();
+        assert!(partial.existing.desired_error.is_some());
+        assert!(partial.directory_copies.is_empty());
+    }
+
+    #[test]
+    fn directory_copy_candidate_status_compares_both_trees_independently_of_definition() {
+        use crate::application::queries::{DeclarationRequest, directory_copy as query};
+        use crate::inspection::task_approval::ApprovalSet;
+        use query::TreeChangeKind::{Added, Changed, Removed};
+
+        let fixture = Fixture::new();
+        write_environment(&fixture, MAIN);
+        let source = fixture.0.join("store/source");
+        fs::create_dir(source.join("old-empty")).unwrap();
+        fs::write(source.join("type"), "old file").unwrap();
+        apply_fixture(&fixture, true, &mut Vec::new()).unwrap();
+        let revised = fixture.0.join("store/revised");
+        fs::create_dir_all(revised.join("new-empty")).unwrap();
+        fs::create_dir(revised.join("type")).unwrap();
+        fs::write(revised.join("data"), "changed").unwrap();
+        let profile = fixture.0.join("profiles/base.yaml");
+        let body = fs::read_to_string(&profile).unwrap();
+        fs::write(profile, body.replace("path: source", "path: revised")).unwrap();
+        let target = fixture.0.join("home/target");
+        fs::create_dir(target.join("operator-empty")).unwrap();
+        fs::remove_file(target.join("type")).unwrap();
+
+        let request = DeclarationRequest {
+            context: fixture.context(),
+            root: None,
+        };
+        let approvals = ApprovalSet::new(&[]);
+        let status = query::status(&request, &approvals, &mut |_, _, _| {}).unwrap();
+        let tree = &status.directory_copies[0];
+        assert_ne!(
+            tree.desired.as_ref().unwrap().definition,
+            tree.known.as_ref().unwrap().definition
+        );
+        let expected = |path: &str, change| query::TreeChange {
+            path: vec![path.into()],
+            change,
+        };
+        assert_eq!(
+            tree.source_changes.as_deref().unwrap(),
+            [
+                expected("data", Changed),
+                expected("new-empty", Added),
+                expected("old-empty", Removed),
+                expected("type", Changed),
+            ]
+        );
+        assert_eq!(
+            tree.target_changes.as_deref().unwrap(),
+            [expected("operator-empty", Added), expected("type", Removed),]
+        );
+        assert!(matches!(
+            tree.actual,
+            Some(query::DirectoryCopyObservation::OtherTree(_))
+        ));
+
+        fs::rename(&target, fixture.0.join("moved-target")).unwrap();
+        let status = query::status(&request, &approvals, &mut |_, _, _| {}).unwrap();
+        let missing = &status.directory_copies[0];
+        assert_eq!(
+            missing.actual,
+            Some(query::DirectoryCopyObservation::Missing)
+        );
+        assert!(missing.target_changes.is_none());
+        assert_eq!(missing.source_changes, tree.source_changes);
+        fs::write(&target, "other entry").unwrap();
+        let status = query::status(&request, &approvals, &mut |_, _, _| {}).unwrap();
+        assert_eq!(
+            status.directory_copies[0].actual,
+            Some(query::DirectoryCopyObservation::NonDirectory)
+        );
+        assert!(status.directory_copies[0].target_changes.is_none());
+
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        let unsafe_entry = target.join("data");
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::symlink(source.join("data"), &unsafe_entry).unwrap();
+        #[cfg(windows)]
+        {
+            fs::write(&unsafe_entry, "payload").unwrap();
+            fs::write(target.join("data:other-stream"), "extra").unwrap();
+        }
+        let status = query::status(&request, &approvals, &mut |_, _, _| {}).unwrap();
+        let unsafe_entry = ResolvedPath::new(unsafe_entry).unwrap().into_path_buf();
+        assert_eq!(
+            status.directory_copies[0].actual,
+            Some(query::DirectoryCopyObservation::UnsafeTree { path: unsafe_entry })
+        );
+        assert!(status.directory_copies[0].target_changes.is_none());
+        assert!(!status.existing.has_unavailable_observation);
+
+        let unavailable_home = fixture.claim("missing-home", FileClaimKind::Tree).path;
+        let diff = query::diff(
+            &unavailable_home,
+            request.context.state_directory(),
+            &approvals,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(diff.existing.has_unavailable_observation);
+        assert!(matches!(
+            diff.directory_copies[0].actual,
+            Some(query::DirectoryCopyObservation::Unavailable { .. })
+        ));
+        assert!(diff.directory_copies[0].target_changes.is_none());
+    }
+
+    #[test]
+    fn directory_copy_candidate_inspection_never_recovers_the_active_operation() {
+        use crate::application::apply::apply_directory_copy_candidate;
+        use crate::application::queries::{
+            DeclarationRequest, QueryError, directory_copy as query,
+        };
+        use crate::application::task_backend::MixedApplyOutcome;
+        use crate::inspection::task_approval::ApprovalSet;
+        use crate::state::task_document::TaskLockedDocument;
+        use crate::test_support::forbid_mutation;
+
+        let fixture = Fixture::new();
+        write_environment(&fixture, MAIN);
+        let candidate = fixture.candidate(MAIN);
+        let planned = plan(&candidate, &[]);
+        let temporary = reserve_tree_temporaries(&planned.plan).unwrap();
+        let (operation, _) = planned
+            .prepare_operation(
+                "prior-tree-operation".into(),
+                candidate.desired_hash().unwrap().as_str().into(),
+                &KnownState::empty(),
+                BTreeMap::new(),
+                temporary,
+            )
+            .unwrap();
+        let request = DeclarationRequest {
+            context: fixture.context(),
+            root: None,
+        };
+        let state_directory = request.context.state_directory();
+        let mut locked = TaskLockedDocument::open_directory_copy(state_directory.clone()).unwrap();
+        locked.begin_directory_copy_operation(operation).unwrap();
+        drop(locked);
+        let state_path = state_directory.as_path().join("state.json");
+        let snapshot = fs::read(&state_path).unwrap();
+        let approvals = ApprovalSet::new(&[]);
+        {
+            let _readonly = forbid_mutation();
+            let status = query::status(&request, &approvals, &mut |_, _, _| {}).unwrap();
+            let summary = status
+                .existing
+                .active_operation
+                .unwrap()
+                .action_summaries()
+                .unwrap();
+            assert_eq!(summary[0].kind, ActionKind::CreateDirectoryCopy);
+            assert_eq!(
+                summary[0].status,
+                crate::state::task_record::TaskActionStatusRecord::Pending
+            );
+            let diff = query::diff(
+                request.context.home_directory(),
+                state_directory,
+                &approvals,
+                &mut |_, _, _| {},
+            )
+            .unwrap();
+            assert_eq!(
+                diff.existing.active_operation.unwrap().id(),
+                "prior-tree-operation"
+            );
+            assert!(
+                matches!(query::plan(&request, &approvals, &mut |_, _, _| {}), Err(QueryError::TaskOperationActive(id)) if id == "prior-tree-operation")
+            );
+        }
+        assert_eq!(fs::read(state_path).unwrap(), snapshot);
+
+        let mut recovered = Vec::new();
+        let outcome = apply_directory_copy_candidate(
+            &request,
+            |_| false,
+            &mut |id| recovered.push(id.to_owned()),
+            &mut |issue| panic!("{issue:?}"),
+            &mut |issue| panic!("{issue}"),
+        )
+        .unwrap();
+        assert_eq!(recovered, ["prior-tree-operation"]);
+        assert_eq!(outcome.outcome, Some(MixedApplyOutcome::Declined));
+        assert_eq!(
+            outcome.plan.resource_actions()[0].kind(),
+            ActionKind::CreateDirectoryCopy
+        );
+        assert_eq!(
+            fs::read_dir(request.context.home_directory().as_path())
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 
     fn apply_fixture(
         fixture: &Fixture,

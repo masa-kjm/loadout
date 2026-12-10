@@ -90,8 +90,16 @@ pub(crate) enum DirectoryCopyTarget {
     Missing,
     Complete(TreeFingerprint),
     NonDirectory,
-    Unsafe,
-    Unavailable,
+    Unsafe {
+        path: std::path::PathBuf,
+    },
+    UnsafeParent {
+        path: std::path::PathBuf,
+        safety: super::actual::ParentSafety,
+    },
+    Unavailable {
+        path: std::path::PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

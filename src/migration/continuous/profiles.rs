@@ -4,11 +4,14 @@ use super::super::{schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7};
 use super::{PlanError, PlannedDocument, Route, routes, select_routes};
 use crate::declaration::environment_config::EnvironmentConfig;
 use crate::declaration::profile::{
-    FileKind, FileOperation, ProfileDeclaration, ValueOrReference, parse_kind, parse_operation,
+    FileKind, FileOperation, ProfileDeclaration, ProfileGeneration, ValueOrReference, parse_kind,
+    parse_operation,
 };
 use crate::domain::ids::{ProfileId, ResourceId, StoreId};
 use crate::domain::paths::SourceRelativePath;
-use crate::resolver::{ResolverContext, validate_migration_inventory};
+use crate::resolver::{
+    ResolverContext, validate_directory_copy_migration_inventory, validate_migration_inventory,
+};
 use serde_yaml::Value as YamlValue;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -38,10 +41,7 @@ pub(super) fn plan_document(
     }
     let route = select_routes(registry, from, target)?;
     let mut candidate = text.to_owned();
-    for edge in &route {
-        if edge.to == 6 || edge.to == 7 {
-            continue;
-        }
+    for edge in route.iter().take_while(|edge| edge.to < 6) {
         candidate = (edge.profile)(&candidate).map_err(PlanError::Invalid)?;
         profile_facts(edge.to, &candidate)?;
     }
@@ -57,6 +57,52 @@ pub(super) fn plan_document(
         id,
         referenced,
     ))
+}
+
+/// Completes the inventory-wide ordering conversion before resuming adjacent document routes.
+pub(super) fn complete_routes(
+    documents: &mut [PlannedDocument],
+    target: u32,
+    registry: &[Route],
+) -> Result<Vec<String>, PlanError> {
+    if target < 6 {
+        return Ok(Vec::new());
+    }
+    let sources = documents
+        .iter()
+        .map(|document| {
+            let text = std::str::from_utf8(&document.candidate)
+                .map_err(|_| PlanError::Invalid("converted profile is not UTF-8".to_owned()))?;
+            let version = profile_version(text)?;
+            let (id, _) = profile_facts(version, text)?;
+            Ok((id, (version, text.to_owned())))
+        })
+        .collect::<Result<Vec<_>, PlanError>>()?;
+    let conversion = sources
+        .iter()
+        .any(|(_, (version, _))| *version == 5)
+        .then(|| schema_5_to_6::profile::convert_inventory(&sources.iter().cloned().collect()))
+        .transpose()
+        .map_err(PlanError::Invalid)?;
+    for (document, (id, (version, mut candidate))) in documents.iter_mut().zip(sources) {
+        let mut current = version;
+        if version == 5 {
+            let converted = conversion
+                .as_ref()
+                .expect("schema-5 inventory was converted");
+            candidate = converted.documents[&id].clone();
+            current = 6;
+            profile_facts(current, &candidate)?;
+        }
+        for edge in select_routes(registry, current, target)? {
+            candidate = (edge.profile)(&candidate).map_err(PlanError::Invalid)?;
+            profile_facts(edge.to, &candidate)?;
+        }
+        document.candidate = candidate.into_bytes();
+    }
+    Ok(conversion
+        .map(|result| result.broadening)
+        .unwrap_or_default())
 }
 
 fn validate_store_references(
@@ -100,6 +146,7 @@ fn validate_store_references(
 pub(super) fn validate_completed_inventory(
     documents: &[PlannedDocument],
     target: u32,
+    state_generation: Option<u32>,
     default_profile: Option<&str>,
     context: &ResolverContext,
     environment: &EnvironmentConfig,
@@ -120,13 +167,7 @@ pub(super) fn validate_completed_inventory(
             .as_ref()
             .map(|documents| documents[&id].clone())
             .unwrap_or_else(|| candidate.to_owned());
-        let current = if target < 7 {
-            schema_6_to_7::convert_profile(&intermediate).map_err(PlanError::Invalid)?
-        } else {
-            intermediate
-        };
-        let declaration = ProfileDeclaration::parse(&current)
-            .map_err(|error| PlanError::Invalid(error.to_string()))?;
+        let declaration = parse_profile(target.max(6), &intermediate)?;
         let id = ProfileId::parse(declaration.id().to_owned())
             .map_err(|error| PlanError::Invalid(error.to_string()))?;
         resolved_declarations.insert(id.clone(), (declaration.clone(), document.path.clone()));
@@ -238,15 +279,64 @@ pub(super) fn validate_completed_inventory(
             }
         }
     }
-    validate_migration_inventory(
-        context,
-        environment,
-        &resolved_declarations,
-        target,
-        default_profile,
-    )
+    if target == 8 {
+        let schema_eight_profiles = source_generations
+            .iter()
+            .filter_map(|(id, generation)| (*generation == 8).then_some(id.clone()))
+            .collect();
+        validate_directory_copy_migration_inventory(
+            context,
+            environment,
+            &resolved_declarations,
+            default_profile,
+            &schema_eight_profiles,
+        )
+    } else {
+        validate_migration_inventory(
+            context,
+            environment,
+            &resolved_declarations,
+            target,
+            default_profile,
+        )
+    }
     .map_err(|error| PlanError::Invalid(error.to_string()))?;
+    // Structural down-conversion cannot reveal an effect supplied by a composed binding.
+    if target == 8 && state_generation.is_some_and(|version| version < 8) {
+        validate_migration_inventory(
+            context,
+            environment,
+            &resolved_declarations,
+            7,
+            default_profile,
+        )
+        .map_err(|error| {
+            PlanError::Invalid(format!(
+                "completed profile bindings are not compatible with older state: {error}"
+            ))
+        })?;
+    }
     Ok(())
+}
+
+fn parse_profile(version: u32, source: &str) -> Result<ProfileDeclaration, PlanError> {
+    match version {
+        6 => {
+            let normalized = schema_6_to_7::convert_profile(source).map_err(PlanError::Invalid)?;
+            ProfileDeclaration::parse_schema_seven(&normalized)
+        }
+        7 => ProfileDeclaration::parse_schema_seven(source),
+        8 => {
+            ProfileDeclaration::parse_generation(source, ProfileGeneration::DirectoryCopyCandidate)
+        }
+        _ => {
+            return Err(PlanError::UnsupportedGeneration {
+                from: version,
+                target: 8,
+            });
+        }
+    }
+    .map_err(|error| PlanError::Invalid(error.to_string()))
 }
 
 pub(super) fn profile_version(source: &str) -> Result<u32, PlanError> {
@@ -270,14 +360,8 @@ pub(super) fn profile_facts(
         4 => schema_4_to_5::profile_facts_continuous(source)
             .map_err(|error| PlanError::Invalid(error.to_string())),
         5 => schema_5_to_6::profile::profile_facts(source).map_err(PlanError::Invalid),
-        6 | 7 => {
-            let normalized = if version == 6 {
-                schema_6_to_7::convert_profile(source).map_err(PlanError::Invalid)?
-            } else {
-                source.to_owned()
-            };
-            let profile = ProfileDeclaration::parse(&normalized)
-                .map_err(|error| PlanError::Invalid(error.to_string()))?;
+        6..=8 => {
+            let profile = parse_profile(version, source)?;
             let id = ProfileId::parse(profile.id().to_owned())
                 .map_err(|error| PlanError::Invalid(error.to_string()))?;
             for parameter in profile.parameters().keys() {
@@ -290,7 +374,10 @@ pub(super) fn profile_facts(
                 let properties = resource.properties();
                 let kind = literal_enum(properties.kind(), parse_kind)?;
                 let operation = literal_enum(properties.operation(), parse_operation)?;
-                if kind == Some(FileKind::Directory) && operation == Some(FileOperation::Copy) {
+                if version < 8
+                    && kind == Some(FileKind::Directory)
+                    && operation == Some(FileOperation::Copy)
+                {
                     return Err(PlanError::Invalid(
                         "directory/copy is not supported".to_owned(),
                     ));
@@ -343,7 +430,7 @@ pub(super) fn profile_facts(
         }
         _ => Err(PlanError::UnsupportedGeneration {
             from: version,
-            target: 7,
+            target: 8,
         }),
     }
 }

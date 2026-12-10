@@ -2,9 +2,9 @@
 
 use super::{
     EnvironmentConfig, FileEffect, FileResolutionMode, ProfileGeneration, ProtectedPaths,
-    ResolvedApplyInput, ResolvedPath, ResolverContext, ResolverError, bind_declarations,
-    bind_target_below, build_apply_input, discover_profiles_for_generation, resolve_bound_inputs,
-    resolve_file_resource, resolve_home_alias,
+    ResolvedApplyInput, ResolvedPath, ResolverContext, ResolverError, TaskResolution,
+    bind_declarations, bind_target_below, build_apply_input, discover_profiles_for_generation,
+    resolve_bound_inputs, resolve_file_resource, resolve_home_alias,
 };
 use crate::domain::desired::ResolvedDesiredError;
 use crate::domain::directory_copy::{DirectoryCopyDefinition, ResolvedDirectoryCopy};
@@ -39,6 +39,7 @@ pub(crate) fn resolve_candidate(
         selected_root,
         true,
         FileResolutionMode::Desired,
+        false,
     )
 }
 
@@ -54,6 +55,27 @@ pub(crate) fn resolve_candidate_for_apply(
         selected_root,
         allow_tasks,
         FileResolutionMode::Apply,
+        false,
+    )
+}
+
+pub(crate) fn resolve_candidate_for_plan(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root: Option<&str>,
+    task_history: bool,
+) -> Result<DirectoryCopyCandidate, ResolverError> {
+    resolve(
+        context,
+        environment,
+        selected_root,
+        true,
+        if task_history {
+            FileResolutionMode::Apply
+        } else {
+            FileResolutionMode::Desired
+        },
+        true,
     )
 }
 
@@ -77,6 +99,7 @@ fn resolve(
     selected_root: Option<&str>,
     allow_tasks: bool,
     mode: FileResolutionMode,
+    verify_links_for_tasks: bool,
 ) -> Result<DirectoryCopyCandidate, ResolverError> {
     let generation = ProfileGeneration::DirectoryCopyCandidate;
     let profiles = discover_profiles_for_generation(context, environment, allow_tasks, generation)?;
@@ -91,7 +114,12 @@ fn resolve(
     let claims = declarations.claim_context(context)?;
     validate_target_claims(&claims)?;
     let (root, resources, tasks, orchestration, checked_instances, exclusions) =
-        resolve_bound_inputs(context, declarations, generation)?;
+        resolve_bound_inputs(context, declarations, generation, TaskResolution::Runtime)?;
+    let mode = if verify_links_for_tasks && !tasks.is_empty() {
+        FileResolutionMode::Apply
+    } else {
+        mode
+    };
     let mut existing = Vec::new();
     let mut directory_copies = Vec::new();
     let mut store_roots = BTreeMap::new();
@@ -136,7 +164,7 @@ fn resolve(
     })
 }
 
-fn validate_target_claims(claims: &ClaimContext) -> Result<(), ResolverError> {
+pub(super) fn validate_target_claims(claims: &ClaimContext) -> Result<(), ResolverError> {
     let mut targets = BTreeMap::new();
     for claim in &claims.files {
         if let Some(first) = targets.insert(&claim.path, &claim.resource_id) {

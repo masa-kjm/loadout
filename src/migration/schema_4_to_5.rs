@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
 
+use saphyr_parser::{Event, Parser};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use serde_yaml::{Mapping as YamlMapping, Value as YamlValue};
@@ -220,153 +222,145 @@ pub(super) fn replace_root_schema_version(
     from: char,
     to: char,
 ) -> Result<String, MigrationError> {
-    let mut result = String::with_capacity(source.len());
-    let mut replaced = false;
-
-    for line in source.split_inclusive('\n') {
-        if !replaced
-            && let Some(value_start) = root_schema_version_value_start(line)
-                .or_else(|| flow_root_schema_version_value_start(line))
-        {
-            let value = &line[value_start..];
-            if let Some(suffix) = value.strip_prefix(from)
-                && (suffix.is_empty()
-                    || suffix.chars().next().is_some_and(char::is_whitespace)
-                    || suffix.starts_with('#')
-                    || suffix.starts_with(',')
-                    || suffix.starts_with('}'))
-            {
-                result.push_str(&line[..value_start]);
-                result.push(to);
-                result.push_str(suffix);
-                replaced = true;
-                continue;
-            }
-        }
-        result.push_str(line);
+    let edit_error = || MigrationError::InvalidSchemaVersionEdit;
+    let from = u64::from(from.to_digit(10).ok_or_else(edit_error)?);
+    let to = u64::from(to.to_digit(10).ok_or_else(edit_error)?);
+    let mut expected: YamlValue = serde_yaml::from_str(source).map_err(MigrationError::Profile)?;
+    if expected.get("schema_version").and_then(YamlValue::as_u64) != Some(from) {
+        return Err(edit_error());
     }
-
-    if !replaced {
-        return Err(MigrationError::InvalidLegacyProfile);
-    }
-    Ok(result)
-}
-
-/// Returns the value offset for the supported top-level YAML spellings of `schema_version`.
-/// The surrounding text is retained exactly so profile migration changes only the numeric value.
-fn root_schema_version_value_start(line: &str) -> Option<usize> {
-    let without_newline = line.strip_suffix('\n').unwrap_or(line);
-    let leading = without_newline.len() - without_newline.trim_start_matches([' ', '\t']).len();
-    let rest = &without_newline[leading..];
-    let key_length = if rest.starts_with("schema_version") {
-        "schema_version".len()
-    } else if rest.starts_with("\"schema_version\"") {
-        "\"schema_version\"".len()
-    } else if rest.starts_with("'schema_version'") {
-        "'schema_version'".len()
-    } else {
-        return None;
+    expected["schema_version"] = YamlValue::from(to);
+    let matches_expected = |candidate: &str| {
+        serde_yaml::from_str::<YamlValue>(candidate).is_ok_and(|parsed| parsed == expected)
     };
-    let after_key = &rest[key_length..];
-    let spaces = after_key.len() - after_key.trim_start_matches([' ', '\t']).len();
-    let after_spaces = &after_key[spaces..];
-    if !after_spaces.starts_with(':') {
-        return None;
+    if let Some(candidate) = replace_scalar_version(source, from, to)
+        && matches_expected(&candidate)
+    {
+        return Ok(candidate);
     }
-    let after_colon = &after_spaces[1..];
-    let value_spaces = after_colon.len() - after_colon.trim_start_matches([' ', '\t']).len();
-    Some(leading + key_length + spaces + 1 + value_spaces)
+
+    // The scalar location follows aliases to their anchors, so locate the root alias token itself.
+    // serde_yaml retains the root mapping's source order.
+    let field_index = expected
+        .as_mapping()
+        .and_then(|mapping| {
+            mapping
+                .keys()
+                .position(|key| key.as_str() == Some("schema_version"))
+        })
+        .ok_or_else(edit_error)?;
+    let range = root_alias_range(source, field_index).ok_or_else(edit_error)?;
+    let mut candidate = source.to_owned();
+    candidate.replace_range(range, &to.to_string());
+    matches_expected(&candidate)
+        .then_some(candidate)
+        .ok_or_else(edit_error)
 }
 
-fn flow_root_schema_version_value_start(line: &str) -> Option<usize> {
-    let mut offset = 0;
-    let bytes = line.as_bytes();
-    while bytes.get(offset).is_some_and(u8::is_ascii_whitespace) {
-        offset += 1;
+fn replace_scalar_version(source: &str, from: u64, to: u64) -> Option<String> {
+    let input = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let start = serde_yaml::from_str::<RootVersionLocation>(input)
+        .err()?
+        .location()?
+        .index()
+        + (source.len() - input.len());
+    let (digits, replacement) = version_digits(source.get(start..)?, from, to)?;
+    let mut candidate = source.to_owned();
+    candidate.replace_range(start + digits.start..start + digits.end, &replacement);
+    Some(candidate)
+}
+
+#[derive(Deserialize)]
+struct RootVersionLocation {
+    #[serde(rename = "schema_version", deserialize_with = "locate_version")]
+    _schema_version: (),
+}
+
+fn locate_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    struct Version;
+
+    impl serde::de::Visitor<'_> for Version {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an integer schema version")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _version: u64) -> Result<(), E> {
+            Err(E::custom("locate the root schema version"))
+        }
     }
-    if bytes.get(offset) != Some(&b'{') {
+
+    deserializer.deserialize_u64(Version)
+}
+
+fn version_digits(value: &str, from: u64, to: u64) -> Option<(Range<usize>, String)> {
+    let mut number = value;
+    // Scalar marks can include YAML node properties before the integer.
+    while number.starts_with('&') || number.starts_with('!') {
+        let end = number.find(char::is_whitespace)?;
+        number = number[end..].trim_start();
+    }
+    if number.starts_with('\'') || number.starts_with('"') {
+        number = &number[1..];
+    }
+    number = number.strip_prefix('+').unwrap_or(number);
+    let (digits, radix) = if let Some(digits) = number.strip_prefix("0x") {
+        (digits, 16)
+    } else if let Some(digits) = number.strip_prefix("0o") {
+        (digits, 8)
+    } else if let Some(digits) = number.strip_prefix("0b") {
+        (digits, 2)
+    } else {
+        (number, 10)
+    };
+    let width = digits
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric())
+        .count();
+    if u64::from_str_radix(&digits[..width], radix).ok() != Some(from) {
         return None;
     }
-    offset += 1;
-    loop {
-        while bytes
-            .get(offset)
-            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b',')
-        {
-            offset += 1;
-        }
-        if bytes.get(offset) == Some(&b'}') || offset >= bytes.len() {
-            return None;
-        }
-        let key_start = offset;
-        let key_end = if matches!(bytes.get(offset), Some(b'\'' | b'"')) {
-            let quote = bytes[offset];
-            offset += 1;
-            let content_start = offset;
-            while bytes.get(offset) != Some(&quote) {
-                offset += 1;
+    let new_digits = match radix {
+        2 => format!("{to:0width$b}"),
+        8 => format!("{to:0width$o}"),
+        16 => format!("{to:0width$x}"),
+        _ => format!("{to:0width$}"),
+    };
+    let start = value.len() - digits.len();
+    Some((start..start + width, new_digits))
+}
+
+fn root_alias_range(source: &str, field_index: usize) -> Option<Range<usize>> {
+    let input = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let prefix_len = source.len() - input.len();
+    let mut depth = 0;
+    let mut root_node = 0;
+    let value_node = field_index * 2 + 1;
+    for parsed in Parser::new_from_str(input) {
+        let (event, span) = parsed.ok()?;
+        match event {
+            Event::Alias(_) if depth == 1 && root_node == value_node => {
+                let mut indices = input.char_indices().chain([(input.len(), '\0')]);
+                let (start, '*') = indices.nth(span.start.index())? else {
+                    return None;
+                };
+                let (end, _) = indices.nth(span.len().checked_sub(1)?)?;
+                return Some(prefix_len + start..prefix_len + end);
             }
-            let content_end = offset;
-            offset += 1;
-            if &line[content_start..content_end] == "schema_version" {
-                content_end
-            } else {
-                key_start
-            }
-        } else {
-            while bytes
-                .get(offset)
-                .is_some_and(|byte| *byte != b':' && !byte.is_ascii_whitespace())
-            {
-                offset += 1;
-            }
-            offset
-        };
-        let key_is_schema = if key_end == key_start {
-            false
-        } else if matches!(bytes.get(key_start), Some(b'\'' | b'"')) {
-            let quote = bytes[key_start];
-            line[key_start + 1..]
-                .find(quote as char)
-                .is_some_and(|length| {
-                    &line[key_start + 1..key_start + 1 + length] == "schema_version"
-                })
-        } else {
-            &line[key_start..key_end] == "schema_version"
-        };
-        while bytes.get(offset).is_some_and(u8::is_ascii_whitespace) {
-            offset += 1;
-        }
-        if bytes.get(offset) != Some(&b':') {
-            return None;
-        }
-        offset += 1;
-        while bytes.get(offset).is_some_and(u8::is_ascii_whitespace) {
-            offset += 1;
-        }
-        if key_is_schema {
-            return Some(offset);
-        }
-        let mut nested = 0_u32;
-        let mut quote = None;
-        while let Some(byte) = bytes.get(offset) {
-            if let Some(expected) = quote {
-                if *byte == expected {
-                    quote = None;
+            Event::Alias(_) | Event::Scalar(..) if depth == 1 => root_node += 1,
+            Event::MappingStart(..) | Event::SequenceStart(..) => {
+                if depth == 1 {
+                    root_node += 1;
                 }
-            } else {
-                match byte {
-                    b'\'' | b'"' => quote = Some(*byte),
-                    b'{' | b'[' => nested += 1,
-                    b'}' | b']' if nested > 0 => nested -= 1,
-                    b',' if nested == 0 => break,
-                    b'}' if nested == 0 => return None,
-                    _ => {}
-                }
+                depth += 1;
             }
-            offset += 1;
+            Event::MappingEnd | Event::SequenceEnd => depth -= 1,
+            Event::DocumentEnd => break,
+            _ => {}
         }
     }
+    None
 }
 
 /// A migration-only failure that leaves original documents authoritative.
@@ -376,6 +370,7 @@ pub(crate) enum MigrationError {
     State(serde_json::Error),
     UnsupportedSchemaVersion { document: &'static str, actual: u64 },
     InvalidLegacyProfile,
+    InvalidSchemaVersionEdit,
     ActiveOperationPresent,
     InvalidConvertedState(String),
 }
@@ -393,6 +388,9 @@ impl fmt::Display for MigrationError {
             ),
             Self::InvalidLegacyProfile => {
                 formatter.write_str("profile is not a complete schema-4 declaration")
+            }
+            Self::InvalidSchemaVersionEdit => {
+                formatter.write_str("could not replace only the root profile schema_version")
             }
             Self::ActiveOperationPresent => {
                 formatter.write_str("state migration requires no active operation")

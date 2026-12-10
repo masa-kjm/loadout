@@ -55,20 +55,7 @@ pub(super) fn resolve_task(
     store: &mut TaskStoreLookup<'_>,
 ) -> Result<ResolvedTaskInput, ResolverError> {
     // Check every reference before pinning sources for any execution in this task.
-    let effect_key = match &properties.effect_key {
-        None => None,
-        Some(TaskEffectKey::Literal(value)) => Some(value.clone()),
-        Some(TaskEffectKey::Parameter(name)) => {
-            let key = resolve_string_parameter(
-                name,
-                instance,
-                instance.definition.as_str(),
-                "properties.effect_key",
-            )?;
-            validate_effect_key(key).map_err(|reason| invalid(&resource_id, reason))?;
-            Some(key.to_owned())
-        }
-    };
+    let effect_key = resolve_effect_key(&resource_id, properties, instance)?;
     let observe_arguments = resolve_arguments(
         &resource_id,
         &properties.observe,
@@ -164,21 +151,8 @@ fn normalize_execution(
     store: &mut TaskStoreLookup<'_>,
     proofs: &mut Vec<TaskSourceProof>,
 ) -> Result<TaskExecution, ResolverError> {
-    let path = if let Some(rest) = declaration.working_directory.strip_prefix("~/") {
-        context.home_directory().as_path().join(rest)
-    } else {
-        let path = Path::new(&declaration.working_directory);
-        if !path.is_absolute() {
-            return Err(invalid(
-                resource_id,
-                "working_directory must be absolute or home-relative",
-            ));
-        }
-        path.to_path_buf()
-    };
-    let working_directory = ResolvedPath::new(path)
-        .map_err(|error| invalid(resource_id, format!("invalid working_directory: {error}")))?;
-    let metadata = fs::metadata(working_directory.as_path()).map_err(|error| {
+    let working_directory = bind_working_directory(resource_id, declaration, context)?;
+    let metadata = fs::metadata(&working_directory).map_err(|error| {
         invalid(
             resource_id,
             format!("working_directory is unavailable: {error}"),
@@ -187,12 +161,6 @@ fn normalize_execution(
     if !metadata.is_dir() {
         return Err(invalid(resource_id, "working_directory is not a directory"));
     }
-    let working_directory = working_directory
-        .as_path()
-        .to_str()
-        .ok_or_else(|| invalid(resource_id, "working_directory must be UTF-8"))?
-        .to_owned();
-
     let run = match &declaration.run {
         DeclaredRun::Process(process) => TaskRun::Process(TaskProcess {
             executable: process.process.executable.clone(),
@@ -251,14 +219,96 @@ fn normalize_execution(
     })
 }
 
-fn pin_file(
+fn resolve_effect_key(
+    resource_id: &FullyQualifiedResourceId,
+    properties: &TaskProperties,
+    instance: &ResolvedInstance,
+) -> Result<Option<String>, ResolverError> {
+    Ok(match &properties.effect_key {
+        None => None,
+        Some(TaskEffectKey::Literal(value)) => Some(value.clone()),
+        Some(TaskEffectKey::Parameter(name)) => {
+            let key = resolve_string_parameter(
+                name,
+                instance,
+                instance.definition.as_str(),
+                "properties.effect_key",
+            )?;
+            validate_effect_key(key).map_err(|reason| invalid(resource_id, reason))?;
+            Some(key.to_owned())
+        }
+    })
+}
+
+fn bind_working_directory(
+    resource_id: &FullyQualifiedResourceId,
+    declaration: &DeclaredExecution,
+    context: &ResolverContext,
+) -> Result<String, ResolverError> {
+    let path = if let Some(rest) = declaration.working_directory.strip_prefix("~/") {
+        context.home_directory().as_path().join(rest)
+    } else {
+        let path = Path::new(&declaration.working_directory);
+        if !path.is_absolute() {
+            return Err(invalid(
+                resource_id,
+                "working_directory must be absolute or home-relative",
+            ));
+        }
+        path.to_path_buf()
+    };
+    let working_directory = ResolvedPath::new(path)
+        .map_err(|error| invalid(resource_id, format!("invalid working_directory: {error}")))?;
+    Ok(working_directory
+        .as_path()
+        .to_str()
+        .ok_or_else(|| invalid(resource_id, "working_directory must be UTF-8"))?
+        .to_owned())
+}
+
+/// Validates bound Task declarations without observing working directories or script files.
+pub(super) fn validate_migration_task(
+    resource_id: &FullyQualifiedResourceId,
+    properties: &TaskProperties,
+    instance: &ResolvedInstance,
+    context: &ResolverContext,
+    store: &mut TaskStoreLookup<'_>,
+) -> Result<(), ResolverError> {
+    resolve_effect_key(resource_id, properties, instance)?;
+    let removal = match &properties.removal {
+        DeclaredRemoval::Persistent => None,
+        DeclaredRemoval::Remove(execution) => Some((TaskSourceRole::Remove, execution.as_ref())),
+    };
+    for (role, execution) in [
+        (TaskSourceRole::Observe, &properties.observe),
+        (TaskSourceRole::Apply, &properties.apply),
+    ]
+    .into_iter()
+    .chain(removal)
+    {
+        resolve_arguments(resource_id, execution, role, instance)?;
+        bind_working_directory(resource_id, execution, context)?;
+        if let DeclaredRun::Script(script) = &execution.run {
+            for file in std::iter::once(&script.script.source).chain(&script.script.helpers) {
+                let (root, path) = bind_script_source(resource_id, file, store)?;
+                super::bind_source_path(&root, &path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bind_script_source(
     resource_id: &FullyQualifiedResourceId,
     declaration: &ScriptSource,
-    role: TaskSourceRole,
     store: &mut TaskStoreLookup<'_>,
-    proofs: &mut Vec<TaskSourceProof>,
-    role_files: &mut BTreeMap<String, String>,
-) -> Result<PinnedTaskFile, ResolverError> {
+) -> Result<
+    (
+        crate::inspection::source::PhysicalStoreRoot,
+        SourceRelativePath,
+    ),
+    ResolverError,
+> {
     let store_id = StoreId::parse(declaration.store.clone())
         .map_err(|error| invalid(resource_id, format!("invalid script store ID: {error}")))?;
     let store = store(&store_id, resource_id)?;
@@ -268,6 +318,18 @@ fn pin_file(
             format!("invalid script source path: {}", declaration.path),
         )
     })?;
+    Ok((store, source_path))
+}
+
+fn pin_file(
+    resource_id: &FullyQualifiedResourceId,
+    declaration: &ScriptSource,
+    role: TaskSourceRole,
+    store: &mut TaskStoreLookup<'_>,
+    proofs: &mut Vec<TaskSourceProof>,
+    role_files: &mut BTreeMap<String, String>,
+) -> Result<PinnedTaskFile, ResolverError> {
+    let (store, source_path) = bind_script_source(resource_id, declaration, store)?;
     let path = source_path.components().join("/");
     let verified = verify_regular_source(&store, &source_path).map_err(|source| {
         ResolverError::SourceVerification {

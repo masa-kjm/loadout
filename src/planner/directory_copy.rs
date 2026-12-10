@@ -264,7 +264,15 @@ mod tests {
             ))
         );
 
-        for actual in [&drifted, &NonDirectory, &Unsafe, &Unavailable] {
+        let failing_path = desired.definition.target_path.as_path().to_owned();
+        for actual in [
+            &drifted,
+            &NonDirectory,
+            &Unsafe {
+                path: failing_path.clone(),
+            },
+            &Unavailable { path: failing_path },
+        ] {
             for (desired, previous) in [
                 (Some(&desired), None),
                 (Some(&desired), Some(&old)),

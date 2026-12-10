@@ -426,6 +426,7 @@ impl TaskStateDocument {
         references
     }
 
+    #[cfg(test)]
     fn empty() -> Self {
         Self::empty_generation(CURRENT_MANAGED_GENERATION)
     }
@@ -468,12 +469,25 @@ impl TaskStateDocument {
     pub(crate) fn load(
         state_directory: &crate::domain::paths::ResolvedPath,
     ) -> Result<Self, TaskDocumentError> {
+        Self::load_generation(state_directory, CURRENT_MANAGED_GENERATION)
+    }
+
+    pub(crate) fn load_directory_copy(
+        state_directory: &crate::domain::paths::ResolvedPath,
+    ) -> Result<Self, TaskDocumentError> {
+        Self::load_generation(state_directory, DIRECTORY_COPY_STATE_SCHEMA)
+    }
+
+    fn load_generation(
+        state_directory: &crate::domain::paths::ResolvedPath,
+        generation: u32,
+    ) -> Result<Self, TaskDocumentError> {
         let bytes = crate::state::repository::StateRepository::new(state_directory.clone())
             .read_task_source_unlocked()
             .map_err(|error| TaskDocumentError::Repository(error.to_string()))?;
         match bytes {
-            Some(bytes) => Self::decode(&bytes, state_directory.as_path()),
-            None => Ok(Self::empty()),
+            Some(bytes) => Self::decode_generation(&bytes, state_directory.as_path(), generation),
+            None => Ok(Self::empty_generation(generation)),
         }
     }
 
@@ -1848,7 +1862,17 @@ impl TaskLockedDocument {
                 }
             }
         }
-        self.transition(|state| state.transition_directory_copy(action_id, progress))
+        self.transition(|state| {
+            state.transition_directory_copy(action_id, progress)?;
+            if matches!(progress, Failed | RecoveredFailed | Uncertain | BlockGuard) {
+                state
+                    .active_operation
+                    .as_mut()
+                    .expect("transition requires an active operation")
+                    .skip_pending_after_action(action_id)?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn recover_unstarted_directory_copy(

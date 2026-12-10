@@ -89,9 +89,13 @@ mod execution_hooks {
         BeforeFinalRecheck,
         AfterFinalRecheck,
         AfterMutationAttempt,
+        BeforeTemporaryWrite,
         AfterTemporaryCreation,
         BeforeReplacementRenameRecheck,
         BeforeDirectoryRemoval,
+        AfterRemovalDisjointnessCheck,
+        BeforeDirectorySync,
+        AfterRecoverySync,
         BeforeRelocateRemovalRecheck,
         BeforePostObservation,
         BeforeCommit,
@@ -119,16 +123,19 @@ mod execution_hooks {
         }
     }
     pub(crate) fn execution_boundary(boundary: ExecutionBoundary) -> std::io::Result<()> {
-        let hook = EXECUTION_HOOK.with_borrow_mut(|slot| {
+        if let Some(hook) = take_execution_hook(boundary) {
+            hook()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_execution_hook(boundary: ExecutionBoundary) -> Option<ExecutionHook> {
+        EXECUTION_HOOK.with_borrow_mut(|slot| {
             if slot.as_ref().is_some_and(|(at, _)| *at == boundary) {
                 slot.take().map(|(_, hook)| hook)
             } else {
                 None
             }
-        });
-        if let Some(hook) = hook {
-            hook()?;
-        }
-        Ok(())
+        })
     }
 }

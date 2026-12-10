@@ -1,5 +1,10 @@
 //! Candidate apply preparation and planning shared by file-only and mixed-effect apply.
 
+mod execution;
+pub(super) use execution::{
+    TreeActionError, execute_tree, preflight_tree, recover_tree, reserve_tree_temporaries,
+};
+
 use std::collections::BTreeMap;
 
 use crate::domain::actual::ActualState;
@@ -127,6 +132,18 @@ pub(super) enum RecoveryCleanup<'a> {
 }
 
 impl RecoveryCleanup<'_> {
+    pub(super) fn mutation_guard(
+        self,
+        action: &RecordedAction,
+    ) -> Option<crate::executor::MutationGuard> {
+        match self {
+            Self::Guarded(Some(claims)) => {
+                Some(crate::executor::MutationGuard::for_action(claims, action))
+            }
+            Self::Legacy | Self::Guarded(None) => None,
+        }
+    }
+
     pub(super) fn check(
         self,
         action: &RecordedAction,
@@ -174,6 +191,33 @@ impl RecoveryCleanup<'_> {
 pub(super) struct CandidatePlan {
     pub(super) plan: Plan,
     pub(super) claims: ClaimContext,
+}
+
+/// Checks managed input generations before acquiring or creating a state lock.
+pub(super) fn lock_candidate_apply(
+    request: &super::queries::DeclarationRequest,
+    allow_tasks: bool,
+) -> Result<
+    crate::state::task_document::TaskLockedDocument,
+    super::task_backend::TaskApplyPreparationError,
+> {
+    use super::queries::{QueryError, load_environment};
+    use super::task_backend::TaskApplyPreparationError;
+    use crate::state::task_document::{TaskLockedDocument, TaskStateDocument};
+
+    let environment =
+        load_environment(&request.context).map_err(TaskApplyPreparationError::Query)?;
+    crate::resolver::directory_copy::validate_candidate_profile_schemas(
+        &request.context,
+        &environment,
+        allow_tasks,
+    )
+    .map_err(|error| TaskApplyPreparationError::Query(QueryError::Resolution(error)))?;
+    let state_directory = request.context.state_directory();
+    TaskStateDocument::load_directory_copy(state_directory)
+        .map_err(|error| TaskApplyPreparationError::Query(QueryError::TaskState(error)))?;
+    TaskLockedDocument::open_directory_copy(state_directory.clone())
+        .map_err(TaskApplyPreparationError::Lock)
 }
 
 pub(super) fn resolve_fresh_candidate(
@@ -625,6 +669,778 @@ mod tests {
     }
 
     const MAIN: &str = "\n  main: { type: local, properties: { path: store } }\n";
+
+    fn apply_fixture(
+        fixture: &Fixture,
+        confirm: bool,
+        issues: &mut Vec<String>,
+    ) -> Result<
+        crate::application::apply::CandidateFileApply,
+        crate::application::apply::CandidateFileApplyError,
+    > {
+        let request = super::super::queries::DeclarationRequest {
+            context: fixture.context(),
+            root: None,
+        };
+        crate::application::apply::apply_directory_copy_candidate(
+            &request,
+            |_| confirm,
+            &mut |_| {},
+            &mut |issue| panic!("unexpected claim issue: {issue:?}"),
+            &mut |issue| issues.push(issue.to_owned()),
+        )
+    }
+
+    fn write_environment(fixture: &Fixture, stores: &str) {
+        fs::write(fixture.0.join("environment.yaml"), format!(
+            "schema_version: 2\ndefault_profile: base\nprofile_discovery: {{ paths: [profiles] }}\nstores:{stores}"
+        )).unwrap();
+    }
+
+    #[test]
+    fn directory_copy_file_apply_materializes_replaces_and_withdraws_without_old_store() {
+        use crate::application::task_backend::MixedApplyOutcome;
+        use crate::state::task_document::TaskStateDocument;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        write_environment(&fixture, MAIN);
+        let home = fixture.0.join("home");
+        let source = fixture.0.join("store/source");
+        let target = home.join("target");
+        let state_dir = fixture.context().state_directory().clone();
+        let file = source.join("data");
+        #[cfg(unix)]
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir(source.join("empty")).unwrap();
+        let mut issues = Vec::new();
+
+        let declined = apply_fixture(&fixture, false, &mut issues).unwrap();
+        assert_eq!(declined.outcome, Some(MixedApplyOutcome::Declined));
+        assert!(
+            TaskStateDocument::load_directory_copy(&state_dir)
+                .unwrap()
+                .operation()
+                .is_none()
+        );
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+
+        let applied = apply_fixture(&fixture, true, &mut issues).unwrap();
+        assert_eq!(
+            applied.outcome,
+            Some(MixedApplyOutcome::Applied(vec!["base/tree".into()]))
+        );
+        assert_eq!(fs::read_to_string(target.join("data")).unwrap(), "fixture");
+        assert!(target.join("empty").is_dir());
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(target.join("data"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+        let noop = apply_fixture(&fixture, true, &mut issues).unwrap();
+        assert_eq!(noop.plan.resource_actions()[0].kind(), ActionKind::Noop);
+
+        fs::remove_file(&file).unwrap();
+        fs::write(source.join("new"), "changed").unwrap();
+        let replaced = apply_fixture(&fixture, true, &mut issues).unwrap();
+        assert_eq!(
+            replaced.plan.resource_actions()[0].kind(),
+            ActionKind::ReplaceDirectoryCopy
+        );
+        assert_eq!(fs::read_to_string(target.join("new")).unwrap(), "changed");
+        assert!(!target.join("data").exists());
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+
+        fixture.profile(false);
+        write_environment(&fixture, " {}\n");
+        fs::rename(fixture.0.join("store"), fixture.0.join("former-store")).unwrap();
+        let withdrawn = apply_fixture(&fixture, true, &mut issues).unwrap();
+        assert_eq!(
+            withdrawn.plan.resource_actions()[0].kind(),
+            ActionKind::RemoveDirectoryCopy
+        );
+        assert!(
+            TaskStateDocument::load_directory_copy(&state_dir)
+                .unwrap()
+                .directory_copy_known()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn directory_copy_forget_missing_requires_proof_for_an_unused_configured_store() {
+        use crate::application::task_backend::MixedApplyOutcome;
+        use crate::state::task_document::TaskStateDocument;
+
+        let fixture = Fixture::new();
+        write_environment(&fixture, MAIN);
+        let mut issues = Vec::new();
+        apply_fixture(&fixture, true, &mut issues).unwrap();
+        let context = fixture.context();
+        let state_dir = context.state_directory();
+        let before = TaskStateDocument::load_directory_copy(state_dir)
+            .unwrap()
+            .snapshot_bytes()
+            .unwrap();
+        let moved = fixture.0.join("preserved-target");
+        fs::rename(fixture.0.join("home/target"), &moved).unwrap();
+        fs::rename(fixture.0.join("store"), fixture.0.join("former-store")).unwrap();
+        fixture.profile(false);
+
+        let blocked = apply_fixture(&fixture, true, &mut issues).unwrap();
+        assert!(matches!(
+            blocked.plan.diagnostics(),
+            [Diagnostic::DirectoryCopyBlocked {
+                reason: DirectoryCopyBlockReason::DisjointnessUnavailable(_),
+                ..
+            }]
+        ));
+        assert_eq!(blocked.outcome, None);
+        assert_eq!(
+            TaskStateDocument::load_directory_copy(state_dir)
+                .unwrap()
+                .snapshot_bytes()
+                .unwrap(),
+            before
+        );
+        assert_eq!(fs::read_dir(fixture.0.join("home")).unwrap().count(), 0);
+
+        write_environment(&fixture, " {}\n");
+        let forgotten = apply_fixture(&fixture, true, &mut issues).unwrap();
+        assert_eq!(
+            forgotten.plan.resource_actions()[0].kind(),
+            ActionKind::ForgetMissing
+        );
+        assert_eq!(
+            forgotten.outcome,
+            Some(MixedApplyOutcome::Applied(vec!["base/tree".into()]))
+        );
+        let state = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+        assert!(state.operation().is_none());
+        assert!(state.directory_copy_known().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(moved.join("data")).unwrap(), "fixture");
+        assert_eq!(fs::read_dir(fixture.0.join("home")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn directory_copy_reopen_preserves_armed_temporary_then_recovers_absence_without_current_source()
+     {
+        use crate::application::apply::CandidateFileApplyError;
+        use crate::application::task_backend::TaskApplyPreparationError;
+        use crate::state::directory_copy::DirectoryCopyTransition as Transition;
+        use crate::state::task_document::{TaskLockedDocument, TaskStateDocument};
+
+        let fixture = Fixture::new();
+        write_environment(&fixture, MAIN);
+        let candidate = fixture.candidate(MAIN);
+        let planned = plan(&candidate, &[]);
+        let temporaries = reserve_tree_temporaries(&planned.plan).unwrap();
+        let temporary = temporaries.get("base/tree").unwrap().path.clone();
+        let (operation, _) = planned
+            .prepare_operation(
+                "interrupted".into(),
+                candidate.desired_hash().unwrap().as_str().into(),
+                &KnownState::empty(),
+                BTreeMap::new(),
+                temporaries,
+            )
+            .unwrap();
+        let state_dir = fixture.context().state_directory().clone();
+        let mut locked = TaskLockedDocument::open_directory_copy(state_dir.clone()).unwrap();
+        locked.begin_directory_copy_operation(operation).unwrap();
+        locked
+            .record_directory_copy_progress("base/tree", Transition::Running)
+            .unwrap();
+        fs::create_dir(temporary.as_path()).unwrap();
+        fs::write(temporary.as_path().join("data"), "fixture").unwrap();
+        locked
+            .record_directory_copy_progress("base/tree", Transition::Staged)
+            .unwrap();
+        locked
+            .record_directory_copy_progress("base/tree", Transition::ArmGuard)
+            .unwrap();
+        drop(locked);
+
+        fs::remove_file(fixture.0.join("store/source/data")).unwrap();
+        fs::remove_dir(fixture.0.join("store/source")).unwrap();
+        let mut issues = Vec::new();
+        assert!(matches!(
+            apply_fixture(&fixture, true, &mut issues),
+            Err(CandidateFileApplyError::Preparation(
+                TaskApplyPreparationError::Unresolved(_)
+            ))
+        ));
+        assert_eq!(
+            fs::read_to_string(temporary.as_path().join("data")).unwrap(),
+            "fixture"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("clear cleanup guard")),
+            "{issues:?}"
+        );
+
+        fs::rename(temporary.as_path(), fixture.0.join("preserved-temporary")).unwrap();
+        assert!(matches!(
+            apply_fixture(&fixture, true, &mut issues),
+            Err(CandidateFileApplyError::Input(_))
+        ));
+        let durable = TaskStateDocument::load_directory_copy(&state_dir).unwrap();
+        assert!(durable.operation().is_none());
+        assert!(durable.directory_copy_known().unwrap().is_empty());
+        assert!(!fixture.0.join("home/target").exists());
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("preserved-temporary/data")).unwrap(),
+            "fixture"
+        );
+    }
+
+    #[test]
+    fn directory_copy_replacement_recovery_respects_publication_provenance() {
+        use crate::application::apply::CandidateFileApplyError;
+        use crate::application::task_backend::TaskApplyPreparationError;
+        use crate::state::directory_copy::DirectoryCopyTransition as Transition;
+        use crate::state::task_document::{TaskLockedDocument, TaskStateDocument};
+
+        for (identical, verified) in [(true, false), (false, false), (false, true)] {
+            let fixture = Fixture::new();
+            write_environment(&fixture, MAIN);
+            let mut issues = Vec::new();
+            apply_fixture(&fixture, true, &mut issues).unwrap();
+            let context = fixture.context();
+            let state_dir = context.state_directory();
+            let mut locked = TaskLockedDocument::open_directory_copy(state_dir.clone()).unwrap();
+            let before = locked.document().directory_copy_known().unwrap();
+            let files = locked.document().file_known().unwrap();
+            let new_source = fixture.0.join("store/revised");
+            fs::create_dir(&new_source).unwrap();
+            fs::write(
+                new_source.join("data"),
+                if identical { "fixture" } else { "updated" },
+            )
+            .unwrap();
+            let profile = fixture.0.join("profiles/base.yaml");
+            let revised = fs::read_to_string(&profile)
+                .unwrap()
+                .replace("path: source", "path: revised");
+            fs::write(profile, revised).unwrap();
+            let candidate = fixture.candidate(MAIN);
+            let planned = plan_candidate::<ResolverError>(&candidate, &files, &before, &[], || {
+                Ok((
+                    ActualState::default(),
+                    ActualDirectoryLinkState::default(),
+                    TaskActualState::default(),
+                ))
+            })
+            .unwrap();
+            assert_eq!(
+                planned.plan.resource_actions()[0].kind(),
+                ActionKind::ReplaceDirectoryCopy
+            );
+            let temporaries = reserve_tree_temporaries(&planned.plan).unwrap();
+            let temporary = temporaries["base/tree"].path.clone();
+            let (operation, _) = planned
+                .prepare_operation(
+                    "interrupted-replacement".into(),
+                    candidate.desired_hash().unwrap().as_str().into(),
+                    &files,
+                    BTreeMap::new(),
+                    temporaries,
+                )
+                .unwrap();
+            let recorded = operation
+                .directory_copy_action("base/tree")
+                .unwrap()
+                .unwrap();
+            let final_effect = recorded.final_effect().unwrap().clone();
+            locked.begin_directory_copy_operation(operation).unwrap();
+            locked
+                .record_directory_copy_progress("base/tree", Transition::Running)
+                .unwrap();
+            fs::create_dir(temporary.as_path()).unwrap();
+            fs::copy(new_source.join("data"), temporary.as_path().join("data")).unwrap();
+            for transition in [
+                Transition::Staged,
+                Transition::RemovalStarted,
+                Transition::PublicationAttempted,
+            ] {
+                locked
+                    .record_directory_copy_progress("base/tree", transition)
+                    .unwrap();
+            }
+            let target = fixture.0.join("home/target");
+            if verified {
+                fs::rename(&target, fixture.0.join("preserved-old")).unwrap();
+                fs::rename(temporary.as_path(), &target).unwrap();
+                locked
+                    .record_directory_copy_progress("base/tree", Transition::ArmGuard)
+                    .unwrap();
+                locked
+                    .record_directory_copy_progress("base/tree", Transition::PublicationVerified)
+                    .unwrap();
+            }
+            drop(locked);
+            fs::rename(&new_source, fixture.0.join("unavailable-source")).unwrap();
+            if identical {
+                assert!(matches!(
+                    apply_fixture(&fixture, true, &mut issues),
+                    Err(CandidateFileApplyError::Preparation(
+                        TaskApplyPreparationError::Unresolved(_)
+                    ))
+                ));
+                assert!(temporary.as_path().is_dir());
+                assert!(target.is_dir());
+                fs::rename(&target, fixture.0.join("preserved-old")).unwrap();
+            }
+            assert!(matches!(
+                apply_fixture(&fixture, true, &mut issues),
+                Err(CandidateFileApplyError::Input(_))
+            ));
+            let durable = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+            assert!(durable.operation().is_none());
+            assert!(!temporary.as_path().exists());
+            if verified {
+                assert_eq!(durable.directory_copy_known().unwrap(), [final_effect]);
+                assert_eq!(fs::read_to_string(target.join("data")).unwrap(), "updated");
+            } else {
+                assert_eq!(durable.directory_copy_known().unwrap(), before);
+                assert_eq!(target.is_dir(), !identical);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_copy_replacement_persists_blocked_on_equivalent_stage_substitution() {
+        use crate::application::task_backend::MixedApplyOutcome;
+        use crate::state::directory_copy::TemporaryCleanupGuard;
+        use crate::state::operation::ActionStatus;
+        use crate::state::task_document::TaskStateDocument;
+        use crate::test_support::{ExecutionBoundary, on_execution_boundary};
+
+        let fixture = Fixture::new();
+        write_environment(&fixture, MAIN);
+        let mut issues = Vec::new();
+        apply_fixture(&fixture, true, &mut issues).unwrap();
+        fs::write(fixture.0.join("store/source/data"), "replacement").unwrap();
+        let home = fixture.0.join("home");
+        let moved = fixture.0.join("preserved-stage");
+        let _hook = on_execution_boundary(ExecutionBoundary::BeforeDirectoryRemoval, {
+            let home = home.clone();
+            let moved = moved.clone();
+            move || {
+                let staged = fs::read_dir(&home)?
+                    .find_map(|entry| {
+                        let entry = entry.unwrap();
+                        entry
+                            .file_name()
+                            .to_str()
+                            .unwrap()
+                            .starts_with(".loadout-tree-")
+                            .then(|| entry.path())
+                    })
+                    .unwrap();
+                fs::rename(&staged, &moved)?;
+                fs::create_dir(&staged)?;
+                fs::write(staged.join("data"), "replacement")
+            }
+        });
+        let result = apply_fixture(&fixture, true, &mut issues).unwrap();
+        assert_eq!(
+            result.outcome,
+            Some(MixedApplyOutcome::Uncertain(Vec::new()))
+        );
+        let state =
+            TaskStateDocument::load_directory_copy(fixture.context().state_directory()).unwrap();
+        let action = state
+            .operation()
+            .unwrap()
+            .directory_copy_action("base/tree")
+            .unwrap()
+            .unwrap();
+        assert_eq!(action.status(), ActionStatus::Uncertain);
+        assert_eq!(
+            action.progress().temporary_cleanup_guard,
+            Some(TemporaryCleanupGuard::Blocked)
+        );
+        assert!(!action.progress().publication_attempted);
+        assert_eq!(
+            fs::read_to_string(home.join("target/data")).unwrap(),
+            "fixture"
+        );
+        assert_eq!(
+            fs::read_to_string(action.temporary().unwrap().path.as_path().join("data")).unwrap(),
+            "replacement"
+        );
+        assert_eq!(
+            fs::read_to_string(moved.join("data")).unwrap(),
+            "replacement"
+        );
+        assert!(
+            issues.iter().any(|issue| issue.contains("different entry")),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn directory_copy_replacement_preserves_old_target_when_disjointness_check_changes_staging() {
+        use crate::application::task_backend::MixedApplyOutcome;
+        use crate::state::operation::ActionStatus;
+        use crate::state::task_document::TaskStateDocument;
+        use crate::test_support::{ExecutionBoundary, on_execution_boundary};
+
+        let fixture = Fixture::new();
+        write_environment(&fixture, MAIN);
+        let mut issues = Vec::new();
+        apply_fixture(&fixture, true, &mut issues).unwrap();
+        let context = fixture.context();
+        let state_directory = context.state_directory();
+        let before = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+        let home = fixture.0.join("home");
+        fs::write(fixture.0.join("store/source/data"), "replacement").unwrap();
+
+        let _hook = on_execution_boundary(ExecutionBoundary::AfterRemovalDisjointnessCheck, {
+            let home = home.clone();
+            move || {
+                let temporary = fs::read_dir(&home)?
+                    .find_map(|entry| {
+                        let entry = entry.unwrap();
+                        (entry.file_name() != "target").then(|| entry.path())
+                    })
+                    .expect("replacement temporary must exist alongside the old Target");
+                fs::write(temporary.join("data"), "operator bytes")
+            }
+        });
+        let result = apply_fixture(&fixture, true, &mut issues).unwrap();
+        assert_eq!(
+            result.outcome,
+            Some(MixedApplyOutcome::Uncertain(Vec::new()))
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("target/data")).unwrap(),
+            "fixture"
+        );
+
+        let state = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+        let action = state
+            .operation()
+            .unwrap()
+            .directory_copy_action("base/tree")
+            .unwrap()
+            .unwrap();
+        assert_eq!(action.status(), ActionStatus::Uncertain);
+        assert!(action.progress().removal_started);
+        assert!(!action.progress().publication_attempted);
+        let temporary = action.temporary().unwrap().path.as_path();
+        assert_eq!(
+            fs::read_to_string(temporary.join("data")).unwrap(),
+            "operator bytes"
+        );
+        assert_eq!(
+            state.directory_copy_known().unwrap(),
+            before.directory_copy_known().unwrap()
+        );
+        assert_eq!(state.topology().unwrap(), before.topology().unwrap());
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("whole-tree fingerprint changed")),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn directory_copy_withdrawal_sync_failure_retries_without_removing_any_entry() {
+        use crate::application::apply::CandidateFileApplyError;
+        use crate::application::task_backend::TaskApplyPreparationError;
+        use crate::state::directory_copy::DirectoryCopyTransition as Transition;
+        use crate::state::task_document::{TaskLockedDocument, TaskStateDocument};
+        use crate::test_support::{ExecutionBoundary, on_execution_boundary};
+
+        let fixture = Fixture::new();
+        write_environment(&fixture, MAIN);
+        let mut issues = Vec::new();
+        apply_fixture(&fixture, true, &mut issues).unwrap();
+        fixture.profile(false);
+        write_environment(&fixture, " {}\n");
+        let context = fixture.context();
+        let state_dir = context.state_directory();
+        let mut locked = TaskLockedDocument::open_directory_copy(state_dir.clone()).unwrap();
+        let before = locked.document().directory_copy_known().unwrap();
+        let files = locked.document().file_known().unwrap();
+        let candidate = fixture.candidate(" {}\n");
+        let planned = plan_candidate::<ResolverError>(&candidate, &files, &before, &[], || {
+            Ok((
+                ActualState::default(),
+                ActualDirectoryLinkState::default(),
+                TaskActualState::default(),
+            ))
+        })
+        .unwrap();
+        let (operation, _) = planned
+            .prepare_operation(
+                "interrupted-withdrawal".into(),
+                candidate.desired_hash().unwrap().as_str().into(),
+                &files,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+            .unwrap();
+        locked.begin_directory_copy_operation(operation).unwrap();
+        locked
+            .record_directory_copy_progress("base/tree", Transition::Running)
+            .unwrap();
+        locked
+            .record_directory_copy_progress("base/tree", Transition::RemovalStarted)
+            .unwrap();
+        let moved = fixture.0.join("preserved-target");
+        fs::rename(fixture.0.join("home/target"), &moved).unwrap();
+        drop(locked);
+        fs::rename(fixture.0.join("store"), fixture.0.join("former-store")).unwrap();
+
+        {
+            let _hook = on_execution_boundary(ExecutionBoundary::BeforeDirectorySync, || {
+                Err(std::io::Error::other(
+                    "injected withdrawal parent sync failure",
+                ))
+            });
+            assert!(matches!(
+                apply_fixture(&fixture, true, &mut issues),
+                Err(CandidateFileApplyError::Preparation(
+                    TaskApplyPreparationError::Unresolved(_)
+                ))
+            ));
+        }
+        assert_eq!(
+            TaskStateDocument::load_directory_copy(state_dir)
+                .unwrap()
+                .directory_copy_known()
+                .unwrap(),
+            before
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("injected withdrawal parent sync failure")),
+            "{issues:?}"
+        );
+
+        apply_fixture(&fixture, false, &mut issues).unwrap();
+        let durable = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+        assert!(durable.operation().is_none());
+        assert!(durable.directory_copy_known().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(moved.join("data")).unwrap(), "fixture");
+        assert_eq!(fs::read_dir(fixture.0.join("home")).unwrap().count(), 0);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "run in a private mount namespace with disposable mount capability"
+    )]
+    fn native_directory_copy_recovery_rejects_ancestor_rebind_after_sync() {
+        use crate::application::apply::CandidateFileApplyError;
+        use crate::application::task_backend::TaskApplyPreparationError;
+        use crate::filesystem::EntryIdentity;
+        use crate::state::directory_copy::DirectoryCopyTransition as Transition;
+        use crate::state::operation::ActionStatus;
+        use crate::state::task_document::{TaskLockedDocument, TaskStateDocument};
+        use crate::test_support::{ExecutionBoundary, on_execution_boundary};
+        use std::io;
+        use std::process::Command;
+
+        for withdraw in [true, false] {
+            let fixture = Fixture::new();
+            write_environment(&fixture, MAIN);
+            let ancestor = fixture.0.join("home").join("ancestor");
+            let parent = ancestor.join("parent");
+            fs::create_dir_all(&parent).unwrap();
+            let profile = fixture.0.join("profiles/base.yaml");
+            let content = fs::read_to_string(&profile).unwrap();
+            fs::write(
+                profile,
+                content.replace("~/target", "~/ancestor/parent/target"),
+            )
+            .unwrap();
+            let target = parent.join("target");
+            let mut issues = Vec::new();
+            if withdraw {
+                apply_fixture(&fixture, true, &mut issues).unwrap();
+                fixture.profile(false);
+            }
+
+            let context = fixture.context();
+            let state_dir = context.state_directory();
+            let mut locked = TaskLockedDocument::open_directory_copy(state_dir.clone()).unwrap();
+            let before = locked.document().directory_copy_known().unwrap();
+            let topology = locked.document().topology().unwrap();
+            let files = locked.document().file_known().unwrap();
+            let candidate = fixture.candidate(MAIN);
+            let planned = plan_candidate::<ResolverError>(&candidate, &files, &before, &[], || {
+                Ok((
+                    ActualState::default(),
+                    ActualDirectoryLinkState::default(),
+                    TaskActualState::default(),
+                ))
+            })
+            .unwrap();
+            let temporaries = reserve_tree_temporaries(&planned.plan).unwrap();
+            let (recorded_path, checkpoint) = if withdraw {
+                (target.clone(), Transition::RemovalStarted)
+            } else {
+                let temporary = temporaries["base/tree"].path.as_path().to_owned();
+                fs::create_dir(&temporary).unwrap();
+                fs::write(temporary.join("data"), "fixture").unwrap();
+                (temporary, Transition::Staged)
+            };
+            let preserved = fixture.0.join("preserved");
+            fs::rename(&recorded_path, &preserved).unwrap();
+            let (operation, _) = planned
+                .prepare_operation(
+                    "interrupted-directory-copy".into(),
+                    candidate.desired_hash().unwrap().as_str().into(),
+                    &files,
+                    BTreeMap::new(),
+                    temporaries,
+                )
+                .unwrap();
+            locked.begin_directory_copy_operation(operation).unwrap();
+            locked
+                .record_directory_copy_progress("base/tree", Transition::Running)
+                .unwrap();
+            locked
+                .record_directory_copy_progress("base/tree", checkpoint)
+                .unwrap();
+            drop(locked);
+
+            let identity = EntryIdentity::from_path(&parent).unwrap();
+            #[cfg(windows)]
+            let moved = fixture.0.join("moved-ancestor");
+            let result = {
+                let ancestor = ancestor.clone();
+                let absent = recorded_path.clone();
+                #[cfg(windows)]
+                let moved = moved.clone();
+                let _hook = on_execution_boundary(
+                    ExecutionBoundary::AfterRecoverySync,
+                    move || {
+                        #[cfg(target_os = "linux")]
+                        let status = Command::new("mount")
+                            .arg("--bind")
+                            .arg(&ancestor)
+                            .arg(&ancestor)
+                            .status()?;
+                        #[cfg(windows)]
+                        let status = {
+                            fs::rename(&ancestor, &moved)?;
+                            Command::new("cmd.exe")
+                                .current_dir(ancestor.parent().unwrap())
+                                .args([
+                                    "/d",
+                                    "/c",
+                                    "mklink",
+                                    "/J",
+                                    "ancestor",
+                                    r"..\moved-ancestor",
+                                ])
+                                .status()?
+                        };
+                        if !status.success() {
+                            return Err(io::Error::other(format!(
+                                "ancestor fixture setup failed: {status}"
+                            )));
+                        }
+                        if EntryIdentity::from_path(&parent)? != identity
+                            || !matches!(fs::symlink_metadata(&absent), Err(error) if error.kind() == io::ErrorKind::NotFound)
+                        {
+                            return Err(io::Error::other(
+                                "endpoint-only lookup must see the original parent and missing entry",
+                            ));
+                        }
+                        Ok(())
+                    },
+                );
+                apply_fixture(&fixture, false, &mut issues)
+            };
+            #[cfg(target_os = "linux")]
+            assert!(
+                Command::new("umount")
+                    .arg(&ancestor)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            #[cfg(windows)]
+            {
+                if moved.exists() {
+                    if fs::symlink_metadata(&ancestor).is_ok() {
+                        fs::remove_dir(&ancestor).unwrap();
+                    }
+                    fs::rename(&moved, &ancestor).unwrap();
+                }
+            }
+            assert!(
+                matches!(
+                    result,
+                    Err(CandidateFileApplyError::Preparation(
+                        TaskApplyPreparationError::Unresolved(_)
+                    ))
+                ),
+                "{result:?}"
+            );
+            #[cfg(target_os = "linux")]
+            let reason = "MountBoundary";
+            #[cfg(windows)]
+            let reason = "LinkOrReparsePoint";
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue.contains(reason)
+                        && issue.contains(ancestor.to_str().unwrap())),
+                "{issues:?}"
+            );
+            let state = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+            let action = state
+                .operation()
+                .unwrap()
+                .directory_copy_action("base/tree")
+                .unwrap()
+                .unwrap();
+            assert_eq!(action.status(), ActionStatus::Uncertain);
+            assert_eq!(state.directory_copy_known().unwrap(), before);
+            assert_eq!(state.topology().unwrap(), topology);
+
+            apply_fixture(&fixture, false, &mut issues).unwrap();
+            let durable = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+            assert!(durable.operation().is_none());
+            assert!(durable.directory_copy_known().unwrap().is_empty());
+            assert!(!recorded_path.exists());
+            assert!(!target.exists());
+            assert_eq!(
+                fs::read_to_string(preserved.join("data")).unwrap(),
+                "fixture"
+            );
+        }
+    }
 
     fn plan(candidate: &DirectoryCopyCandidate, known: &[KnownDirectoryCopy]) -> CandidatePlan {
         plan_candidate::<ResolverError>(candidate, &KnownState::empty(), known, &[], || {

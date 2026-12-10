@@ -57,6 +57,20 @@ pub(crate) fn resolve_candidate_for_apply(
     )
 }
 
+pub(crate) fn validate_candidate_profile_schemas(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    allow_tasks: bool,
+) -> Result<(), ResolverError> {
+    discover_profiles_for_generation(
+        context,
+        environment,
+        allow_tasks,
+        ProfileGeneration::DirectoryCopyCandidate,
+    )
+    .map(|_| ())
+}
+
 fn resolve(
     context: &ResolverContext,
     environment: &EnvironmentConfig,

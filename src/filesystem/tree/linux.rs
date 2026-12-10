@@ -12,12 +12,42 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
+pub(super) use super::unix_mutation::{
+    create_directory, create_file, delete_handle, publish_child, remove_child,
+};
 use super::{EntryError, MountIdentity, UnsafeTreeEntry};
 use crate::filesystem::EntryIdentity;
 
 const ANCHORED_LOOKUP: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
+
+pub(super) fn require_mutation_capability(directory: &File, write: bool) -> io::Result<()> {
+    use rustix::fs::{Access, StatVfsMountFlags, accessat, fstatvfs};
+
+    if write {
+        if fstatvfs(directory)?
+            .f_flag
+            .contains(StatVfsMountFlags::RDONLY)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ReadOnlyFilesystem,
+                "ext4 mount is read-only",
+            ));
+        }
+        accessat(
+            directory,
+            ".",
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
+    directory.sync_all()
+}
 
 pub(super) fn open_anchor(path: &Path) -> Result<File, EntryError> {
     openat2(

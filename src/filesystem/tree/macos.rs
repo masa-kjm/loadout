@@ -12,7 +12,25 @@ use std::path::Path;
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, openat, statat};
 use rustix::io::Errno;
 
+pub(super) use super::unix_mutation::{
+    create_directory, create_file, delete_handle, publish_child, remove_child,
+};
 use super::{EntryError, MountIdentity, UnsafeTreeEntry};
+
+pub(super) fn require_mutation_capability(_: &File, _: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "APFS Directory Copy mutation and durability capabilities require native conformance",
+    ))
+}
+
+pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
+    // SAFETY: The descriptor is live and F_FULLFSYNC takes no further arguments.
+    if unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 pub(super) fn open_anchor(path: &Path) -> Result<File, EntryError> {
     openat(

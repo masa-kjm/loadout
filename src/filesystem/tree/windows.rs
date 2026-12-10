@@ -9,7 +9,7 @@ use std::path::Path;
 use std::ptr;
 
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileFsDeviceInformation, NtQueryEaFile, NtQueryVolumeInformationFile,
+    FileFsDeviceInformation, NtFlushBuffersFileEx, NtQueryEaFile, NtQueryVolumeInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_NO_MORE_FILES, HANDLE, RtlNtStatusToDosError, STATUS_NO_EAS_ON_FILE,
@@ -24,6 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{EntryError, MountIdentity, UnsafeTreeEntry};
+use crate::filesystem::windows as native;
 
 pub(super) fn open_anchor(path: &Path) -> Result<File, EntryError> {
     Ok(File::options()
@@ -32,8 +33,17 @@ pub(super) fn open_anchor(path: &Path) -> Result<File, EntryError> {
         .open(path)?)
 }
 
+pub(super) fn open_writable_anchor(path: &Path) -> Result<File, EntryError> {
+    Ok(File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| context("open NTFS directory with flush access", error))?)
+}
+
 pub(super) fn open_child(parent: &File, name: &OsStr) -> Result<File, EntryError> {
-    Ok(crate::filesystem::windows::open_tree_child(parent, name)?)
+    Ok(native::open_tree_child(parent, name)?)
 }
 
 pub(super) fn verify_volume(file: &File) -> Result<MountIdentity, EntryError> {
@@ -54,8 +64,27 @@ pub(super) fn verify_volume(file: &File) -> Result<MountIdentity, EntryError> {
         )
     };
     if result < 0 {
-        return Err(nt_error(result).into());
+        return Err(context("NTFS device information", nt_error(result)).into());
     }
+    let (kind, flags) = volume_flags(file)?;
+    let name = kind.split(|unit| *unit == 0).next().unwrap_or_default();
+    if matches!(device[0], FILE_DEVICE_DISK | FILE_DEVICE_DISK_FILE_SYSTEM)
+        && device[1] & FILE_REMOTE_DEVICE == 0
+        && name == [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16]
+        && flags & REQUIRED_NTFS_FLAGS == REQUIRED_NTFS_FLAGS
+    {
+        return Ok(MountIdentity {
+            native_id: u64::from(device[0]),
+        });
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "directory tree requires a verified local NTFS volume",
+    )
+    .into())
+}
+
+fn volume_flags(file: &File) -> io::Result<([u16; 32], u32)> {
     let mut kind = [0_u16; 32];
     let mut flags = 0;
     // SAFETY: The handle and output buffers remain valid for the synchronous volume query.
@@ -72,23 +101,79 @@ pub(super) fn verify_volume(file: &File) -> Result<MountIdentity, EntryError> {
         )
     };
     if success == 0 {
-        return Err(io::Error::last_os_error().into());
+        return Err(context(
+            "NTFS volume information",
+            io::Error::last_os_error(),
+        ));
     }
-    let name = kind.split(|unit| *unit == 0).next().unwrap_or_default();
-    if matches!(device[0], FILE_DEVICE_DISK | FILE_DEVICE_DISK_FILE_SYSTEM)
-        && device[1] & FILE_REMOTE_DEVICE == 0
-        && name == [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16]
-        && flags & REQUIRED_NTFS_FLAGS == REQUIRED_NTFS_FLAGS
-    {
-        return Ok(MountIdentity {
-            native_id: u64::from(device[0]),
-        });
+    Ok((kind, flags))
+}
+
+fn context(operation: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
+}
+
+pub(super) fn require_mutation_capability(directory: &File, _: bool) -> io::Result<()> {
+    const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+    if volume_flags(directory)?.1 & FILE_READ_ONLY_VOLUME != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ReadOnlyFilesystem,
+            "NTFS volume is read-only",
+        ));
     }
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "directory tree requires a verified local NTFS volume",
-    )
-    .into())
+    Ok(())
+}
+
+pub(super) fn create_directory(parent: &File, name: &OsStr) -> Result<File, EntryError> {
+    Ok(native::create_relative_directory_no_replace(parent, name)?)
+}
+
+pub(super) fn create_file(parent: &File, name: &OsStr) -> Result<File, EntryError> {
+    Ok(native::create_relative_file_no_replace(parent, name)?)
+}
+
+pub(super) fn delete_handle(
+    parent: &File,
+    name: &OsStr,
+    directory: bool,
+) -> io::Result<Option<File>> {
+    if directory {
+        native::open_relative_directory_for_delete(parent, name).map(Some)
+    } else {
+        native::open_relative_file_for_delete(parent, name).map(Some)
+    }
+}
+
+pub(super) fn remove_child(_: &File, _: &OsStr, entry: &File, _: bool) -> io::Result<()> {
+    native::mark_file_for_deletion_on_close(entry)
+}
+
+pub(super) fn publish_child(
+    parent: &File,
+    _: &OsStr,
+    entry: &File,
+    name: &OsStr,
+) -> io::Result<()> {
+    native::rename_relative_from_handle(entry, parent, name, false)
+}
+
+pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: The handle and result buffer remain live for the normal, synchronous flush.
+    let result = unsafe {
+        NtFlushBuffersFileEx(
+            directory.as_raw_handle() as HANDLE,
+            0,
+            ptr::null(),
+            0,
+            &mut status,
+        )
+    };
+    if result < 0 {
+        Err(context("flush NTFS directory", nt_error(result)))
+    } else {
+        Ok(())
+    }
 }
 
 pub(super) fn link_count(file: &File, _: &Metadata) -> io::Result<u64> {

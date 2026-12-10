@@ -247,6 +247,24 @@ pub(super) fn open_tree_child(parent: &fs::File, component: &OsStr) -> io::Resul
     )
 }
 
+pub(super) fn open_writable_tree_directory(
+    parent: &fs::File,
+    component: &OsStr,
+) -> io::Result<fs::File> {
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_OPEN};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    open_relative_entry(
+        parent,
+        component,
+        FILE_OPEN,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_DIRECTORY_FILE,
+        OBJ_CASE_INSENSITIVE,
+    )
+}
+
 fn open_relative_entry(
     parent: &fs::File,
     component: &OsStr,
@@ -332,7 +350,10 @@ fn is_single_relative_component(component: &[u16]) -> bool {
 }
 
 /// Creates one missing final non-directory entry relative to its retained parent.
-fn create_relative_file_no_replace(parent: &fs::File, component: &OsStr) -> io::Result<fs::File> {
+pub(super) fn create_relative_file_no_replace(
+    parent: &fs::File,
+    component: &OsStr,
+) -> io::Result<fs::File> {
     use windows_sys::Wdk::Storage::FileSystem::FILE_CREATE;
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
 
@@ -346,7 +367,7 @@ fn create_relative_file_no_replace(parent: &fs::File, component: &OsStr) -> io::
 }
 
 /// Creates one missing final directory entry relative to its retained parent without following a reparse point.
-fn create_relative_directory_no_replace(
+pub(super) fn create_relative_directory_no_replace(
     parent: &fs::File,
     component: &OsStr,
 ) -> io::Result<fs::File> {
@@ -364,7 +385,10 @@ fn create_relative_directory_no_replace(
 
 /// Opens a final non-directory entry relative to its retained parent with delete access.
 /// The caller must verify the exact no-follow link predicate before consuming this handle.
-fn open_relative_file_for_delete(parent: &fs::File, component: &OsStr) -> io::Result<fs::File> {
+pub(super) fn open_relative_file_for_delete(
+    parent: &fs::File,
+    component: &OsStr,
+) -> io::Result<fs::File> {
     use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
 
@@ -378,7 +402,7 @@ fn open_relative_file_for_delete(parent: &fs::File, component: &OsStr) -> io::Re
 }
 
 /// Opens a final directory entry relative to its retained parent with delete access without requiring it to be a plain directory.
-fn open_relative_directory_for_delete(
+pub(super) fn open_relative_directory_for_delete(
     parent: &fs::File,
     component: &OsStr,
 ) -> io::Result<fs::File> {
@@ -395,7 +419,7 @@ fn open_relative_directory_for_delete(
 }
 
 /// Marks an already checked final entry for deletion when its owned handle closes.
-fn mark_file_for_deletion_on_close(file: &fs::File) -> io::Result<()> {
+pub(super) fn mark_file_for_deletion_on_close(file: &fs::File) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
     };
@@ -484,7 +508,7 @@ fn invalid_reparse_setup_error_for_prototype(file: &fs::File) -> io::Result<()> 
 }
 
 /// Renames an owned sibling entry to one normal final component beneath the retained parent.
-fn rename_relative_from_handle(
+pub(super) fn rename_relative_from_handle(
     file: &fs::File,
     parent: &fs::File,
     component: &OsStr,

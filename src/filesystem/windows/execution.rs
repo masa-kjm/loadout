@@ -1,6 +1,6 @@
 //! Retained Windows directory context for execution-time path association checks.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::MetadataExt;
@@ -21,14 +21,15 @@ use crate::domain::{
     file_copy::ContentFingerprint,
     file_link::LinkTarget,
 };
+use crate::filesystem::MutationCheck;
 
 use super::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK,
     create_relative_directory_no_replace, create_relative_file_no_replace,
     mark_file_for_deletion_on_close, open_relative_directory_for_delete,
-    open_relative_file_for_delete, open_relative_no_follow, rename_relative_from_handle,
-    require_plain_directory, set_directory_symbolic_link_reparse_point,
-    set_file_symbolic_link_reparse_point,
+    open_relative_file_for_delete, open_relative_no_follow, open_tree_child,
+    rename_relative_from_handle, require_plain_directory,
+    set_directory_symbolic_link_reparse_point, set_file_symbolic_link_reparse_point,
 };
 
 /// A no-follow parent chain whose association with its declared paths can be rechecked.
@@ -36,6 +37,7 @@ pub(crate) struct ExecutionTarget {
     root_path: ResolvedPath,
     declared_root: ResolvedPath,
     target_path: ResolvedPath,
+    mutation_check: Option<MutationCheck>,
     directories: Vec<File>,
     parent_names: Vec<OsString>,
     name: OsString,
@@ -69,6 +71,7 @@ impl ExecutionTarget {
             root_path: root.clone(),
             declared_root: root.clone(),
             target_path: target.clone(),
+            mutation_check: None,
             directories,
             parent_names: names,
             name,
@@ -87,6 +90,46 @@ impl ExecutionTarget {
         context.declared_root = declared_root.clone();
         context.check_association()?;
         Ok(context)
+    }
+
+    pub(crate) fn with_mutation_check(mut self, check: MutationCheck) -> Self {
+        self.mutation_check = Some(check);
+        self
+    }
+
+    fn check_mutation(&self, sibling: Option<&ResolvedPath>) -> io::Result<()> {
+        if let Some(check) = &self.mutation_check {
+            if let Some(sibling) = sibling {
+                check(sibling)?;
+            }
+            check(&self.target_path)?;
+            self.check_association()?;
+        }
+        Ok(())
+    }
+
+    fn check_entry_mutation(
+        &self,
+        retained: &File,
+        sibling: Option<&ResolvedPath>,
+    ) -> io::Result<()> {
+        if self.mutation_check.is_some() {
+            self.check_mutation(sibling)?;
+            let name: &OsStr = match sibling {
+                Some(path) => path
+                    .as_path()
+                    .file_name()
+                    .ok_or_else(|| invalid("temporary has no final component"))?,
+                None => &self.name,
+            };
+            let entry = open_tree_child(self.parent(), name)?;
+            if directory_identity(&entry)? != directory_identity(retained)? {
+                return Err(invalid(
+                    "retained entry no longer matches its recorded path",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Rewalks declared names without following reparse points and compares directory objects.
@@ -176,7 +219,13 @@ impl ExecutionTarget {
                 "recorded temporary is not missing",
             ));
         }
+        self.check_mutation(None)?;
         let temporary = create_relative_file_no_replace(self.parent(), &self.name)?;
+        #[cfg(test)]
+        crate::test_support::execution_boundary(
+            crate::test_support::ExecutionBoundary::BeforeTemporaryWrite,
+        )?;
+        self.check_entry_mutation(&temporary, None)?;
         let fingerprint = copy_and_fingerprint(source_file, temporary)?;
         if &fingerprint != expected_fingerprint {
             return Err(invalid(
@@ -207,6 +256,7 @@ impl ExecutionTarget {
             expected_fingerprint,
         )?;
         let temporary = open_relative_file_for_delete(self.parent(), &temporary_name)?;
+        self.check_entry_mutation(&temporary, Some(temporary_path))?;
         rename_relative_from_handle(&temporary, self.parent(), &self.name, false)?;
         drop(temporary);
         self.check_association()
@@ -229,6 +279,7 @@ impl ExecutionTarget {
         self.check_association()?;
         let file = open_relative_file_for_delete(self.parent(), &self.name)?;
         require_expected_copy(&file, expected_fingerprint)?;
+        self.check_entry_mutation(&file, None)?;
         mark_file_for_deletion_on_close(&file)?;
         drop(file);
         self.check_association()
@@ -313,6 +364,7 @@ impl ExecutionTarget {
         Ok(CheckedDirectoryReplace {
             target: self,
             temporary_directory,
+            temporary_path: temporary.clone(),
         })
     }
 
@@ -385,6 +437,7 @@ impl ExecutionTarget {
         Ok(CheckedReplace {
             target: self,
             temporary_file,
+            temporary_path: temporary.clone(),
         })
     }
 
@@ -497,8 +550,11 @@ impl CheckedCreate<'_> {
         crate::test_support::execution_boundary(
             crate::test_support::ExecutionBoundary::AfterFinalRecheck,
         )?;
+        target.check_mutation(None)?;
         let file = create_relative_file_no_replace(target.parent(), &target.name)?;
+        target.check_entry_mutation(&file, None)?;
         if let Err(error) = set_file_symbolic_link_reparse_point(&file, link.as_path().as_ref()) {
+            target.check_entry_mutation(&file, None)?;
             let cleanup = mark_file_for_deletion_on_close(&file);
             drop(file);
             return cleanup.and(Err(error));
@@ -513,6 +569,7 @@ impl CheckedCreate<'_> {
 pub(crate) struct CheckedReplace<'a> {
     target: &'a ExecutionTarget,
     temporary_file: File,
+    temporary_path: ResolvedPath,
 }
 
 impl CheckedReplace<'_> {
@@ -522,7 +579,9 @@ impl CheckedReplace<'_> {
         let Self {
             target,
             temporary_file,
+            temporary_path,
         } = self;
+        target.check_entry_mutation(&temporary_file, Some(&temporary_path))?;
         rename_relative_from_handle(&temporary_file, target.parent(), &target.name, true)?;
         drop(temporary_file);
         target.check_association()
@@ -541,6 +600,7 @@ impl CheckedRemove<'_> {
     #[allow(dead_code)] // S6 connects removal after executor and recovery evidence.
     pub(crate) fn attempt(self) -> io::Result<()> {
         let Self { target, file } = self;
+        target.check_entry_mutation(&file, None)?;
         mark_file_for_deletion_on_close(&file)?;
         drop(file);
         target.check_association()
@@ -565,10 +625,13 @@ impl CheckedDirectoryCreate<'_> {
         crate::test_support::execution_boundary(
             crate::test_support::ExecutionBoundary::AfterFinalRecheck,
         )?;
+        target.check_mutation(None)?;
         let directory = create_relative_directory_no_replace(target.parent(), &target.name)?;
+        target.check_entry_mutation(&directory, None)?;
         if let Err(error) =
             set_directory_symbolic_link_reparse_point(&directory, link.as_path().as_ref())
         {
+            target.check_entry_mutation(&directory, None)?;
             let cleanup = mark_file_for_deletion_on_close(&directory);
             drop(directory);
             return cleanup.and(Err(error));
@@ -583,6 +646,7 @@ impl CheckedDirectoryCreate<'_> {
 pub(crate) struct CheckedDirectoryReplace<'a> {
     target: &'a ExecutionTarget,
     temporary_directory: File,
+    temporary_path: ResolvedPath,
 }
 
 impl CheckedDirectoryReplace<'_> {
@@ -590,7 +654,9 @@ impl CheckedDirectoryReplace<'_> {
         let Self {
             target,
             temporary_directory,
+            temporary_path,
         } = self;
+        target.check_entry_mutation(&temporary_directory, Some(&temporary_path))?;
         rename_relative_from_handle(&temporary_directory, target.parent(), &target.name, true)?;
         drop(temporary_directory);
         target.check_association()
@@ -607,6 +673,7 @@ pub(crate) struct CheckedDirectoryRemove<'a> {
 impl CheckedDirectoryRemove<'_> {
     pub(crate) fn attempt(self) -> io::Result<()> {
         let Self { target, directory } = self;
+        target.check_entry_mutation(&directory, None)?;
         mark_file_for_deletion_on_close(&directory)?;
         drop(directory);
         target.check_association()

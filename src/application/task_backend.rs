@@ -2385,7 +2385,7 @@ mod tests {
         )
         .unwrap();
             let profile = format!(
-                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: files, path: source }}, target: ~/.item }}\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', 'test -f marker'] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', '{}'] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: 8\nid: base\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: files, path: source }}, target: ~/.item }}\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', 'test -f marker'] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', '{}'] }} }}\n        working_directory: {}\n      persistent: true\n",
                 root.display(),
                 apply_command,
                 root.display()
@@ -3357,7 +3357,7 @@ mod tests {
             graph,
         );
         let wire = serde_json::json!({
-            "schema_version": 7, "resources": known, "active_operation": operation,
+            "schema_version": 8, "resources": known, "active_operation": operation,
             "manual_resolutions": [],
             "applied_lifecycle_topology": {
                 "current": [{"id": "stage/base/group", "members": ["base/a", "base/b", "base/c"], "origin": "stage", "after": []}],
@@ -5147,14 +5147,14 @@ resources:
         let root_profile = profiles.join("base.yaml");
         let profile = |value| {
             format!(
-                "schema_version: 7\nid: base\nincludes: [{{ id: tool, with: {{ value: {value} }} }}]\nresources: {{}}\n"
+                "schema_version: 8\nid: base\nincludes: [{{ id: tool, with: {{ value: {value} }} }}]\nresources: {{}}\n"
             )
         };
         fs::write(&root_profile, profile("valid")).unwrap();
         fs::write(
             profiles.join("tool.yaml"),
             "\
-schema_version: 7
+schema_version: 8
 id: tool
 parameters: { value: string }
 resources:

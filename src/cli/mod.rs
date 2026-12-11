@@ -1078,6 +1078,7 @@ fn resolver_exit_code(error: &crate::resolver::ResolverError) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema_generation::{CURRENT_MANAGED_GENERATION, current_profile};
 
     #[test]
     fn directory_copy_source_io_failure_preserves_inspection_exit_status() {
@@ -1124,7 +1125,7 @@ mod tests {
         fs::write(
             fixture.root.join("profiles/base.yaml"),
             format!(
-                "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /usr/bin/false, arguments: [] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /usr/bin/false, arguments: [] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
                 fixture.root.display(),
                 fixture.root.display(),
             ),
@@ -1190,7 +1191,7 @@ mod tests {
         fs::write(
             fixture.root.join("profiles/base.yaml"),
             format!(
-                "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
                 marker.display(),
                 fixture.root.display(),
                 fixture.root.display(),
@@ -1271,7 +1272,7 @@ mod tests {
         fs::write(
             fixture.root.join("profiles/base.yaml"),
             format!(
-                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
                 marker.display(),
                 fixture.root.display(),
                 fixture.root.display(),
@@ -1472,7 +1473,7 @@ mod tests {
             }
             fs::write(root.join("store/source"), "source").unwrap();
             fs::write(root.join("config.yaml"), "schema_version: 2\ndefault_profile: base\nprofile_discovery:\n  paths: [profiles]\nstores:\n  files:\n    type: local\n    properties:\n      path: store\n").unwrap();
-            fs::write(root.join("profiles/base.yaml"), "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n").unwrap();
+            fs::write(root.join("profiles/base.yaml"), current_profile!("\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n")).unwrap();
             Self { root }
         }
         fn machine(&self) -> MachinePaths {
@@ -2447,7 +2448,7 @@ mod tests {
         let fixture = Fixture::new();
         fs::write(
             fixture.root.join("profiles/base.yaml"),
-            r#"schema_version: 7
+            current_profile!(r#"
 id: base
 resources:
   job:
@@ -2460,7 +2461,7 @@ resources:
         run: { process: { executable: /usr/bin/true, arguments: [] } }
         working_directory: ~/
       persistent: true
-"#,
+"#),
         )
         .unwrap();
         let machine = fixture.machine();
@@ -2688,7 +2689,7 @@ resources:
         let fixture = Fixture::new();
         fs::write(
             fixture.root.join("profiles/base.yaml"),
-            r#"schema_version: 7
+            current_profile!(r#"
 id: base
 resources:
   job:
@@ -2701,7 +2702,7 @@ resources:
         run: { process: { executable: /bin/sh, arguments: [-c, "printf effect > effect; printf 'apply-output'"] } }
         working_directory: ~/
       persistent: true
-"#,
+"#),
         )
         .unwrap();
         let machine = fixture.machine();

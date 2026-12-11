@@ -694,7 +694,10 @@ mod tests {
                 .collect();
             assert_eq!(plan.state.as_ref().unwrap().route, expected);
             assert_eq!(plan.profiles[0].route, expected);
-            assert!(!plan.presentation().normal_commands_available);
+            assert_eq!(
+                plan.presentation().normal_commands_available,
+                crate::schema_generation::CURRENT_MANAGED_GENERATION == 8
+            );
             plan.execute_confirmed(&fixture.context).unwrap();
             assert_eq!(
                 state::state_version(&fs::read(fixture.root.join("state/state.json")).unwrap())

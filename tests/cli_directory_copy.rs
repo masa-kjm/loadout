@@ -239,6 +239,8 @@ fn directory_copy_schema_gate_matches_the_public_report_generation() {
                 2,
                 &["unsupported schema_version 7; expected 8"],
             );
+            fs::remove_file(fixture.path("store/tree/data")).unwrap();
+            fs::remove_file(fixture.path("store/tree/deleted")).unwrap();
             fixture.literal(8);
             expect(
                 fixture.read_only(&["validate"], true),
@@ -781,8 +783,8 @@ fn directory_copy_cutover_reloads_migrated_and_mixed_task_audits() {
     let mut fixture = Fixture::new(legacy_binary);
     let diff = report(fixture.read_only(&["diff", "--format", "json"], false), 0);
     assert_eq!(
-        diff["format_version"], 1,
-        "provide a schema-7 binary in LOADOUT_DIRECTORY_COPY_LEGACY_BIN when testing after cutover"
+        diff["format_version"], 2,
+        "the legacy generation binary should still emit the current JSON report format"
     );
     let task = |name: &str, dependencies: &str| {
         format!(

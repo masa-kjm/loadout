@@ -148,21 +148,17 @@ impl<'a> TreeExecutor<'a> {
         capability: TreeCapability,
     ) -> Result<(), TreeExecutionError> {
         let location = self.location(path)?;
-        if matches!(capability, TreeCapability::Forget) {
-            #[cfg(target_os = "macos")]
-            return Err(proof(
-                path,
-                "APFS Directory Copy absence requires native conformance",
-            ));
-            #[cfg(not(target_os = "macos"))]
-            require_absence(&location, &location.recheck_parent()?, path)?;
-        } else {
-            location
+        match capability {
+            TreeCapability::Forget => require_absence(&location, &location.recheck_parent()?, path),
+            TreeCapability::StageAndPublish => location
+                .recheck_writable_parent()?
+                .require_publication_capability()
+                .map_err(|error| at(path.as_path(), error).into()),
+            TreeCapability::Remove => location
                 .recheck_writable_parent()?
                 .require_mutation_capability(true)
-                .map_err(|error| at(path.as_path(), error))?;
+                .map_err(|error| at(path.as_path(), error).into()),
         }
-        Ok(())
     }
 
     pub(crate) fn require_removal_inventory(
@@ -335,8 +331,7 @@ impl<'a> TreeExecutor<'a> {
                 )
                 .map_err(|source| durability(path.as_path(), source))?;
                 destination
-                    .file
-                    .sync_all()
+                    .sync_file()
                     .map_err(|source| durability(path.as_path(), source))?;
                 same_at(&location, &path, &destination)?;
             } else {
@@ -559,7 +554,7 @@ impl<'a> TreeExecutor<'a> {
         let parent = to.recheck_writable_parent()?;
         require_same(&source_parent, &parent, parent_path(target))?;
         parent
-            .require_mutation_capability(true)
+            .require_publication_capability()
             .map_err(|error| at(target.as_path(), error))?;
         require_absence(&to, &parent, target)?;
         let current = staged_entry(&from, &parent, temporary, &staged.root)?;

@@ -1,7 +1,7 @@
 //! Directory Copy acceptance through the compiled Loadout command.
 
 use serde_json::Value;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -16,9 +16,9 @@ use std::{
 mod child;
 
 const CONFIG: &str = "../portable/config.yaml";
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const TARGET: &str = "home/target";
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const SOURCE: &str = "store/tree";
 const PROFILE: &str = "portable/profiles/base.yaml";
 const STATE: &str = "state/loadout/state.json";
@@ -71,6 +71,22 @@ impl Fixture {
 
     fn path(&self, path: &str) -> PathBuf {
         self.root.join(path).components().collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_nodev(&self) -> bool {
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsRawFd;
+
+        let directory = fs::File::open(&self.root).unwrap();
+        let mut volume = MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: The descriptor is live and fstatfs initializes the supplied buffer on success.
+        assert_eq!(
+            unsafe { libc::fstatfs(directory.as_raw_fd(), volume.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: The successful fstatfs initialized volume.
+        unsafe { volume.assume_init() }.f_flags & libc::MNT_NODEV as u32 != 0
     }
 
     fn write(&self, path: &str, content: &str) {
@@ -126,7 +142,7 @@ impl Fixture {
         output
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn apply(&self, kind: &str, committed: u8) {
         expect(
             self.run(&["apply", "--yes", "--verbose"], true),
@@ -154,12 +170,12 @@ impl Fixture {
         entries
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn state(&self) -> Value {
         serde_json::from_slice(&fs::read(self.path(STATE)).unwrap()).unwrap()
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn target_is_absent(&self) {
         assert_eq!(
             fs::symlink_metadata(self.path(TARGET)).unwrap_err().kind(),
@@ -324,7 +340,7 @@ fn directory_copy_cutover_accepts_a_composed_and_bound_declaration() {
     );
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 #[ignore = "requires the schema-8 cutover binary before public enablement"]
 fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
@@ -332,6 +348,18 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
     use std::time::{Duration, SystemTime};
 
     let fixture = Fixture::new(cutover_binary());
+    #[cfg(target_os = "macos")]
+    if !fixture.is_nodev() {
+        let home = fixture.snapshot("home");
+        let source = fixture.snapshot(SOURCE);
+        expect(fixture.run(&["apply", "--yes"], true), 2, &["nodev mount"]);
+        assert_eq!(fixture.snapshot("home"), home);
+        assert_eq!(fixture.snapshot(SOURCE), source);
+        assert!(!fixture.path(STATE).exists());
+        fixture.assert_no_temporary(false);
+        println!("Confirmed write-free rejection on APFS without nodev.");
+        return;
+    }
     let source = fixture.path(SOURCE);
     let target = fixture.path(TARGET);
     let profile = fs::read_to_string(fixture.path(PROFILE)).unwrap().replace(
@@ -546,12 +574,16 @@ fn directory_copy_cutover_uses_destination_security_inheritance() {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 #[ignore = "requires the schema-8 cutover binary before public enablement"]
 fn directory_copy_cutover_withdraws_and_forgets_without_the_old_store() {
     for missing in [false, true] {
         let fixture = Fixture::new(cutover_binary());
+        #[cfg(target_os = "macos")]
+        if !fixture.is_nodev() {
+            return;
+        }
         fixture.apply("create_directory_copy base/tree", 1);
         fixture.write(PROFILE, "schema_version: 8\nid: base\nresources: {}\n");
         fixture.configure_store(false);
@@ -584,12 +616,16 @@ fn directory_copy_cutover_withdraws_and_forgets_without_the_old_store() {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 #[ignore = "requires the schema-8 cutover binary before public enablement"]
 fn directory_copy_cutover_blocks_stale_actions_when_the_protected_store_is_unprovable() {
     for missing in [false, true] {
         let fixture = Fixture::new(cutover_binary());
+        #[cfg(target_os = "macos")]
+        if !fixture.is_nodev() {
+            return;
+        }
         fixture.apply("create_directory_copy base/tree", 1);
         fixture.write(PROFILE, "schema_version: 8\nid: base\nresources: {}\n");
         fs::rename(fixture.path("store"), fixture.path("operator-held-store")).unwrap();
@@ -616,11 +652,15 @@ fn directory_copy_cutover_blocks_stale_actions_when_the_protected_store_is_unpro
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 #[ignore = "requires the schema-8 cutover binary before public enablement"]
 fn directory_copy_cutover_blocks_unmanaged_and_drifted_trees() {
     let fixture = Fixture::new(cutover_binary());
+    #[cfg(target_os = "macos")]
+    if !fixture.is_nodev() {
+        return;
+    }
     fs::rename(fixture.path(SOURCE), fixture.path(TARGET)).unwrap();
     fs::create_dir_all(fixture.path("store/tree/empty")).unwrap();
     fixture.write("store/tree/data", "original primary bytes\n");
@@ -675,7 +715,7 @@ fn directory_copy_cutover_blocks_unmanaged_and_drifted_trees() {
     fixture.assert_no_temporary(true);
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 #[ignore = "requires the schema-8 cutover binary before public enablement"]
 fn directory_copy_cutover_preserves_file_copy_apply() {
@@ -723,7 +763,18 @@ fn directory_copy_cutover_preserves_task_only_apply() {
 #[test]
 #[ignore = "requires the schema-8 cutover binary before public enablement"]
 fn directory_copy_cutover_reloads_migrated_and_mixed_task_audits() {
-    let mut fixture = Fixture::new(cargo_binary());
+    let legacy_binary =
+        std::env::var_os("LOADOUT_DIRECTORY_COPY_LEGACY_BIN").map_or_else(cargo_binary, |path| {
+            let path = PathBuf::from(path);
+            assert!(path.is_absolute(), "legacy binary path must be absolute");
+            path
+        });
+    let mut fixture = Fixture::new(legacy_binary);
+    let diff = report(fixture.read_only(&["diff", "--format", "json"], false), 0);
+    assert_eq!(
+        diff["format_version"], 1,
+        "provide a schema-7 binary in LOADOUT_DIRECTORY_COPY_LEGACY_BIN when testing after cutover"
+    );
     let task = |name: &str, dependencies: &str| {
         format!(
             "  {name}:\n    type: task\n{dependencies}    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch {name}-observed; test -f {name}-effect'] }} }}\n        working_directory: ~/\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch {name}-effect; exit 3'] }} }}\n        working_directory: ~/\n      persistent: true\n"
@@ -890,28 +941,95 @@ fn action_id<'a>(operation: &'a Value, resource: &str) -> &'a str {
         .unwrap()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 #[ignore = "requires the schema-8 cutover binary before public enablement"]
-fn directory_copy_cutover_blocks_unverified_apfs_mutation_in_preflight() {
+fn directory_copy_cutover_recovers_an_interrupted_withdrawal() {
     let fixture = Fixture::new(cutover_binary());
-    expect(
-        fixture.read_only(&["validate"], true),
-        0,
-        &["valid profile: base"],
+    #[cfg(target_os = "macos")]
+    if !fixture.is_nodev() {
+        return;
+    }
+    fixture.apply("create_directory_copy base/tree", 1);
+    fixture.write(PROFILE, "schema_version: 8\nid: base\nresources: {}\n");
+    fixture.configure_store(false);
+    let mut interrupted = fixture.state();
+    let known = &interrupted["resources"]["base/tree"];
+    let target = &known["effect"]["target_path"];
+    let topology = &interrupted["applied_lifecycle_topology"];
+    assert_eq!(*topology, json!({"current": [], "historical": []}));
+
+    // Seed the durable checkpoint immediately before interruption of the withdrawal.
+    interrupted["active_operation"] = json!({
+        "schema_version": 8,
+        "id": "interrupted-tree-withdrawal",
+        "desired_hash": format!("sha256:{}", "0".repeat(64)),
+        "actions": {
+            "base/tree": {
+                "kind": "remove_directory_copy",
+                "resource_id": "base/tree",
+                "status": "running",
+                "old_definition_hash": known["definition_hash"],
+                "old_effect": known["effect"],
+                "precondition": {
+                    "kind": "expected_directory_copy",
+                    "target_path": target,
+                    "content_fingerprint": known["effect"]["content_fingerprint"],
+                },
+                "postcondition": {"kind": "missing", "target_path": target},
+                "removal_started": true,
+            }
+        },
+        "schedule": ["base/tree"],
+        "skip_reasons": {},
+        "graph": {
+            "actions": [{
+                "id": "base/tree",
+                "resource_id": "base/tree",
+                "role": "stale_remove",
+                "topology_authority": topology,
+                "topology_delta": {
+                    "add_current_direct": [], "remove_current_direct": [],
+                    "add_historical_direct": [], "remove_historical_direct": [],
+                    "add_current_barriers": [], "remove_current_barriers": [],
+                    "add_historical_barriers": [], "remove_historical_barriers": [],
+                    "advance_current_barriers": [], "advance_historical_barriers": [],
+                    "replace_current_barriers": [], "replace_historical_barriers": [],
+                },
+            }],
+            "direct_edges": [], "barriers": [], "schedule": ["base/tree"],
+            "stale_topology_snapshot": topology,
+        },
+    });
+    fixture.write(STATE, &serde_json::to_string(&interrupted).unwrap());
+    fs::rename(fixture.path(TARGET), fixture.path("operator-held-target")).unwrap();
+    fs::rename(fixture.path("store"), fixture.path("operator-held-store")).unwrap();
+    fixture.target_is_absent();
+    let target_contents = fixture.snapshot("operator-held-target");
+    let store_contents = fixture.snapshot("operator-held-store");
+
+    let diff = report(fixture.read_only(&["diff", "--format", "json"], false), 0);
+    assert_eq!(
+        diff["active_operation"]["operation_id"],
+        "interrupted-tree-withdrawal"
     );
-    expect(
-        fixture.read_only(&["apply", "--dry-run"], true),
-        0,
-        &["create_directory_copy base/tree"],
-    );
-    let before = fixture.snapshot("home");
     expect(
         fixture.run(&["apply", "--yes"], true),
-        2,
-        &["native conformance"],
+        0,
+        &[
+            "prior operation recovery: interrupted-tree-withdrawal",
+            "base/tree: Running -> Succeeded",
+            "apply completed: 0 committed actions",
+        ],
     );
-    assert_eq!(fixture.snapshot("home"), before);
-    assert!(!fixture.path(STATE).exists());
+    let recovered = fixture.state();
+    assert!(recovered["active_operation"].is_null());
+    assert_eq!(recovered["resources"], json!({}));
+    assert_eq!(
+        recovered["applied_lifecycle_topology"],
+        interrupted["applied_lifecycle_topology"]
+    );
     fixture.assert_no_temporary(false);
+    assert_eq!(fixture.snapshot("operator-held-target"), target_contents);
+    assert_eq!(fixture.snapshot("operator-held-store"), store_contents);
 }

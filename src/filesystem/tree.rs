@@ -134,6 +134,13 @@ impl TreeHandle {
         Ok(())
     }
 
+    pub(crate) fn require_publication_capability(&self) -> Result<(), EntryError> {
+        self.require_mutation_capability(true)?;
+        #[cfg(target_os = "macos")]
+        macos::require_publication_capability(&self.file)?;
+        Ok(())
+    }
+
     pub(crate) fn create_directory(&self, name: &OsStr) -> Result<Self, EntryError> {
         #[cfg(test)]
         crate::test_support::assert_mutation_allowed();
@@ -192,5 +199,12 @@ impl TreeHandle {
 
     pub(crate) fn sync_directory(&self) -> io::Result<()> {
         platform::sync_directory(&self.file)
+    }
+
+    pub(crate) fn sync_file(&self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        return macos::sync_file(&self.file);
+        #[cfg(not(target_os = "macos"))]
+        self.file.sync_all()
     }
 }

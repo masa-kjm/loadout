@@ -1043,6 +1043,7 @@ pub(crate) enum MixedApplyError {
     Build(TaskBuildError),
     Preflight(String),
     Execution(String),
+    OperationCreation(TaskDocumentError),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1229,15 +1230,46 @@ fn execute_mixed_plan_with_generation(
             "active operation blocks a new mixed plan",
         )));
     }
+    let preflight_candidate_trees =
+        |candidate: &CandidateExecution<'_>| -> Result<(), MixedApplyError> {
+            for action in plan.resource_actions() {
+                if let PlannedResourceAction::DirectoryCopy(tree) = action {
+                    super::directory_copy::preflight_tree(
+                        &candidate.plan.claims,
+                        tree,
+                        candidate.candidate.store_roots.get(action.resource_id()),
+                    )
+                    .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+                }
+            }
+            Ok(())
+        };
     if let Some(candidate) = candidate.as_ref() {
-        for action in plan.resource_actions() {
-            if let PlannedResourceAction::DirectoryCopy(tree) = action {
-                super::directory_copy::preflight_tree(
-                    &candidate.plan.claims,
-                    tree,
-                    candidate.candidate.store_roots.get(action.resource_id()),
-                )
-                .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+        preflight_candidate_trees(candidate)?;
+        if resolved
+            .desired()
+            .variants()
+            .iter()
+            .any(|resource| matches!(resource, crate::domain::desired::ResolvedResource::Task(_)))
+            || backend.locked().document().contains_task_history()
+        {
+            let request = super::queries::DeclarationRequest {
+                context: context.clone(),
+                root: Some(resolved.desired().root_profile().as_str().to_owned()),
+            };
+            let (_, current) = plan_candidate_mixed_apply(
+                &request,
+                backend.locked(),
+                &approvals,
+                &mut **reporter.borrow_mut(),
+            )
+            .map_err(|error| {
+                MixedApplyError::Preflight(format!("locked mixed replan failed: {error:?}"))
+            })?;
+            if &current.plan != plan {
+                return Err(MixedApplyError::Preflight(
+                    "mixed plan changed after acquiring state lock".into(),
+                ));
             }
         }
     } else {
@@ -1376,6 +1408,11 @@ fn execute_mixed_plan_with_generation(
             &mut |id, source, result| (reporter.borrow_mut())(id, source, result),
         )
         .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+    if let Some(candidate) = candidate.as_ref()
+        && !task_order.is_empty()
+    {
+        preflight_candidate_trees(candidate)?;
+    }
     for action in plan.resource_actions() {
         if !matches!(
             action,
@@ -1399,6 +1436,10 @@ fn execute_mixed_plan_with_generation(
             .build_file_records(&file_actions)
             .map_err(MixedApplyError::State)?
     };
+    backend
+        .locked()
+        .preflight_writable()
+        .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
     if !confirm() {
         return Ok(MixedApplyOutcome::Declined);
     }
@@ -1451,7 +1492,7 @@ fn execute_mixed_plan_with_generation(
         backend
             .locked_mut()
             .begin_directory_copy_operation(operation)
-            .map_err(MixedApplyError::State)?;
+            .map_err(MixedApplyError::OperationCreation)?;
         Some(claims)
     } else {
         backend

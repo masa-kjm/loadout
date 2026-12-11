@@ -2,6 +2,7 @@
 set -euo pipefail
 
 fixture_root="$(mktemp -d "${1:?provide a disposable fixture parent}/directory-copy-apfs.XXXXXX")"
+fixture_root="$(cd "$fixture_root" && pwd -P)"
 failed=0
 mounts=()
 
@@ -26,9 +27,18 @@ cleanup() {
 
 trap cleanup EXIT
 
+if [ -z "${LOADOUT_DIRECTORY_COPY_CUTOVER_BIN:-}" ]; then
+  LOADOUT_DIRECTORY_COPY_CUTOVER_BIN="$(python3 .github/scripts/build-directory-copy-candidate.py "$fixture_root/candidate")"
+fi
+export LOADOUT_DIRECTORY_COPY_CUTOVER_BIN
+
 record_filesystem() {
   local device
   device="$(df -P "$1" | awk 'NR == 2 { print $1 }')"
+  mount | awk -v device="$device" '
+    $1 == device { print; found=1 }
+    END { exit !found }
+  ' || return
   diskutil info "$device"
   diskutil info "$device" | awk -F: '
     /Type \(Bundle\)/ { gsub(/[[:space:]]/, "", $2); fs = tolower($2) }
@@ -51,17 +61,31 @@ run_probe() {
   fi
 }
 
+record_mount_options() {
+  mount | awk -v path="$1" '
+    index($0, " on " path " (") { print; found=1 }
+    END { exit !found }
+  '
+}
+
+ensure_nodev() {
+  local mountpoint="$1"
+  local options
+  options="$(record_mount_options "$mountpoint")" || return
+  if [[ "$options" != *,\ nodev,* && "$options" != *,\ nodev\) ]]; then
+    sudo mount -u -o nodev "$mountpoint" || return
+    options="$(record_mount_options "$mountpoint")" || return
+  fi
+  printf '%s\n' "$options"
+  [[ "$options" == *,\ nodev,* || "$options" == *,\ nodev\) ]]
+}
+
 sw_vers
 uname -m
 rustc -Vv
 cargo -V
 echo "Host fixture root: $fixture_root"
 record_filesystem "$fixture_root"
-
-run_probe 7 env TMPDIR="$fixture_root" cargo test --locked --lib native_directory_copy_apfs_ -- \
-  --ignored --nocapture --skip native_directory_copy_apfs_cross_mount
-run_probe 4 env TMPDIR="$fixture_root" cargo test --locked --lib \
-  inspection::directory_copy::tests::native_directory_copy -- --ignored --nocapture
 
 for sensitivity in false true; do
   filesystem="APFS"
@@ -76,13 +100,18 @@ for sensitivity in false true; do
     && hdiutil attach -nobrowse -owners on -mountpoint "$mountpoint" "$image"; then
     mounts+=("$mountpoint")
     echo "Image fixture root: $mountpoint"
-    if record_filesystem "$mountpoint"; then
-      run_probe 1 env TMPDIR="$mountpoint" LOADOUT_APFS_EXPECT_CASE_SENSITIVE="$sensitivity" \
-        cargo test --locked --lib native_directory_copy_apfs_case_normalization_and_acl -- \
-        --ignored --nocapture
+    if record_filesystem "$mountpoint" && ensure_nodev "$mountpoint"; then
+      run_probe 7 env TMPDIR="$mountpoint" LOADOUT_APFS_EXPECT_CASE_SENSITIVE="$sensitivity" \
+        cargo test --locked --lib native_directory_copy_apfs_ -- \
+        --ignored --nocapture --skip native_directory_copy_apfs_cross_mount
+      run_probe 4 env TMPDIR="$mountpoint" cargo test --locked --lib \
+        inspection::directory_copy::tests::native_directory_copy -- --ignored --nocapture
       run_probe 1 env TMPDIR="$fixture_root" LOADOUT_APFS_FOREIGN_MOUNT="$mountpoint" \
         cargo test --locked --lib native_directory_copy_apfs_cross_mount -- --ignored --nocapture
+      run_probe 9 env TMPDIR="$mountpoint" cargo test --locked --test cli_directory_copy -- \
+        --include-ignored --nocapture
     else
+      echo "Could not establish disposable nodev APFS fixture with case_sensitive=$sensitivity." >&2
       failed=1
     fi
   else

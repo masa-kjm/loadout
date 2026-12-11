@@ -413,7 +413,7 @@ impl MigrationLockedStateRepository {
                 state_directory: directory.to_path_buf(),
                 source: io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "state directory is read-only",
+                    "the state directory is read-only",
                 ),
             });
         }

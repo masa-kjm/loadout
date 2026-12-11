@@ -185,6 +185,7 @@ pub(super) fn validate_configuration(
     context: &ResolverContext,
     environment: EnvironmentConfig,
 ) -> Result<EnvironmentConfig, QueryError> {
+    resolver::resolved_store_paths(context, &environment)?;
     if let Some(default) = environment.default_profile() {
         resolve_candidate_for_apply(context, &environment, Some(default), true)?;
     } else {
@@ -517,7 +518,20 @@ pub(crate) fn prepare_diff(
 fn plan_state(request: &DeclarationRequest) -> Result<TaskStateDocument, QueryError> {
     let state = load_state(request.context.state_directory())?;
     if let Some(operation) = state.operation() {
-        return Err(QueryError::TaskOperationActive(operation.id().to_owned()));
+        let mut has_tree_action = false;
+        for action_id in operation.schedule() {
+            if operation
+                .directory_copy_action(action_id)
+                .map_err(QueryError::TaskState)?
+                .is_some()
+            {
+                has_tree_action = true;
+                break;
+            }
+        }
+        if state.contains_task_history() || has_tree_action {
+            return Err(QueryError::TaskOperationActive(operation.id().to_owned()));
+        }
     }
     Ok(state)
 }
@@ -527,13 +541,19 @@ fn resolve_for_plan(
     state: &TaskStateDocument,
 ) -> Result<DirectoryCopyCandidate, QueryError> {
     let environment = load_environment(&request.context)?;
-    resolver::directory_copy::resolve_candidate_for_plan(
+    let candidate = resolver::directory_copy::resolve_candidate_for_plan(
         &request.context,
         &environment,
         request.root.as_deref(),
         state.contains_task_history(),
     )
-    .map_err(QueryError::Resolution)
+    .map_err(QueryError::Resolution)?;
+    if let Some(operation) = state.operation()
+        && has_task_observations(candidate.existing.desired(), state)
+    {
+        return Err(QueryError::TaskOperationActive(operation.id().to_owned()));
+    }
+    Ok(candidate)
 }
 
 pub(crate) fn prepare_plan(

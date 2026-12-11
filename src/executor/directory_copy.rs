@@ -229,9 +229,19 @@ impl<'a> TreeExecutor<'a> {
         guard()?;
         let parent = temporary_root.recheck_writable_parent()?;
         require_absence(&temporary_root, &parent, temporary)?;
+        #[cfg(test)]
+        crate::test_support::execution_boundary(
+            crate::test_support::ExecutionBoundary::BeforeTemporaryCreation,
+        )
+        .map_err(|source| filesystem(temporary.as_path(), source))?;
         let root = parent
             .create_directory(temporary_root.name())
             .map_err(|error| at(temporary.as_path(), error))?;
+        #[cfg(test)]
+        crate::test_support::execution_boundary(
+            crate::test_support::ExecutionBoundary::AfterTemporaryCreation,
+        )
+        .map_err(|source| filesystem(temporary.as_path(), source))?;
         guard()?;
         same_at(&temporary_root, temporary, &root)?;
         root.set_staged_permissions()
@@ -319,6 +329,11 @@ impl<'a> TreeExecutor<'a> {
                 copy_file(&mut input, &mut destination, observed, &source_file, &path)?;
                 same_at(&source_location, &source_file, &input)?;
                 same_at(source_root, source, &source_tree.root)?;
+                #[cfg(test)]
+                crate::test_support::execution_boundary(
+                    crate::test_support::ExecutionBoundary::BeforeFileSync,
+                )
+                .map_err(|source| durability(path.as_path(), source))?;
                 destination
                     .file
                     .sync_all()

@@ -4018,7 +4018,10 @@ resource_dependencies: [{ before: before, after: nested/config }]
         assert!(matches!(
             resolve(&context, &environment, None),
             Err(ResolverError::InvalidProfileSchema {
-                source: ProfileParseError::UnsupportedSchema { actual: 8 },
+                source: ProfileParseError::UnsupportedSchema {
+                    actual: 8,
+                    expected: 7
+                },
                 ..
             })
         ));

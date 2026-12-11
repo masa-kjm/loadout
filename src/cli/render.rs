@@ -44,7 +44,11 @@ pub(super) enum JsonVersion {
 }
 
 impl JsonVersion {
-    const CURRENT: Self = Self::V1;
+    const CURRENT: Self = if super::SCHEMA_EIGHT {
+        Self::V2
+    } else {
+        Self::V1
+    };
 }
 
 pub(super) struct MigrationRenderDocument {
@@ -1002,7 +1006,7 @@ pub(super) fn query_error(error: &QueryError) -> String {
 fn resolver_error(error: &ResolverError) -> String {
     match error {
         ResolverError::InvalidProfileSchema {
-            source: ProfileParseError::UnsupportedSchema { actual },
+            source: ProfileParseError::UnsupportedSchema { actual, .. },
             ..
         } => schema_error(error, *actual),
         _ => error.to_string(),
@@ -1027,7 +1031,7 @@ pub(super) fn task_state_error(error: &TaskDocumentError) -> String {
 }
 
 fn schema_error(error: &impl std::fmt::Display, actual: u32) -> String {
-    if matches!(actual, 3..=6) {
+    if (3..crate::schema_generation::CURRENT_MANAGED_GENERATION).contains(&actual) {
         format!(
             "{error}\nTo check migration, run loadout migrate --config <config-path> with the path to your environment configuration."
         )

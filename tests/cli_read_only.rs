@@ -38,9 +38,14 @@ fn normal_existing_path(path: PathBuf) -> PathBuf {
 
 struct Fixture {
     root: PathBuf,
+    binary: PathBuf,
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_binary(Path::new(env!("CARGO_BIN_EXE_loadout")))
+    }
+
+    fn with_binary(binary: &Path) -> Self {
         let root = std::env::temp_dir().join(format!(
             "loadout-cli-{}-{}",
             std::process::id(),
@@ -48,7 +53,10 @@ impl Fixture {
         ));
         fs::create_dir(&root).unwrap();
         let root = normal_existing_path(root);
-        let fixture = Self { root };
+        let fixture = Self {
+            root,
+            binary: binary.to_owned(),
+        };
         for dir in [
             "home",
             "config/loadout",
@@ -85,7 +93,7 @@ impl Fixture {
         self.command_with_home(&self.path("home"))
     }
     fn command_with_home(&self, home: &Path) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_loadout"));
+        let mut command = Command::new(&self.binary);
         command.current_dir(self.path("cwd"));
         // Keep platform process-launch essentials while overriding every application location.
         command
@@ -189,9 +197,13 @@ impl Fixture {
             }
             active => active,
         };
+        self.write_state(7, resources, active);
+    }
+
+    fn write_state(&self, generation: u64, resources: Value, active: Value) {
         self.write(
             "state/loadout/state.json",
-            &json!({"schema_version": 7,"resources":resources,"applied_lifecycle_topology":{"current":[],"historical":[]},"active_operation":active,"manual_resolutions":[]})
+            &json!({"schema_version": generation,"resources":resources,"applied_lifecycle_topology":{"current":[],"historical":[]},"active_operation":active,"manual_resolutions":[]})
                 .to_string(),
         );
     }
@@ -2700,8 +2712,45 @@ fn copy_handoffs_fail_preflight_without_mutating_target_or_state() {
 #[cfg(any(unix, windows))]
 #[test]
 fn sequential_copy_actions_apply_and_commit_known_state() {
-    let create = Fixture::new();
-    create.write("portable/profiles/base.yaml", "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n");
+    let candidate = std::env::var_os("LOADOUT_DIRECTORY_COPY_CUTOVER_BIN").map(PathBuf::from);
+    let binary = candidate
+        .as_deref()
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_loadout")));
+    let new_fixture = || Fixture::with_binary(binary);
+    let probe = new_fixture();
+    expect(
+        probe.command().arg("init").output().unwrap(),
+        0,
+        &["initialized"],
+    );
+    let profile: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(probe.path("cwd/.loadout/profiles/base.yaml")).unwrap())
+            .unwrap();
+    let generation = profile["schema_version"].as_u64().unwrap();
+    assert!(matches!(generation, 7 | 8));
+    if candidate.is_some() {
+        assert_eq!(generation, 8);
+    }
+    let write_profile = |fixture: &Fixture, resources: &str| {
+        fixture.write(
+            "portable/profiles/base.yaml",
+            &format!("schema_version: {generation}\nid: base\nresources:{resources}"),
+        );
+    };
+    let copy_profile = |fixture: &Fixture, target: &str| {
+        write_profile(
+            fixture,
+            &format!(
+                "\n  item:\n    type: file\n    properties: {{ kind: file, operation: copy, source: {{ store: files, path: source }}, target: {target} }}\n",
+            ),
+        );
+    };
+    let seed_state = |fixture: &Fixture, known| {
+        fixture.write_state(generation, json!({"base/item": known}), Value::Null);
+    };
+
+    let create = new_fixture();
+    copy_profile(&create, "~/.copy-target");
     expect(
         create
             .command()
@@ -2715,19 +2764,17 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         fs::read(create.path("home/.copy-target")).unwrap(),
         b"content\n"
     );
+    assert_eq!(state(&create)["schema_version"], generation);
     assert_eq!(
         state(&create)["resources"],
         json!({"base/item": create.known_copy(".copy-target", b"content\n")})
     );
 
-    let replace = Fixture::new();
+    let replace = new_fixture();
     replace.write("store/source", "new\n");
     replace.write("home/.copy-target", "old\n");
-    replace.state(
-        json!({"base/item": replace.known_copy(".copy-target", b"old\n")}),
-        Value::Null,
-    );
-    replace.write("portable/profiles/base.yaml", "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n");
+    seed_state(&replace, replace.known_copy(".copy-target", b"old\n"));
+    copy_profile(&replace, "~/.copy-target");
     expect(
         replace
             .command()
@@ -2746,13 +2793,10 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         json!({"base/item": replace.known_copy(".copy-target", b"new\n")})
     );
 
-    let relocate = Fixture::new();
+    let relocate = new_fixture();
     relocate.write("home/.old-target", "content\n");
-    relocate.state(
-        json!({"base/item": relocate.known_copy(".old-target", b"content\n")}),
-        Value::Null,
-    );
-    relocate.write("portable/profiles/base.yaml", "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.new-target\n");
+    seed_state(&relocate, relocate.known_copy(".old-target", b"content\n"));
+    copy_profile(&relocate, "~/.new-target");
     expect(
         relocate
             .command()
@@ -2767,17 +2811,15 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         fs::read(relocate.path("home/.new-target")).unwrap(),
         b"content\n"
     );
+    assert_eq!(
+        state(&relocate)["resources"],
+        json!({"base/item": relocate.known_copy(".new-target", b"content\n")})
+    );
 
-    let remove = Fixture::new();
-    remove.write(
-        "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources: {}\n",
-    );
+    let remove = new_fixture();
+    write_profile(&remove, " {}\n");
     remove.write("home/.copy-target", "content\n");
-    remove.state(
-        json!({"base/item": remove.known_copy(".copy-target", b"content\n")}),
-        Value::Null,
-    );
+    seed_state(&remove, remove.known_copy(".copy-target", b"content\n"));
     expect(
         remove
             .command()
@@ -2790,17 +2832,14 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
     assert!(fs::symlink_metadata(remove.path("home/.copy-target")).is_err());
     assert!(state(&remove)["resources"].as_object().unwrap().is_empty());
 
-    let link_to_copy = Fixture::new();
+    let link_to_copy = new_fixture();
     let target = link_to_copy.path("home/.handoff");
     #[cfg(unix)]
     std::os::unix::fs::symlink(link_to_copy.path("store/source"), &target).unwrap();
     #[cfg(windows)]
     std::os::windows::fs::symlink_file(link_to_copy.path("store/source"), &target).unwrap();
-    link_to_copy.state(
-        json!({"base/item": link_to_copy.known(".handoff")}),
-        Value::Null,
-    );
-    link_to_copy.write("portable/profiles/base.yaml", "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.handoff\n");
+    seed_state(&link_to_copy, link_to_copy.known(".handoff"));
+    copy_profile(&link_to_copy, "~/.handoff");
     expect(
         link_to_copy
             .command()
@@ -2816,14 +2855,17 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         json!({"base/item": link_to_copy.known_copy(".handoff", b"content\n")})
     );
 
-    let copy_to_link = Fixture::new();
+    let copy_to_link = new_fixture();
     let target = copy_to_link.path("home/.handoff");
     fs::write(&target, b"content\n").unwrap();
-    copy_to_link.state(
-        json!({"base/item": copy_to_link.known_copy(".handoff", b"content\n")}),
-        Value::Null,
+    seed_state(
+        &copy_to_link,
+        copy_to_link.known_copy(".handoff", b"content\n"),
     );
-    copy_to_link.profile("base", "item", "~/.handoff");
+    write_profile(
+        &copy_to_link,
+        "\n  item:\n    type: file\n    properties: { kind: file, operation: link, source: { store: files, path: source }, target: ~/.handoff }\n",
+    );
     expect(
         copy_to_link
             .command()

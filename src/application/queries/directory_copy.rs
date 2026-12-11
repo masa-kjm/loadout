@@ -178,7 +178,13 @@ pub(crate) fn profile(
 }
 
 fn configuration(context: &ResolverContext) -> Result<EnvironmentConfig, QueryError> {
-    let environment = load_environment(context)?;
+    validate_configuration(context, load_environment(context)?)
+}
+
+pub(super) fn validate_configuration(
+    context: &ResolverContext,
+    environment: EnvironmentConfig,
+) -> Result<EnvironmentConfig, QueryError> {
     if let Some(default) = environment.default_profile() {
         resolve_candidate_for_apply(context, &environment, Some(default), true)?;
     } else {

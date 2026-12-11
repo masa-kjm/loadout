@@ -683,6 +683,9 @@ fn validate_configuration(
     context: &ResolverContext,
     configuration: EnvironmentConfig,
 ) -> Result<EnvironmentConfig, QueryError> {
+    if crate::schema_generation::CURRENT_MANAGED_GENERATION == 8 {
+        return directory_copy::validate_configuration(context, configuration);
+    }
     if let Some(default_profile) = configuration.default_profile() {
         resolver::resolve_with_tasks(context, &configuration, Some(default_profile))
             .map_err(QueryError::Resolution)?;

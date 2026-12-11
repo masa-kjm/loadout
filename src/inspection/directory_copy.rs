@@ -325,7 +325,7 @@ impl<'a> TreePath<'a> {
             .map_err(|error| at(path, error))?;
             require_same(&parent, &writable, path)?;
             require_same(&writable, &self.recheck_parent()?, path)?;
-            return Ok(writable);
+            Ok(writable)
         }
         #[cfg(not(windows))]
         Ok(parent)

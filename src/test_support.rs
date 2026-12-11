@@ -90,11 +90,13 @@ mod execution_hooks {
         AfterFinalRecheck,
         AfterMutationAttempt,
         BeforeTemporaryWrite,
+        BeforeTemporaryCreation,
         AfterTemporaryCreation,
         BeforeReplacementRenameRecheck,
         BeforeDirectoryRemoval,
         AfterRemovalDisjointnessCheck,
         BeforeDirectorySync,
+        BeforeFileSync,
         AfterRecoverySync,
         BeforeRelocateRemovalRecheck,
         BeforePostObservation,
@@ -103,7 +105,7 @@ mod execution_hooks {
 
     type ExecutionHook = Box<dyn FnOnce() -> std::io::Result<()>>;
     thread_local! {
-        static EXECUTION_HOOK: std::cell::RefCell<Option<(ExecutionBoundary, ExecutionHook)>> = const { std::cell::RefCell::new(None) };
+        static EXECUTION_HOOK: std::cell::RefCell<Option<(ExecutionBoundary, usize, ExecutionHook)>> = const { std::cell::RefCell::new(None) };
     }
 
     pub(crate) struct ExecutionHookGuard;
@@ -111,9 +113,17 @@ mod execution_hooks {
         boundary: ExecutionBoundary,
         hook: impl FnOnce() -> std::io::Result<()> + 'static,
     ) -> ExecutionHookGuard {
+        on_execution_boundary_after(boundary, 0, hook)
+    }
+
+    pub(crate) fn on_execution_boundary_after(
+        boundary: ExecutionBoundary,
+        skipped: usize,
+        hook: impl FnOnce() -> std::io::Result<()> + 'static,
+    ) -> ExecutionHookGuard {
         EXECUTION_HOOK.with_borrow_mut(|slot| {
             assert!(slot.is_none(), "execution hook already installed");
-            *slot = Some((boundary, Box::new(hook)));
+            *slot = Some((boundary, skipped, Box::new(hook)));
         });
         ExecutionHookGuard
     }
@@ -131,11 +141,15 @@ mod execution_hooks {
 
     pub(crate) fn take_execution_hook(boundary: ExecutionBoundary) -> Option<ExecutionHook> {
         EXECUTION_HOOK.with_borrow_mut(|slot| {
-            if slot.as_ref().is_some_and(|(at, _)| *at == boundary) {
-                slot.take().map(|(_, hook)| hook)
-            } else {
-                None
+            let (at, skipped, _) = slot.as_mut()?;
+            if *at != boundary {
+                return None;
             }
+            if *skipped > 0 {
+                *skipped -= 1;
+                return None;
+            }
+            slot.take().map(|(_, _, hook)| hook)
         })
     }
 }

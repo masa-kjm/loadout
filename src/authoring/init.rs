@@ -14,7 +14,12 @@ use std::fs::File;
 
 const CONTROL_DIRECTORY: &str = ".loadout";
 const CONFIG_YAML: &str = "schema_version: 2\ndefault_profile: base\n\nprofile_discovery:\n  paths:\n    - ./profiles\n\nstores:\n  native:\n    type: local\n    properties:\n      path: ..\n";
-const BASE_YAML: &str = "schema_version: 7\nid: base\nresources: {}\n";
+fn base_yaml() -> String {
+    format!(
+        "schema_version: {}\nid: base\nresources: {{}}\n",
+        crate::schema_generation::CURRENT_MANAGED_GENERATION
+    )
+}
 
 static NEXT_STAGING_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -200,7 +205,7 @@ fn build_and_validate(
     )?;
     write_durable_file(
         &profiles.join("base.yaml"),
-        BASE_YAML,
+        &base_yaml(),
         InitFaultPoint::WriteConfig,
         InitFaultPoint::FlushBaseProfile,
         fault,
@@ -250,7 +255,7 @@ fn validate_generated_bundle(staging: &Path) -> Result<(), InitError> {
     let profile_path = staging.join("profiles/base.yaml");
     let profile = fs::read_to_string(&profile_path)
         .map_err(|source| io_error("re-open generated profile", &profile_path, source))?;
-    if profile != BASE_YAML {
+    if profile != base_yaml() {
         return Err(InitError::InvalidGeneratedBundle {
             path: profile_path,
             message: "contents differ from the initial base profile".into(),
@@ -383,7 +388,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(fixture.root.join(".loadout/profiles/base.yaml")).unwrap(),
-            BASE_YAML
+            base_yaml()
         );
     }
 

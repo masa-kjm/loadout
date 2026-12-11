@@ -333,9 +333,11 @@ fn name_record(
         return Err(invalid());
     }
     let name = bytes.get(name_start..name_end).ok_or_else(invalid)?;
-    let wide = name
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+    let (pairs, _) = name.as_chunks::<2>();
+    let wide = pairs
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect::<Vec<_>>();
     Ok((
         OsString::from_wide(&wide),

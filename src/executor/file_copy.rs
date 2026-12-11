@@ -1736,6 +1736,109 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"external final bytes\n");
         assert_eq!(fs::read(&temporary).unwrap(), b"replacement source bytes\n");
 
+        #[cfg(target_os = "linux")]
+        {
+            use crate::domain::path_claims::{
+                ClaimContext, FileClaim, FileClaimKind, ProtectedClaim,
+            };
+            use crate::executor::MutationGuard;
+            use std::os::unix::fs::symlink;
+
+            let home = ResolvedPath::new(root.join("home")).unwrap();
+            let competing = root.join("home/competing");
+            let protected = root.join("protected");
+            let moved = root.join("moved");
+            fs::create_dir_all(competing.join("tree")).unwrap();
+            fs::create_dir(&protected).unwrap();
+            let claims = ClaimContext {
+                declared_home: home.clone(),
+                canonical_home: home,
+                files: [
+                    FileClaim {
+                        resource_id: FullyQualifiedResourceId::parse("base/competing").unwrap(),
+                        kind: FileClaimKind::Tree,
+                        path: ResolvedPath::new(competing.join("tree")).unwrap(),
+                    },
+                    FileClaim {
+                        resource_id: recorded.resource_id().clone(),
+                        kind: FileClaimKind::Target,
+                        path: target.clone(),
+                    },
+                    FileClaim {
+                        resource_id: recorded.resource_id().clone(),
+                        kind: FileClaimKind::Temporary,
+                        path: temporary.clone(),
+                    },
+                ]
+                .into(),
+                protected: [ProtectedClaim {
+                    lexical: Some(ResolvedPath::new(&protected).unwrap()),
+                    declared: protected.clone(),
+                    directory: true,
+                    store: true,
+                }]
+                .into(),
+            };
+            let executor = FileCopyExecutor::new(&root.join("home"))
+                .unwrap()
+                .with_mutation_guard(MutationGuard::for_action(&claims, &recorded));
+            fs::remove_file(&temporary).unwrap();
+            for (path, referent, rebind_at) in [
+                (
+                    &competing,
+                    moved.as_path(),
+                    CopyExecutionProgress::TemporaryStaged,
+                ),
+                (
+                    &protected,
+                    root.join("home").as_path(),
+                    CopyExecutionProgress::PublicationAttempted,
+                ),
+            ] {
+                fs::write(&target, b"old owned bytes\n").unwrap();
+                executor
+                    .preflight(
+                        &PlannedResourceAction::FileCopy(action.clone()),
+                        Some(&source),
+                    )
+                    .unwrap();
+                let error = executor
+                    .execute_replace_with_progress(&action, &recorded, &source, &mut |progress| {
+                        if progress == rebind_at {
+                            fs::rename(path, &moved)?;
+                            symlink(referent, path)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap_err();
+                let diagnosis = error.to_string();
+                assert!(
+                    diagnosis.contains("Directory Copy disjointness"),
+                    "{diagnosis}"
+                );
+                assert!(diagnosis.contains(path.to_str().unwrap()), "{diagnosis}");
+                if rebind_at == CopyExecutionProgress::TemporaryStaged {
+                    assert_eq!(fs::read(&target).unwrap(), b"old owned bytes\n");
+                } else {
+                    assert!(!target.as_path().exists());
+                }
+                assert_eq!(fs::read(&temporary).unwrap(), b"replacement source bytes\n");
+                let error = executor.cleanup_recorded_temporary(&recorded).unwrap_err();
+                assert!(error.to_string().contains("Directory Copy disjointness"));
+                assert_eq!(fs::read(&temporary).unwrap(), b"replacement source bytes\n");
+
+                fs::remove_file(path).unwrap();
+                fs::rename(&moved, path).unwrap();
+                executor.cleanup_recorded_temporary(&recorded).unwrap();
+                fs::write(&target, b"old owned bytes\n").unwrap();
+                executor
+                    .execute_replace(&action, &recorded, &source)
+                    .unwrap();
+                assert_eq!(fs::read(&target).unwrap(), b"replacement source bytes\n");
+                assert!(fs::symlink_metadata(&temporary).is_err());
+            }
+        }
+
         #[cfg(windows)]
         {
             fs::remove_file(&target).unwrap();

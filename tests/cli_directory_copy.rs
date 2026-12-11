@@ -283,6 +283,11 @@ fn directory_copy_cutover_preserves_legacy_migration_diagnostics() {
 #[ignore = "requires the schema-8 cutover binary before public enablement"]
 fn directory_copy_cutover_accepts_a_composed_and_bound_declaration() {
     let fixture = Fixture::new(cutover_binary());
+    #[cfg(target_os = "macos")]
+    if !fixture.is_nodev() {
+        fs::remove_file(fixture.path("store/tree/data")).unwrap();
+        fs::remove_file(fixture.path("store/tree/deleted")).unwrap();
+    }
     expect(
         fixture.read_only(&["validate"], true),
         0,
@@ -352,7 +357,11 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
     if !fixture.is_nodev() {
         let home = fixture.snapshot("home");
         let source = fixture.snapshot(SOURCE);
-        expect(fixture.run(&["apply", "--yes"], true), 2, &["nodev mount"]);
+        expect(
+            fixture.run(&["apply", "--yes"], true),
+            1,
+            &["Resolution", "nodev mount"],
+        );
         assert_eq!(fixture.snapshot("home"), home);
         assert_eq!(fixture.snapshot(SOURCE), source);
         assert!(!fixture.path(STATE).exists());

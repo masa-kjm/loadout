@@ -244,8 +244,6 @@ fn directory_copy_schema_gate_matches_the_public_report_generation() {
                 2,
                 &["unsupported schema_version 7; expected 8"],
             );
-            fs::remove_file(fixture.path("store/tree/data")).unwrap();
-            fs::remove_file(fixture.path("store/tree/deleted")).unwrap();
             fixture.literal(8);
             expect(
                 fixture.read_only(&["validate"], true),

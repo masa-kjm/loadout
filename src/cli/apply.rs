@@ -225,6 +225,8 @@ pub(super) fn run_schema_eight_file(
                         false,
                     )?;
                     err.write_all(&diagnostics)?;
+                    writeln!(err, "committed actions: 0")?;
+                    writeln!(err, "operation: absent")?;
                     Ok(2)
                 }
                 MixedApplyError::OperationCreation(error) => {

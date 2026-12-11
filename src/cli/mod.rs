@@ -1078,7 +1078,9 @@ fn resolver_exit_code(error: &crate::resolver::ResolverError) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema_generation::{CURRENT_MANAGED_GENERATION, current_profile};
+    #[allow(unused_imports)]
+    use crate::schema_generation::CURRENT_MANAGED_GENERATION;
+    use crate::schema_generation::current_profile;
 
     #[test]
     fn directory_copy_source_io_failure_preserves_inspection_exit_status() {

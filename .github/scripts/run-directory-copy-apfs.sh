@@ -58,7 +58,7 @@ cargo -V
 echo "Host fixture root: $fixture_root"
 record_filesystem "$fixture_root"
 
-run_probe 6 env TMPDIR="$fixture_root" cargo test --locked --lib native_directory_copy_apfs_ -- \
+run_probe 7 env TMPDIR="$fixture_root" cargo test --locked --lib native_directory_copy_apfs_ -- \
   --ignored --nocapture --skip native_directory_copy_apfs_cross_mount
 run_probe 4 env TMPDIR="$fixture_root" cargo test --locked --lib \
   inspection::directory_copy::tests::native_directory_copy -- --ignored --nocapture

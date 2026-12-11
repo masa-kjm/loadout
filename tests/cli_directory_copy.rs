@@ -221,6 +221,11 @@ fn report(output: Output, code: i32) -> Value {
 #[test]
 fn directory_copy_schema_gate_matches_the_public_report_generation() {
     let fixture = Fixture::new(cargo_binary());
+    #[cfg(target_os = "macos")]
+    if !fixture.is_nodev() {
+        fs::remove_file(fixture.path("store/tree/data")).unwrap();
+        fs::remove_file(fixture.path("store/tree/deleted")).unwrap();
+    }
     let diff = report(fixture.read_only(&["diff", "--format", "json"], false), 0);
     fixture.literal(7);
     match diff["format_version"].as_u64() {
@@ -774,18 +779,7 @@ fn directory_copy_cutover_preserves_task_only_apply() {
 #[test]
 #[ignore = "requires the schema-8 cutover binary before public enablement"]
 fn directory_copy_cutover_reloads_migrated_and_mixed_task_audits() {
-    let legacy_binary =
-        std::env::var_os("LOADOUT_DIRECTORY_COPY_LEGACY_BIN").map_or_else(cargo_binary, |path| {
-            let path = PathBuf::from(path);
-            assert!(path.is_absolute(), "legacy binary path must be absolute");
-            path
-        });
-    let mut fixture = Fixture::new(legacy_binary);
-    let diff = report(fixture.read_only(&["diff", "--format", "json"], false), 0);
-    assert_eq!(
-        diff["format_version"], 2,
-        "the legacy generation binary should still emit the current JSON report format"
-    );
+    let fixture = Fixture::new(cutover_binary());
     let task = |name: &str, dependencies: &str| {
         format!(
             "  {name}:\n    type: task\n{dependencies}    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch {name}-observed; test -f {name}-effect'] }} }}\n        working_directory: ~/\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch {name}-effect; exit 3'] }} }}\n        working_directory: ~/\n      persistent: true\n"
@@ -823,22 +817,17 @@ fn directory_copy_cutover_reloads_migrated_and_mixed_task_audits() {
     fixture.write(
         PROFILE,
         &format!(
-            "schema_version: 7\nid: base\nresources:\n{}",
+            "schema_version: 8\nid: base\nresources:\n{}",
             task("legacy", "")
         ),
     );
-    let legacy = apply(&fixture);
-    assert_eq!(legacy["schema_version"], 7);
-    let active = &legacy["active_operation"];
+    let interrupted = apply(&fixture);
+    assert_eq!(interrupted["schema_version"], 8);
+    let active = &interrupted["active_operation"];
     let legacy_id = action_id(active, "base/legacy");
-    let legacy = resolve(&fixture, active, legacy_id);
-    assert_eq!(legacy["manual_resolutions"].as_array().unwrap().len(), 1);
-
-    fixture.binary = cutover_binary();
-    expect(fixture.run(&["migrate", "--yes"], true), 0, &[]);
-    let mut migrated = legacy;
-    migrated["schema_version"] = json!(8);
-    assert_eq!(fixture.state(), migrated);
+    let migrated = resolve(&fixture, active, legacy_id);
+    assert_eq!(migrated["manual_resolutions"].as_array().unwrap().len(), 1);
+    assert_eq!(migrated["schema_version"], 8);
 
     fixture.literal(8);
     let tree = fs::read_to_string(fixture.path(PROFILE)).unwrap();

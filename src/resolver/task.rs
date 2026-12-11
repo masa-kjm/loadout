@@ -6,9 +6,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::{
-    ResolvedInstance, ResolvedStore, ResolverContext, ResolverError, resolve_string_parameter,
-};
+use super::{ResolvedInstance, ResolverContext, ResolverError, resolve_string_parameter};
 use crate::declaration::task::{
     CaptureSource, CaptureType, ScriptSource, TaskArgument as DeclaredArgument, TaskEffectKey,
     TaskExecution as DeclaredExecution, TaskProperties, TaskRemoval as DeclaredRemoval,
@@ -43,28 +41,21 @@ pub(super) struct ResolvedTaskInput {
     pub(super) proofs: Vec<TaskSourceProof>,
 }
 
+type TaskStoreLookup<'a> = dyn FnMut(
+        &StoreId,
+        &FullyQualifiedResourceId,
+    ) -> Result<crate::inspection::source::PhysicalStoreRoot, ResolverError>
+    + 'a;
+
 pub(super) fn resolve_task(
     resource_id: FullyQualifiedResourceId,
     properties: &TaskProperties,
     instance: &ResolvedInstance,
     context: &ResolverContext,
-    stores: &BTreeMap<StoreId, ResolvedStore>,
+    store: &mut TaskStoreLookup<'_>,
 ) -> Result<ResolvedTaskInput, ResolverError> {
     // Check every reference before pinning sources for any execution in this task.
-    let effect_key = match &properties.effect_key {
-        None => None,
-        Some(TaskEffectKey::Literal(value)) => Some(value.clone()),
-        Some(TaskEffectKey::Parameter(name)) => {
-            let key = resolve_string_parameter(
-                name,
-                instance,
-                instance.definition.as_str(),
-                "properties.effect_key",
-            )?;
-            validate_effect_key(key).map_err(|reason| invalid(&resource_id, reason))?;
-            Some(key.to_owned())
-        }
-    };
+    let effect_key = resolve_effect_key(&resource_id, properties, instance)?;
     let observe_arguments = resolve_arguments(
         &resource_id,
         &properties.observe,
@@ -92,7 +83,7 @@ pub(super) fn resolve_task(
         TaskSourceRole::Observe,
         observe_arguments,
         context,
-        stores,
+        store,
         &mut proofs,
     )?;
     let apply_execution = normalize_execution(
@@ -101,7 +92,7 @@ pub(super) fn resolve_task(
         TaskSourceRole::Apply,
         apply_arguments,
         context,
-        stores,
+        store,
         &mut proofs,
     )?;
     let capture = properties.apply.capture.as_ref().map(|fields| {
@@ -140,7 +131,7 @@ pub(super) fn resolve_task(
                 TaskSourceRole::Remove,
                 arguments,
                 context,
-                stores,
+                store,
                 &mut proofs,
             )?),
         },
@@ -157,24 +148,11 @@ fn normalize_execution(
     role: TaskSourceRole,
     arguments: Vec<TaskArgument>,
     context: &ResolverContext,
-    stores: &BTreeMap<StoreId, ResolvedStore>,
+    store: &mut TaskStoreLookup<'_>,
     proofs: &mut Vec<TaskSourceProof>,
 ) -> Result<TaskExecution, ResolverError> {
-    let path = if let Some(rest) = declaration.working_directory.strip_prefix("~/") {
-        context.home_directory().as_path().join(rest)
-    } else {
-        let path = Path::new(&declaration.working_directory);
-        if !path.is_absolute() {
-            return Err(invalid(
-                resource_id,
-                "working_directory must be absolute or home-relative",
-            ));
-        }
-        path.to_path_buf()
-    };
-    let working_directory = ResolvedPath::new(path)
-        .map_err(|error| invalid(resource_id, format!("invalid working_directory: {error}")))?;
-    let metadata = fs::metadata(working_directory.as_path()).map_err(|error| {
+    let working_directory = bind_working_directory(resource_id, declaration, context)?;
+    let metadata = fs::metadata(&working_directory).map_err(|error| {
         invalid(
             resource_id,
             format!("working_directory is unavailable: {error}"),
@@ -183,12 +161,6 @@ fn normalize_execution(
     if !metadata.is_dir() {
         return Err(invalid(resource_id, "working_directory is not a directory"));
     }
-    let working_directory = working_directory
-        .as_path()
-        .to_str()
-        .ok_or_else(|| invalid(resource_id, "working_directory must be UTF-8"))?
-        .to_owned();
-
     let run = match &declaration.run {
         DeclaredRun::Process(process) => TaskRun::Process(TaskProcess {
             executable: process.process.executable.clone(),
@@ -205,14 +177,14 @@ fn normalize_execution(
                 resource_id,
                 &script.script.source,
                 role,
-                stores,
+                store,
                 proofs,
                 &mut role_files,
             )?;
             let mut helpers = Vec::new();
             let mut seen_helpers = BTreeSet::new();
             for helper in &script.script.helpers {
-                let file = pin_file(resource_id, helper, role, stores, proofs, &mut role_files)?;
+                let file = pin_file(resource_id, helper, role, store, proofs, &mut role_files)?;
                 if seen_helpers.insert((file.path.clone(), file.hash.clone())) {
                     helpers.push(file);
                 }
@@ -247,30 +219,119 @@ fn normalize_execution(
     })
 }
 
-fn pin_file(
+fn resolve_effect_key(
+    resource_id: &FullyQualifiedResourceId,
+    properties: &TaskProperties,
+    instance: &ResolvedInstance,
+) -> Result<Option<String>, ResolverError> {
+    Ok(match &properties.effect_key {
+        None => None,
+        Some(TaskEffectKey::Literal(value)) => Some(value.clone()),
+        Some(TaskEffectKey::Parameter(name)) => {
+            let key = resolve_string_parameter(
+                name,
+                instance,
+                instance.definition.as_str(),
+                "properties.effect_key",
+            )?;
+            validate_effect_key(key).map_err(|reason| invalid(resource_id, reason))?;
+            Some(key.to_owned())
+        }
+    })
+}
+
+fn bind_working_directory(
+    resource_id: &FullyQualifiedResourceId,
+    declaration: &DeclaredExecution,
+    context: &ResolverContext,
+) -> Result<String, ResolverError> {
+    let path = if let Some(rest) = declaration.working_directory.strip_prefix("~/") {
+        context.home_directory().as_path().join(rest)
+    } else {
+        let path = Path::new(&declaration.working_directory);
+        if !path.is_absolute() {
+            return Err(invalid(
+                resource_id,
+                "working_directory must be absolute or home-relative",
+            ));
+        }
+        path.to_path_buf()
+    };
+    let working_directory = ResolvedPath::new(path)
+        .map_err(|error| invalid(resource_id, format!("invalid working_directory: {error}")))?;
+    Ok(working_directory
+        .as_path()
+        .to_str()
+        .ok_or_else(|| invalid(resource_id, "working_directory must be UTF-8"))?
+        .to_owned())
+}
+
+/// Validates bound Task declarations without observing working directories or script files.
+pub(super) fn validate_migration_task(
+    resource_id: &FullyQualifiedResourceId,
+    properties: &TaskProperties,
+    instance: &ResolvedInstance,
+    context: &ResolverContext,
+    store: &mut TaskStoreLookup<'_>,
+) -> Result<(), ResolverError> {
+    resolve_effect_key(resource_id, properties, instance)?;
+    let removal = match &properties.removal {
+        DeclaredRemoval::Persistent => None,
+        DeclaredRemoval::Remove(execution) => Some((TaskSourceRole::Remove, execution.as_ref())),
+    };
+    for (role, execution) in [
+        (TaskSourceRole::Observe, &properties.observe),
+        (TaskSourceRole::Apply, &properties.apply),
+    ]
+    .into_iter()
+    .chain(removal)
+    {
+        resolve_arguments(resource_id, execution, role, instance)?;
+        bind_working_directory(resource_id, execution, context)?;
+        if let DeclaredRun::Script(script) = &execution.run {
+            for file in std::iter::once(&script.script.source).chain(&script.script.helpers) {
+                let (root, path) = bind_script_source(resource_id, file, store)?;
+                super::bind_source_path(&root, &path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bind_script_source(
     resource_id: &FullyQualifiedResourceId,
     declaration: &ScriptSource,
-    role: TaskSourceRole,
-    stores: &BTreeMap<StoreId, ResolvedStore>,
-    proofs: &mut Vec<TaskSourceProof>,
-    role_files: &mut BTreeMap<String, String>,
-) -> Result<PinnedTaskFile, ResolverError> {
+    store: &mut TaskStoreLookup<'_>,
+) -> Result<
+    (
+        crate::inspection::source::PhysicalStoreRoot,
+        SourceRelativePath,
+    ),
+    ResolverError,
+> {
     let store_id = StoreId::parse(declaration.store.clone())
         .map_err(|error| invalid(resource_id, format!("invalid script store ID: {error}")))?;
-    let store = stores
-        .get(&store_id)
-        .ok_or_else(|| ResolverError::MissingStore {
-            resource_id: resource_id.clone(),
-            store_id,
-        })?;
+    let store = store(&store_id, resource_id)?;
     let source_path = SourceRelativePath::parse(&declaration.path).map_err(|_| {
         invalid(
             resource_id,
             format!("invalid script source path: {}", declaration.path),
         )
     })?;
+    Ok((store, source_path))
+}
+
+fn pin_file(
+    resource_id: &FullyQualifiedResourceId,
+    declaration: &ScriptSource,
+    role: TaskSourceRole,
+    store: &mut TaskStoreLookup<'_>,
+    proofs: &mut Vec<TaskSourceProof>,
+    role_files: &mut BTreeMap<String, String>,
+) -> Result<PinnedTaskFile, ResolverError> {
+    let (store, source_path) = bind_script_source(resource_id, declaration, store)?;
     let path = source_path.components().join("/");
-    let verified = verify_regular_source(&store.root, &source_path).map_err(|source| {
+    let verified = verify_regular_source(&store, &source_path).map_err(|source| {
         ResolverError::SourceVerification {
             resource_id: resource_id.clone(),
             source,
@@ -283,7 +344,7 @@ fn pin_file(
         )
     })?;
     let hash = format!("sha256:{:x}", Sha256::digest(bytes));
-    verify_regular_source(&store.root, &source_path).map_err(|source| {
+    verify_regular_source(&store, &source_path).map_err(|source| {
         ResolverError::SourceVerification {
             resource_id: resource_id.clone(),
             source,
@@ -375,6 +436,7 @@ fn invalid(resource_id: &FullyQualifiedResourceId, reason: impl Into<String>) ->
 
 #[cfg(test)]
 mod tests {
+    use crate::schema_generation::{CURRENT_MANAGED_GENERATION, current_profile};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -438,23 +500,21 @@ mod tests {
         "  job:\n    type: task\n    stage: deploy\n    depends_on: [item]\n    properties:\n      observe:\n        run: { process: { executable: /bin/check, arguments: [status] } }\n        working_directory: ~/work\n      apply:\n        run: { process: { executable: /bin/install, arguments: [install] } }\n        working_directory: ~/work\n      persistent: true\n"
     }
 
-    const PARAMETER_ROOT: &str = "\
-schema_version: 7
+    const PARAMETER_ROOT: &str = current_profile!("
 id: base
 includes:
   - id: forward
     as: outer
     with: { observation: 'space and \"quotes\"', installation: 'apply value', deletion: 'remove value', effect: example:key, empty: '' }
 resources: {}
-";
+");
 
     fn parameter_fixture(script: bool) -> (Fixture, String) {
         let fixture = Fixture::new();
         fixture.write_profile(PARAMETER_ROOT);
         fs::write(
             fixture.root.join("profiles/forward.yaml"),
-            "\
-schema_version: 7
+            current_profile!("
 id: forward
 parameters: { observation: string, installation: string, deletion: string, effect: string, empty: string }
 includes:
@@ -462,7 +522,7 @@ includes:
     as: inner
     with: { observation: { parameter: observation }, installation: { parameter: installation }, deletion: { parameter: deletion }, effect: { parameter: effect }, empty: { parameter: empty } }
 resources: {}
-",
+"),
         )
         .unwrap();
         let execution = |parameter, data| {
@@ -483,7 +543,7 @@ resources: {}
         let remove = execution("deletion", ", { managed_data: token }");
         let tool = format!(
             "\
-schema_version: 7
+schema_version: {CURRENT_MANAGED_GENERATION}
 id: tool
 parameters: {{ observation: string, installation: string, deletion: string, effect: string, empty: string }}
 resources:
@@ -783,7 +843,7 @@ resources:
     #[test]
     fn tasks_join_identity_phase_and_dependency_without_a_target() {
         let fixture = Fixture::new();
-        fixture.write_profile(&format!("schema_version: 7\nid: base\nstages: {{ build: {{ after: [] }}, deploy: {{ after: [build] }} }}\nresources:\n  item:\n    type: file\n    stage: build\n    properties: {{ kind: file, operation: link, source: {{ store: scripts, path: file }}, target: ~/target }}\n{}", process_task()));
+        fixture.write_profile(&format!("schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages: {{ build: {{ after: [] }}, deploy: {{ after: [build] }} }}\nresources:\n  item:\n    type: file\n    stage: build\n    properties: {{ kind: file, operation: link, source: {{ store: scripts, path: file }}, target: ~/target }}\n{}", process_task()));
         let context = fixture.context();
         let environment = fixture.environment();
         assert!(matches!(
@@ -824,7 +884,9 @@ resources:
     #[test]
     fn script_sources_pin_relative_names_and_bytes_and_reject_links() {
         let fixture = Fixture::new();
-        let profile = "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { script: { source: { store: scripts, path: scripts/setup.sh }, helpers: [{ store: scripts, path: scripts/helper.sh }, { store: scripts, path: scripts/helper.sh }], interpreter: { executable: /bin/sh, arguments: [] }, arguments: [] } }\n        working_directory: ~/work\n      apply:\n        run: { process: { executable: /bin/install, arguments: [] } }\n        working_directory: ~/work\n      persistent: true\n";
+        let profile = current_profile!(
+            "\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { script: { source: { store: scripts, path: scripts/setup.sh }, helpers: [{ store: scripts, path: scripts/helper.sh }, { store: scripts, path: scripts/helper.sh }], interpreter: { executable: /bin/sh, arguments: [] }, arguments: [] } }\n        working_directory: ~/work\n      apply:\n        run: { process: { executable: /bin/install, arguments: [] } }\n        working_directory: ~/work\n      persistent: true\n"
+        );
         fixture.write_profile(profile);
         let resolved =
             resolve_with_tasks(&fixture.context(), &fixture.environment(), None).unwrap();
@@ -883,7 +945,9 @@ resources:
     #[test]
     fn helper_matching_script_source_is_retained_in_definition_hash() {
         let fixture = Fixture::new();
-        let profile = "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { script: { source: { store: scripts, path: scripts/setup.sh }, helpers: [], interpreter: { executable: /bin/sh, arguments: [] }, arguments: [] } }\n        working_directory: ~/work\n      apply:\n        run: { process: { executable: /bin/install, arguments: [] } }\n        working_directory: ~/work\n      persistent: true\n";
+        let profile = current_profile!(
+            "\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { script: { source: { store: scripts, path: scripts/setup.sh }, helpers: [], interpreter: { executable: /bin/sh, arguments: [] }, arguments: [] } }\n        working_directory: ~/work\n      apply:\n        run: { process: { executable: /bin/install, arguments: [] } }\n        working_directory: ~/work\n      persistent: true\n"
+        );
         fixture.write_profile(profile);
         let without = resolve_with_tasks(&fixture.context(), &fixture.environment(), None).unwrap();
         let without_task = without
@@ -925,10 +989,10 @@ resources:
     fn named_task_instance_retains_its_stage_and_local_dependency() {
         let fixture = Fixture::new();
         fixture.write_profile(
-            "schema_version: 7\nid: base\nincludes: [{ id: child, as: named }]\nstages: { deploy: { after: [] } }\nresources: {}\n",
+            current_profile!("\nid: base\nincludes: [{ id: child, as: named }]\nstages: { deploy: { after: [] } }\nresources: {}\n"),
         );
         fs::write(fixture.root.join("profiles/child.yaml"), format!(
-            "schema_version: 7\nid: child\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: scripts, path: file }}, target: ~/target }}\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: child\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: scripts, path: file }}, target: ~/target }}\n{}",
             process_task()
         )).unwrap();
         let resolved =

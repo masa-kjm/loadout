@@ -104,6 +104,67 @@ jobs:
           TMP: ${{ runner.temp }}
         run: cargo test --locked --test cli_read_only sequential_copy_actions_apply_and_commit_known_state
 
+      - name: Directory Copy candidate CLI evidence (Unix)
+        id: directory_copy_cli_unix
+        if: always() && matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate_root="$(mktemp -d "$RUNNER_TEMP/directory-copy-cli.XXXXXX")"
+          export TMPDIR="$RUNNER_TEMP"
+          export LOADOUT_DIRECTORY_COPY_CUTOVER_BIN
+          LOADOUT_DIRECTORY_COPY_CUTOVER_BIN="$(python .github/scripts/build-directory-copy-candidate.py "$candidate_root/source")"
+          cargo test --locked --test cli_read_only sequential_copy_actions_apply_and_commit_known_state 2>&1 | tee directory-copy-sequential-copy.log
+          cargo test --locked --test cli_directory_copy -- --include-ignored --nocapture 2>&1 | tee directory-copy-cli.log
+
+      - name: Directory Copy candidate CLI evidence (Windows)
+        id: directory_copy_cli_windows
+        if: always() && matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidateRoot = Join-Path $env:RUNNER_TEMP ("directory-copy-cli-" + [Guid]::NewGuid())
+          $env:LOADOUT_DIRECTORY_COPY_CUTOVER_BIN = python .github/scripts/build-directory-copy-candidate.py $candidateRoot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --test cli_read_only sequential_copy_actions_apply_and_commit_known_state 2>&1 | Tee-Object -FilePath directory-copy-sequential-copy.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --test cli_directory_copy -- --include-ignored --nocapture 2>&1 | Tee-Object -FilePath directory-copy-cli.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Native Directory Copy mount boundary evidence (Linux)
+        id: directory_copy_linux_mount
+        if: always() && matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP"
+          test_binary="$(cargo test --locked --lib --no-run --message-format=json | python -c '
+          import json
+          import sys
+
+          artifacts = (json.loads(line) for line in sys.stdin)
+          executable, = (
+              event["executable"] for event in artifacts
+              if event["reason"] == "compiler-artifact" and event.get("executable")
+          )
+          print(executable)
+          ')"
+          printf 'Command: sudo --preserve-env=TMPDIR unshare --mount --propagation private %q native_directory_copy --ignored --nocapture\n' "$test_binary" | tee directory-copy-linux-mount.log
+          sudo --preserve-env=TMPDIR unshare --mount --propagation private "$test_binary" native_directory_copy --ignored --nocapture 2>&1 | tee -a directory-copy-linux-mount.log
+          grep -q '^test result: ok\. 3 passed; 0 failed;' directory-copy-linux-mount.log
+
+      - name: Native Directory Copy filesystem evidence (macOS)
+        id: directory_copy_apfs
+        if: always() && matrix.os == 'macos-latest'
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          bash .github/scripts/run-directory-copy-apfs.sh "$RUNNER_TEMP" 2>&1 | tee directory-copy-apfs.log
+
       - name: Record file-copy capability matrix
         id: copy_capability_matrix
         if: always()
@@ -136,6 +197,10 @@ jobs:
             echo "native_directory_link_probe_outcome=${{ steps.native_directory_link_probe.outcome }}"
             echo "sequential_copy_cli_command=cargo test --locked --test cli_read_only sequential_copy_actions_apply_and_commit_known_state"
             echo "sequential_copy_cli_outcome=${{ steps.sequential_copy_cli.outcome }}"
+            echo "directory_copy_cli_command=cargo test --locked --test cli_directory_copy -- --include-ignored --nocapture"
+            echo "directory_copy_cli_outcome=${{ steps.directory_copy_cli_unix.outcome }}"
+            echo 'directory_copy_linux_mount_command=sudo --preserve-env=TMPDIR unshare --mount --propagation private $test_binary native_directory_copy --ignored --nocapture'
+            echo "directory_copy_linux_mount_outcome=${{ steps.directory_copy_linux_mount.outcome }}"
             echo "copy_capability_matrix_command=python .github/scripts/run-copy-capability-matrix.py"
             echo "copy_capability_matrix_outcome=${{ steps.copy_capability_matrix.outcome }}"
           } | tee linux-platform-evidence.txt
@@ -163,6 +228,10 @@ jobs:
             echo "native_directory_link_probe_outcome=${{ steps.native_directory_link_probe.outcome }}"
             echo "sequential_copy_cli_command=cargo test --locked --test cli_read_only sequential_copy_actions_apply_and_commit_known_state"
             echo "sequential_copy_cli_outcome=${{ steps.sequential_copy_cli.outcome }}"
+            echo "directory_copy_cli_command=cargo test --locked --test cli_directory_copy -- --include-ignored --nocapture"
+            echo "directory_copy_cli_outcome=${{ steps.directory_copy_cli_unix.outcome }}"
+            echo "directory_copy_apfs_command=bash .github/scripts/run-directory-copy-apfs.sh $RUNNER_TEMP"
+            echo "directory_copy_apfs_outcome=${{ steps.directory_copy_apfs.outcome }}"
             echo "copy_capability_matrix_command=python .github/scripts/run-copy-capability-matrix.py"
             echo "copy_capability_matrix_outcome=${{ steps.copy_capability_matrix.outcome }}"
           } | tee macos-platform-evidence.txt
@@ -192,6 +261,8 @@ jobs:
             'native_windows_directory_link_probe_outcome=${{ steps.native_windows_directory_link_probe.outcome }}'
             'sequential_copy_cli_command=cargo test --locked --test cli_read_only sequential_copy_actions_apply_and_commit_known_state'
             'sequential_copy_cli_outcome=${{ steps.sequential_copy_cli.outcome }}'
+            'directory_copy_cli_command=cargo test --locked --test cli_directory_copy -- --include-ignored --nocapture'
+            'directory_copy_cli_outcome=${{ steps.directory_copy_cli_windows.outcome }}'
             'copy_capability_matrix_command=python .github/scripts/run-copy-capability-matrix.py'
             'copy_capability_matrix_outcome=${{ steps.copy_capability_matrix.outcome }}'
           ) | Set-Content -Encoding utf8 windows-platform-evidence.txt
@@ -206,6 +277,7 @@ jobs:
             macos-platform-test.log
             native-directory-link-platform.log
             native-directory-link-windows-platform.log
+            directory-copy-*.log
             docs/development/copy-platform-decision-record.md
             copy-capability-matrix.json
             copy-capability-*.log

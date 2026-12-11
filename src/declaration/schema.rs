@@ -3,29 +3,7 @@
 use serde::Deserialize;
 use serde::de::Error as _;
 
-use crate::schema_generation::CURRENT_MANAGED_GENERATION;
-
 const V0_3_ENVIRONMENT_SCHEMA_VERSION: u32 = 2;
-
-/// The supported profile schema version.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ProfileSchemaVersionV7;
-
-impl<'de> Deserialize<'de> for ProfileSchemaVersionV7 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let version = u32::deserialize(deserializer)?;
-        if version == CURRENT_MANAGED_GENERATION {
-            Ok(Self)
-        } else {
-            Err(D::Error::custom(format!(
-                "unsupported schema_version {version}; expected {CURRENT_MANAGED_GENERATION}"
-            )))
-        }
-    }
-}
 
 /// The supported portable environment configuration schema version for v0.3.0.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -293,8 +293,8 @@ struct MigrationArgs {
     #[arg(
         long,
         value_name = "N",
-        value_parser = clap::value_parser!(u32).range(4..=7),
-        help = "Select managed-document schema generation 4, 5, 6, or 7."
+        value_parser = clap::value_parser!(u32).range(4..=i64::from(crate::schema_generation::CURRENT_MANAGED_GENERATION)),
+        help = "Select a managed-document schema generation from 4 through the current generation."
     )]
     to_schema: Option<u32>,
     #[arg(long, help = "Proceed without an interactive confirmation prompt.")]
@@ -659,7 +659,7 @@ mod tests {
             parse_strings(&["migrate", "--config", "config.yaml", "--yes"]).unwrap(),
             Command::Migrate(MigrationCommand {
                 config: OsString::from("config.yaml"),
-                target_schema: 7,
+                target_schema: crate::schema_generation::CURRENT_MANAGED_GENERATION,
                 yes: true,
             })
         );
@@ -813,6 +813,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_command_shapes() {
+        let future_schema = (crate::schema_generation::CURRENT_MANAGED_GENERATION + 1).to_string();
         for args in [
             vec![],
             vec!["unknown"],
@@ -835,7 +836,13 @@ mod tests {
             vec!["migrate", "state", "--config", "config.yaml"],
             vec!["migrate", "profiles", "--config", "config.yaml"],
             vec!["migrate", "--config", "config.yaml", "--to-schema", "3"],
-            vec!["migrate", "--config", "config.yaml", "--to-schema", "8"],
+            vec![
+                "migrate",
+                "--config",
+                "config.yaml",
+                "--to-schema",
+                &future_schema,
+            ],
         ] {
             assert!(parse_strings(&args).is_err(), "{args:?} must reject");
         }

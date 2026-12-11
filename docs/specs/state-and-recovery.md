@@ -13,9 +13,9 @@ Use these routes to locate the owning sections. For a resource mutation, also re
 | Task | Start here | Continue with |
 | --- | --- | --- |
 | State decoding or hash changes | [Current State Schema](#current-state-schema), [Current Canonical Hashes](#current-canonical-hashes) | [Applied Lifecycle Topology and Operations](#applied-lifecycle-topology-and-operations) for graph or topology fields. |
-| Action-record shape or durable progress | [Operation Record](#operation-record), then [File Effect Action Records](#file-effect-action-records), [Directory-Link Operation Records](#directory-link-operation-records), or [Tasks](task.md#durable-effects-and-execution) | [Applied Lifecycle Topology and Operations](#applied-lifecycle-topology-and-operations) for scheduled actions and topology facts. |
+| Action-record shape or durable progress | [Operation Record](#operation-record), then [File Effect Action Records](#file-effect-action-records), [Directory-Link Operation Records](#directory-link-operation-records), [Directory Copy Operation Records](#directory-copy-operation-records), or [Tasks](task.md#durable-effects-and-execution) | [Applied Lifecycle Topology and Operations](#applied-lifecycle-topology-and-operations) for scheduled actions and topology facts. |
 | State locking or publication | [Locking](#locking), [Commit Protocol](#commit-protocol) | [Mutation Result Classification](#mutation-result-classification) when a target mutation may have occurred. |
-| Interrupted action or recovery | [Failure and Recovery](#failure-and-recovery), [Mutation Result Classification](#mutation-result-classification) | [Operation Record](#operation-record), the applicable [file](#file-effect-action-records), [directory-link](#directory-link-operation-records), or [task](task.md#durable-effects-and-execution) record, and [Commit Protocol](#commit-protocol). |
+| Interrupted action or recovery | [Failure and Recovery](#failure-and-recovery), [Mutation Result Classification](#mutation-result-classification) | [Operation Record](#operation-record), the applicable [file](#file-effect-action-records), [directory-link](#directory-link-operation-records), [directory-copy](#directory-copy-operation-records), or [task](task.md#durable-effects-and-execution) record, and [Commit Protocol](#commit-protocol). |
 
 ## State Files
 
@@ -37,7 +37,7 @@ It MUST NOT repair, migrate, or overwrite the state automatically.
 ## Current State Schema
 
 Normal lifecycle and inspection commands use this schema for every state document they read.
-`state.json` has `schema_version: 7`; every earlier version and every unknown future version are invalid.
+`state.json` has `schema_version: 8`; every earlier version and every unknown future version are invalid.
 The state repository rejects an invalid state version before target inspection, operation recovery, planning, state rewrite, or any target mutation.
 It does not decode the older document for conversion, recalculate its hashes, reinterpret an active operation, or write a replacement state file.
 Only the explicit migration operation in [Migration](migration.md) may parse a supported older state document.
@@ -50,7 +50,7 @@ The logical Known-state structure is:
 
 ```json
 {
-  "schema_version": 7,
+  "schema_version": 8,
   "resources": {
     "base/nvim-config": {
       "definition_hash": "sha256:...",
@@ -71,16 +71,16 @@ The logical Known-state structure is:
 `schema_version`, `resources`, `applied_lifecycle_topology`, `active_operation`, and `manual_resolutions` are REQUIRED.
 Unknown fields are errors at every object level.
 Each resource member contains exactly `definition_hash` and `effect`.
-`effect.kind` is exactly `file_link`, `file_copy`, `directory_link`, or `task`.
+`effect.kind` is exactly `file_link`, `file_copy`, `directory_link`, `directory_copy`, or `task`.
 A `file_link` records `source_path`, `target_path`, and `link_target`; a `file_copy` records `source_path`, `target_path`, and `content_fingerprint`; and a `directory_link` records `source_path`, `target_path`, and `link_target`.
-Each effect rejects fields that do not belong to its kind.
+[Directory Copy](#directory-copy-operation-records) records `source_path`, `target_path`, `content_fingerprint`, and the canonical `entries`. Each effect rejects fields that do not belong to its kind.
 The closed task Known effect, immutable artifact reference, origin, managed data, and manual-resolution audit are defined by [Tasks](task.md#closed-normalized-execution-and-known-records). Task effects have no target path and do not receive file-effect ownership proof by implication.
-Resource IDs are unique, and file-effect normalized target paths are unique. Stored absolute paths are platform-normalized without home shorthand or relative components, except task artifact references, which are validated state-directory-relative paths. Every definition hash and fingerprint has the required canonical form.
+Resource IDs are unique, normalized file-effect target paths are unique, and [Directory Copy subtree claims](directory-copy.md#ownership-and-path-conflicts) are disjoint. Stored absolute paths are platform-normalized without home shorthand or relative components, except task artifact references, which are validated state-directory-relative paths. Every definition hash and fingerprint has the required canonical form.
 On Windows, every stored path and operation path uses the normal DOS or ordinary UNC representation in [Windows Path Representation](file-link.md#windows-path-representation).
 A path alias or mismatched recorded hash is not repaired or reinterpreted to establish ownership.
 File Known records verified post-conditions; a later destructive file action still requires current Actual ownership proof. A task Known may instead originate from explicit manual resolution, as recorded by its audit reference, and never proves exclusive ownership of an external effect.
 
-`active_operation` is either `null` or a schema-7 action-graph operation record. Its resource-specific preconditions and postconditions retain the applicable [Directory-Link Operation Records](#directory-link-operation-records) safety shapes and [task action](task.md#task-action-wire-format) rules.
+`active_operation` is either `null` or a schema-8 action-graph operation record. Its resource-specific preconditions and postconditions retain the applicable [Directory-Link Operation Records](#directory-link-operation-records) safety shapes, [Directory Copy Operation Records](#directory-copy-operation-records), and [task action](task.md#task-action-wire-format) rules.
 An unrecognized action kind, predicate, effect, field, status, or invariant is invalid state and is rejected before recovery or target inspection.
 
 ## Canonical Hashes
@@ -90,20 +90,20 @@ An unrecognized action kind, predicate, effect, field, status, or invariant is i
 `definition_hash` and `desired_hash` are SHA-256 hashes of UTF-8 JSON Canonicalization Scheme (JCS; RFC 8785) values and use `sha256:<lowercase-hex>` representation.
 They are not derived from source YAML or JSON serialization. Resolved paths receive no additional case, separator, or Unicode normalization while hashing.
 A copy's source bytes are not a definition-hash input; its verified Known effect records the applied content fingerprint.
-The exact per-effect definition value is the value owned by [File Links](file-link.md), [File Copies](file-copy.md), [Directory Links](directory-link.md#declaration-and-resolution), or [Tasks](task.md#hashes-and-observation).
+The exact per-effect definition value is the value owned by [File Links](file-link.md), [File Copies](file-copy.md), [Directory Links](directory-link.md#declaration-and-resolution), [Directory Copies](directory-copy.md#declaration-and-resolution), or [Tasks](task.md#hashes-and-observation).
 The DirectoryLink definition is `loadout.resolved-directory-link.v1`; it includes `format`, `type`, `kind`, `operation`, `source_path`, and `target_path`, and excludes the resource ID, raw YAML, store ID, source-directory contents, metadata, and schema version.
 
 The current desired hash is exactly the hash of this JCS value; orchestration facts are excluded:
 
 ```json
 {
-  "format": "loadout.resolved-desired.v7",
+  "format": "loadout.resolved-desired.v8",
   "resources": [
     {
       "definition": {
-        "format": "loadout.resolved-directory-link.v1",
+        "format": "loadout.resolved-directory-copy.v1",
         "kind": "directory",
-        "operation": "link",
+        "operation": "copy",
         "source_path": "/home/example/dotfiles/nvim",
         "target_path": "/home/example/.config/nvim",
         "type": "file"
@@ -117,7 +117,7 @@ The current desired hash is exactly the hash of this JCS value; orchestration fa
 `resources` sorts lexicographically by fully qualified `resource_id`.
 The resource ID is an input only to `desired_hash`; it is not an input to `definition_hash`.
 Schema versions, YAML mapping order, profile discovery/include order, raw declaration syntax, store IDs, source file content, source-directory contents, and metadata are not hash inputs.
-The `loadout.resolved-desired.v7` domain includes sorted file and task definitions. Existing per-file definition hashes remain unchanged. Phase membership, dependency declarations, and their provenance are excluded. Older hash domains are not aliases and MUST NOT be accepted, recalculated, or compared to establish ownership by a normal command.
+The `loadout.resolved-desired.v8` domain includes sorted file and task definitions, including Directory Copy. Directory Copy Source entries and fingerprints are separate Desired inputs excluded from this hash. Existing per-file definition hashes remain unchanged. Phase membership, dependency declarations, and their provenance are excluded. Older hash domains are not aliases and MUST NOT be accepted, recalculated, or compared to establish ownership by a normal command.
 
 ## Operation Record
 
@@ -296,11 +296,49 @@ A different temporary, unsafe or unavailable observation, denied removal, a remo
 It preserves the observed entry, retains the active operation, and does not retry, replan, restore, or otherwise mutate a target.
 Recovery observes only recorded predicates and may perform only this exact temporary cleanup; it never resumes the old plan.
 
+### Directory Copy Operation Records
+
+The persisted Known member has exactly `definition_hash` and `effect`. Its effect is exactly `{kind: "directory_copy", source_path, target_path, content_fingerprint, entries}`. The paths are absolute normalized strings using the current state path contract. The definition hash is the [Directory Copy definition hash](directory-copy.md#declaration-and-resolution) for those paths. The [canonical tree manifest](directory-copy.md#tree-observation-and-fingerprint) contains one directory root, unique valid component paths, and a directory entry for every direct parent. Entries are in canonical order. The decoder recomputes the tree fingerprint and requires equality with `content_fingerprint`. These checks cover every Directory Copy effect in Known, active actions, and schema-8 audit snapshots before filesystem observation.
+
+Every Directory Copy action has exactly the common fields `kind`, `resource_id`, `status`, `precondition`, and `postcondition`, plus the fields required in the table below. `resource_id` is the fully qualified ID affected by the action. Fields outside the selected shape and explicit null values are invalid. The existing operation-level `graph`, `schedule`, and `skip_reasons` retain their common rules.
+
+- `old_effect` and `old_definition_hash` record the exact previous Known member identified by `resource_id`. Both occur together. `final_effect` and `definition_hash` record the exact final member to commit. All effect objects use the closed Known effect above. Old and final Target paths, when both present, are equal in the exact normalized representation.
+- A missing predicate is exactly `{"kind":"missing","target_path":"<absolute path>"}`. An expected tree predicate is exactly `{"kind":"expected_directory_copy","target_path":"<absolute path>","content_fingerprint":"sha256:<lowercase-hex>"}`.
+- `temporary` is exactly `{path, predicate}`. It reserves one distinct sibling of the Target. Its `predicate` is an expected tree predicate at that exact path with the final effect's fingerprint. A create or replace postcondition is exactly `{target, temporary}`, using the expected final tree at `target` and the missing predicate for the recorded temporary at `temporary`. Predicate paths match the referenced effect or temporary paths exactly. An expected tree predicate's fingerprint matches the corresponding recorded effect. Manifests occur in effect objects.
+- Each boolean progress field named in the table is required and starts at `false`. The guard is required wherever listed and starts at `clear`.
+
+| Action | Effect facts | Precondition and postcondition | Additional required fields | Verified Known update |
+| --- | --- | --- | --- | --- |
+| `create_directory_copy` | Final pair. Old pair required exactly when prior Known exists for this ID at that Target. | Missing Target; compound final postcondition. | `temporary`, `temporary_staged`, `publication_attempted`, `publication_verified`, `temporary_cleanup_guard` | Commit final pair under the same ID, including when a missing Target had prior Known. |
+| `replace_directory_copy` | Old and final pairs. | Expected old tree; compound final postcondition. | `temporary`, `temporary_staged`, `removal_started`, `publication_attempted`, `publication_verified`, `temporary_cleanup_guard` | Replace the old Known member with the final pair. |
+| `remove_directory_copy` | Old pair. | Expected old tree; missing Target. | `removal_started` | Remove the old Known member after durable withdrawal. |
+| `forget_missing` for Directory Copy | Old pair. | Missing Target; missing Target. | None. | Remove the old Known member after safe absence, with no filesystem progress. |
+
+Creation with a recorded old member preserves that member on every non-success outcome. Validate exact Known/action agreement at operation creation and at applicable commits. On active-state load the current Known must agree with the action's recorded old member or recorded initial absence until success, and with the authorized update after success. Historical snapshots validate against their recorded facts and audit replay, without depending on today's Known or historical filesystem paths.
+
+Apply the [subtree conflict rules](directory-copy.md#ownership-and-path-conflicts) structurally to persisted Known Target claims and to old/final action and temporary claims, including when the paths are missing. Count an unchanged path of one resource as one claim. Reject a different-resource overlap or a conflicting temporary wherever a Directory Copy claim participates. The runtime guard separately checks physical associations and protected paths.
+
+#### Progress and Guard States
+
+Persist `running` before execution. Progress fields advance monotonically only while executing a running action. `temporary_staged` requires a durably staged and verified tree at the recorded name. For replacement, `removal_started` requires `temporary_staged`. `publication_attempted` requires `temporary_staged` and, on replacement, `removal_started`. `publication_verified` requires `publication_attempted`, a successful publication call, and the durable verified postcondition. A failed call cannot produce that checkpoint.
+
+The cleanup guard takes only `clear`, `checking`, or `blocked`. The executor may durably move from `clear` to `checking` only while running with `temporary_staged`. The durable arm precedes the staged-root association check at the first old-tree delete, publication, and execution-time cleanup of a present temporary. Keep the guard armed through the mutation. Only the executing process can return `checking` to `clear` after the guarded step while it retains the required association proof. Observed substitution stops the mutation and atomically records `blocked` and `uncertain`; a failure to write that outcome leaves the durable `checking` as the fail-closed result. Loss of the required proof prevents the step and keeps the guard armed. `blocked` is permanent and forbids further execution progress. Recovery preserves the recorded guard value.
+
+| Status | Required Directory Copy progress and guard facts |
+| --- | --- |
+| `pending`, `skipped` | Every applicable flag is false and any guard is `clear`. |
+| `running` | Progress prerequisites hold. An applicable guard is `clear` or `checking`. |
+| `uncertain` | Progress prerequisites hold. An applicable guard can be `clear`, `checking`, or `blocked`. |
+| `succeeded` | Create/replace requires `publication_verified`. Remove requires `removal_started` and its durable absence proof. Forget has no flags. |
+| `failed` | Create/replace has no verified publication. A recorded `checking` or `blocked` guard may be retained in `failed` only after later recovery proves safe absence and any required temporary parent sync. Remove and forget use their own failure predicates. |
+
+Every `checking` or `blocked` value requires durable staging. `blocked` cannot coexist with `publication_verified` or `succeeded`. `resolved` is reserved for Tasks. Observations are required at transition time under [Directory Copy Cleanup and Recovery](#directory-copy-cleanup-and-recovery); the decoder checks recorded consistency without reproducing those observations.
+
 ## Applied Lifecycle Topology and Operations
 
 `applied_lifecycle_topology` is a sorted object with `current` and `historical` arrays. It retains only topology facts successfully committed with verified actions. A topology direct-edge fact is `{ "from": "<resource-id>", "to": "<resource-id>", "origin": "depends_on" }`; it sorts by `from`, `to`, and `origin` regardless of which declaration form produced it. A topology barrier fact is `{ "id": "stage/<selected-root-instance-id>/<phase-name>", "after": ["stage/<selected-root-instance-id>/<predecessor-phase>"], "members": ["<resource-id>"], "origin": "stage" }`; its arrays are sorted and duplicate-free and barriers sort by `id`. Every direct endpoint and barrier member in applied topology must name a present Known resource. An active operation's immutable stale snapshot may retain an ID removed from current Known by an earlier successful action in that operation. A fact's source-array-qualified identity is unique: an identical direct edge or barrier ID MUST NOT appear in both arrays. Unknown fields, duplicates, noncanonical sorting, malformed references, empty recorded membership, dangling Known references, or invalid cross-array identity are invalid state before recovery or target observation. Declaration location, include path, and reference spelling are not durable fact fields.
 
-An active schema-7 operation contains exactly the graph and schedule selected before its first mutation: `actions`, `direct_edges`, `barriers`, and `schedule`, in addition to existing action preconditions and postconditions. Each action has a unique action ID, resource ID, typed action role, status, skip reason, topology authority, and planner-selected topology delta. `direct_edges` contains ordered action-ID pairs with `origin: "depends_on"`. Each barrier has stable ID `stage/<selected-root-instance-id>/<phase-name>`, sorted `after` barrier IDs, sorted input and output action-ID sets, and provenance containing only canonical resolved IDs. Empty scheduling barriers may exist in an operation graph but cannot become empty durable topology facts. `skip_reason` is null unless status is `skipped`; a skipped action is exactly `{ "kind": "dependency", "blocking_action_id": "<action-id>" }` or `{ "kind": "global_abort", "initiating_action_id": "<action-id>" }`. The state decoder rejects an unknown ID, missing action or barrier reference, duplicate ID or incidence, non-permutation schedule, invalid role/edge legality, status/reason mismatch, unsorted or duplicate collection, absent authority fact, or graph cycle before recovery or target observation.
+A schema-8 operation envelope contains exactly `schema_version`, `id`, `desired_hash`, `actions`, `schedule`, `skip_reasons`, and `graph`. The operation's own `schema_version` is the required integer `8`, even for an operation with no Directory Copy actions. The active-state decoder rejects an absent or different operation version. `actions` maps action IDs to their typed action records. The `graph` contains `actions`, `direct_edges`, `barriers`, `schedule`, and `stale_topology_snapshot`. A graph action contains `id`, `resource_id`, `role`, `topology_authority`, and `topology_delta`; it corresponds to exactly one action record with the same ID and resource ID. The two schedules match exactly. `direct_edges` contains ordered action-ID pairs with `origin: "depends_on"`. Each barrier has stable ID `stage/<selected-root-instance-id>/<phase-name>`, sorted `after` barrier IDs, sorted input and output action-ID sets, and provenance containing only canonical resolved IDs. Empty scheduling barriers may exist in an operation graph but cannot become empty durable topology facts. The `skip_reasons` map contains a value for every action with status `skipped` and no other action. Each value is exactly `{ "kind": "dependency", "blocking_action_id": "<action-id>" }` or `{ "kind": "global_abort", "initiating_action_id": "<action-id>" }`. The state decoder rejects an unknown ID, missing action or barrier reference, duplicate ID or incidence, non-permutation schedule, invalid role/edge legality, status/reason mismatch, unsorted or duplicate collection, absent authority fact, or graph cycle before recovery or target observation.
 
 Before a non-dry-run mutation, the repository durably records the complete graph, schedule, action pre/postconditions, statuses, skip facts, and planner-selected topology authority/delta. After the exact post-condition is verified, it atomically publishes only the action's Known update, `succeeded` status, and authorized topology delta. It cannot derive, add, merge, reorder, or transfer topology. Ordering-only changes have no action and therefore create no operation, topology update, or state rewrite.
 
@@ -353,7 +391,7 @@ When verification proves recorded old ownership and the shared expected link, co
 
 ## Mutation Result Classification
 
-The filesystem observation and temporary-entry rules in this section apply to file effects. Task process actions use the [task execution and recovery table](task.md#durable-effects-and-execution); they cannot be classified as `failed` merely because a later observe matches the old precondition after launch.
+The filesystem observation and temporary-entry rules in this section apply to existing file link, file copy, and directory link effects. [Directory Copy Cleanup and Recovery](#directory-copy-cleanup-and-recovery) defines Directory Copy execution and recovery classification. Task process actions use the [task execution and recovery table](task.md#durable-effects-and-execution); they cannot be classified as `failed` merely because a later observe matches the old precondition after launch.
 
 After an executor attempts a mutation, it MUST perform the action's no-follow post-mutation observation before deciding the operation result.
 The observation, rather than the operating system call's success or error result alone, decides whether Known state may change.
@@ -406,9 +444,19 @@ These sequential actions do not restore an old effect, back it up, or roll it ba
 
 Before a non-dry-run apply creates its fresh plan, it collects any task observation approvals required for an old operation while holding the exclusive lock, then reconciles the operation. Missing approval stops recovery. A durable task `verified_outcome` commit needing no further observation needs no new approval.
 File-effect recovery observes only the paths recorded in that operation record; it does not execute the old plan or mutate a declared resource target. Task recovery uses only recorded observe definitions and artifacts, never a current profile or store substitute, and never relaunches an uncertain task action.
-It may perform only the replacement-temporary cleanup explicitly authorized by Mutation Result Classification.
+Its only Target-area mutation is exact recorded-temporary cleanup authorized by [Mutation Result Classification](#mutation-result-classification) or [Directory Copy Cleanup and Recovery](#directory-copy-cleanup-and-recovery). Apply the shared [physical disjointness guard](lifecycle.md#mutation-safety-context) to each existing file-effect cleanup using that effect's own authority.
 
-For each unfinished file-effect action, recovery applies the same evidence rules:
+### Recovery Preparation
+
+When recovering a schema-8 active operation with file-effect actions, adapt [apply preparation](lifecycle.md#apply) under the existing state lock so that any file-effect temporary cleanup can enforce Directory Copy claims. Keep the state, configuration, and profile schema gates, root selection and composition, and combined Task observe approval before recovery. Defer full file-effect Source validation, including existence and fingerprint checks for the current selected root, until recovery closes the old operation and fresh planning can proceed. Task approval preparation follows the existing [task contract](task.md#command-and-outcome-boundaries). Old Task recovery still uses its recorded inputs and required approvals.
+
+Apply preparation obtains the current declarations' file-effect Target claims through the same profile composition, typed parameter substitution, and lexical Target path resolution used for Desired. This claim collection requires no Source existence checks, Source content reads or fingerprints, Target tree observation, or Task predicate execution. Bind the configured store root pathnames for protection without resolving resource Sources. Establish any required physical store-root associations when checking cleanup disjointness. Pass the [mutation safety context](lifecycle.md#mutation-safety-context) to the cleanup boundary as a guard. The recovery classifier uses recorded predicates and required current observations. Current declarations supply neither a replacement predicate nor authority to mutate.
+
+Evaluate the recorded criteria for running or uncertain file actions even if the cleanup context is unavailable. An otherwise eligible action with an already safely missing temporary can be classified using its recorded-path and durability rules without collecting competing claims. The same holds for actions with no temporary. A failure that prevents a required initial apply gate still stops preparation. If a present temporary requires cleanup and the applicable context or physical disjointness cannot be established, preserve it, report the missing safety proof, and classify the action as `uncertain`. The global recovery barrier still applies.
+
+### Classification of Existing File Effects
+
+For each unfinished existing file-effect action, recovery applies the evidence rules below. Directory Copy uses its own ordered table.
 
 | Action status and observation | Recovery result |
 | --- | --- |
@@ -429,6 +477,42 @@ That recovery performs no target mutation.
 This covers equal resolved file-link or DirectoryLink targets and copy effects with the same target and applied fingerprint.
 For a copy `replace_ownership` action with changed bytes, recovery instead uses the sequential copy-replacement classification, including `temporary_staged`, `publication_attempted`, and the old-to-new Known identity update on success.
 Any other observation follows the normal recorded-precondition and post-condition classification.
+
+### Directory Copy Cleanup and Recovery
+
+Classify execution failures and unfinished running or uncertain actions from recorded facts and fresh observations. Apply the following table in order. During execution a required sync failure after mutation or a staged-root substitution takes precedence and leaves the action uncertain. An armed guard that loses the required association proof remains armed for later recovery. The execution path cannot use subsequent absence to downgrade the substitution outcome to failed. Pending actions follow the common skip rules. Recovery uses only recorded ownership predicates. It never reads Source, finishes a partial Target deletion, publishes the staged tree, or restores old contents.
+
+For Directory Copy, perform temporary cleanup only when a failure row's other predicates hold. A present temporary is eligible only if `temporary_staged` is durable and a fresh no-follow observation proves its recorded path, safe parent, and complete expected tree. During execution, start from a `clear` guard and follow the [staged-root verification protocol](directory-copy.md#staged-root-substitution). During recovery, require a durable `clear` guard for any cleanup of a present temporary. A durable `checking` or `blocked` guard preserves any present entry and keeps the action `uncertain`, even when its tree matches the recorded digest. Recovery never clears the guard or uses content equality to re-establish staged-root identity. If the recorded temporary is safely missing, the normal absence and durability rules apply, including after the operator moves the entry away.
+
+Use the inventory from the same matching observation and apply the withdrawal and mutation safety rechecks to each entry. Cleanup can check other paths' associations for disjointness without inspecting their trees. A partial, changed, unrecorded, ineligible, unsafe, or inaccessible temporary is preserved. Recovery never scans for sibling artifacts. An interrupted cleanup can leave a partial temporary and require operator intervention.
+
+#### Durability and Classification
+
+For a failure row, establish safe absence of the recorded temporary, including after any eligible cleanup. If `temporary_staged` is durable, sync the verified temporary parent and perform the post-sync recheck below before treating the temporary as resolved. This also covers a retry that finds the temporary already missing after an earlier cleanup or sync interruption.
+
+Withdrawal recovery may sync the verified final parent when `removal_started` is durable and the Target is safely missing. This sync makes the observed absence durable without deleting any entries. Withdrawal success requires the post-sync recheck below. Create and replace require an already durable `publication_verified` checkpoint for success. Recovery cannot establish publication provenance by syncing a matching final tree or reconstructing the checkpoint.
+
+For either required sync, establish the declared parent chain from a trusted anchor before syncing and retain the verified directory identities. After syncing, walk it again from the trusted anchor one component at a time using the same no-follow, mount-boundary, and exact-name rules as the original observation. Compare every required ancestor and the parent with the retained identities. Reject a substituted or unprovable component, including a mount or reparse point that leads to the same endpoint. Only then verify the recorded name's safe absence relative to the rechecked parent. A failed sync or recheck leaves the action `uncertain` with Known and applied topology unchanged.
+
+| Action | Durable facts and fresh observations | Classification |
+| --- | --- | --- |
+| Create or replace | `publication_verified`, complete expected final tree, temporary safely missing | `succeeded` |
+| Create | No verified publication, Target safely missing, temporary resolved | `failed` |
+| Replace | No verified publication, complete expected old tree, either no `publication_attempted` or different old and new fingerprints, temporary resolved | `failed` |
+| Replace | No verified publication, `removal_started`, Target safely missing, temporary resolved | `failed` |
+| Remove | `removal_started`, successful sync of the verified final parent, Target safely missing after sync | `succeeded` |
+| Remove | Complete expected old tree still present | `failed` |
+| Forget | Target safely missing and recorded Known still present | `succeeded` |
+| Forget | A safely observed present Target | `failed` |
+| Any | Other observations or unprovable required evidence | `uncertain` |
+
+`failed` ends the recorded action and preserves Known and applied topology. It guarantees neither filesystem durability nor restoration of the pre-operation tree. If a replacement encounters a durability failure after removing the old Target, execution leaves the action `uncertain`. On a later recovery pass, the missing-Target failure row applies if `removal_started` is durable, `publication_verified` is absent, the Target is freshly and safely observed as missing, and the temporary is resolved, including its required parent sync. This row requires no separate durability proof of old Target removal. An observed partial old tree or an unexpected Target blocks automatic recovery. A matching new tree without `publication_verified` remains uncertain, including when old and new fingerprints are identical after `publication_attempted`.
+
+An uncertain action retains the active operation and enforces the [global recovery barrier](#failure-and-recovery). After recovery closes the operation, complete current Desired resolution, observe the filesystem afresh, and follow the normal [plan and preflight sequence](lifecycle.md#apply). Recovery observations and classification authorize no new action. For example, a fresh Plan may create a replacement tree at a Target that it independently observes as missing.
+
+Diagnose the recorded resource, Target, temporary when applicable, progress, and the predicate that prevents classification. Direct the operator to preserve unproven entries before moving them out of the managed paths or restoring a recorded tree. For example, an interrupted create without verified publication can be reclassified as failed after the final and temporary paths are safely missing. A partially removed replacement can be reclassified as failed after the old tree is restored and the old-tree failure predicate holds, or after its Target is safely missing if `removal_started` is recorded and publication is unverified. Either path also requires the temporary to be resolved. An action with verified publication requires the recorded final tree and a missing temporary. Recovery re-observes these predicates on the next apply. The existing file-effect rules govern state, and hand-editing state is outside this workflow.
+
+### Closure and Global Barrier
 
 After every action has a final status of `succeeded`, `failed`, `skipped`, or task-only `resolved`, the repository removes `active_operation` in a final atomic commit.
 An action already marked `skipped` retains its recorded reason when recovery later proves the initiating file action succeeded. A file action named as the skip initiator must precede the skipped action in the recorded schedule. Recovery does not restart the skipped action.

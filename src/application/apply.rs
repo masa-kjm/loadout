@@ -83,6 +83,7 @@ pub(crate) struct RecoveryEffect {
     pub(crate) from: ActionStatus,
     pub(crate) to: ActionStatus,
     pub(crate) temporary_cleaned: bool,
+    pub(crate) cleanup_issue: Option<crate::inspection::path_claims::ClaimIssue>,
 }
 
 #[derive(Debug)]
@@ -109,6 +110,125 @@ pub(crate) fn apply_request(
     confirm: impl FnOnce(&Plan) -> bool,
 ) -> Result<ApplyReport, Box<ApplyFailure>> {
     apply_request_with_hooks(request, confirm, |_, _| {})
+}
+
+/// File-only entry point for the coordinated schema-8 cutover.
+#[allow(dead_code)]
+pub(crate) fn apply_directory_copy_candidate(
+    request: &super::queries::DeclarationRequest,
+    confirm: impl FnOnce(&Plan, &[crate::domain::desired::ResolvedResourceOrchestration]) -> bool,
+    report_recovery: &mut dyn FnMut(&super::task_backend::MixedRecoveryReport),
+    report_cleanup_issue: &mut dyn FnMut(&crate::inspection::path_claims::ClaimIssue),
+    report_tree_issue: &mut dyn FnMut(&str),
+) -> Result<CandidateFileApply, CandidateFileApplyError> {
+    use super::{directory_copy, task_backend};
+    use crate::inspection::task_approval::ApprovalSet;
+
+    let locked = directory_copy::lock_candidate_apply(request, false)
+        .map_err(CandidateFileApplyError::Preparation)?;
+    if locked.document().contains_task_history() {
+        return Err(CandidateFileApplyError::Preparation(
+            task_backend::TaskApplyPreparationError::Lock(
+                crate::state::task_document::TaskDocumentError::Invalid(
+                    "recorded Task state requires Task-aware apply",
+                ),
+            ),
+        ));
+    }
+    let prepared = task_backend::prepare_candidate_mixed_recovery(request, locked, false)
+        .map_err(CandidateFileApplyError::Input)?;
+    let approvals = ApprovalSet::new(&[]);
+    let locked = task_backend::recover_candidate_mixed_operation(
+        request,
+        prepared,
+        &approvals,
+        report_recovery,
+        &mut |_, _, _| {},
+        report_cleanup_issue,
+        report_tree_issue,
+    )
+    .map_err(CandidateFileApplyError::Preparation)?;
+    let candidate = directory_copy::resolve_fresh_candidate(request, false)
+        .map_err(CandidateFileApplyError::Input)?;
+    let known = locked
+        .document()
+        .file_known()
+        .map_err(super::queries::QueryError::TaskState)
+        .map_err(CandidateFileApplyError::Input)?;
+    let known_trees = locked
+        .document()
+        .directory_copy_known()
+        .map_err(super::queries::QueryError::TaskState)
+        .map_err(CandidateFileApplyError::Input)?;
+    let candidate_plan =
+        directory_copy::plan_candidate(&candidate, &known, &known_trees, &[], || {
+            let (actual, directory_actual) = directory_copy::observe_existing_files(
+                candidate.existing.desired(),
+                &known,
+                request.context.home_directory().as_path(),
+            )?;
+            Ok((
+                actual,
+                directory_actual,
+                crate::domain::task::TaskActualState::default(),
+            ))
+        })
+        .map_err(CandidateFileApplyError::Input)?;
+    let plan = candidate_plan.plan.clone();
+    let resources = candidate.existing.desired().orchestration().resources();
+    let outcome = if plan.is_executable() {
+        Some(
+            task_backend::execute_candidate_mixed_plan(
+                &request.context,
+                locked,
+                &candidate,
+                candidate_plan,
+                approvals,
+                || confirm(&plan, resources),
+                &mut |_, _, _| {},
+                |_, _| {},
+                report_tree_issue,
+            )
+            .map_err(|error| {
+                CandidateFileApplyError::Execution(Box::new(CandidateExecutionFailure {
+                    error,
+                    plan: plan.clone(),
+                    resources: resources.to_vec(),
+                }))
+            })?,
+        )
+    } else {
+        None
+    };
+    Ok(CandidateFileApply {
+        plan,
+        resources: resources.to_vec(),
+        outcome,
+    })
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct CandidateFileApply {
+    pub(crate) plan: Plan,
+    pub(crate) resources: Vec<crate::domain::desired::ResolvedResourceOrchestration>,
+    /// A blocked plan has no execution outcome.
+    pub(crate) outcome: Option<super::task_backend::MixedApplyOutcome>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) enum CandidateFileApplyError {
+    Input(super::queries::QueryError),
+    Preparation(super::task_backend::TaskApplyPreparationError),
+    Execution(Box<CandidateExecutionFailure>),
+}
+
+#[derive(Debug)]
+pub(crate) struct CandidateExecutionFailure {
+    pub(crate) error: super::task_backend::MixedApplyError,
+    pub(crate) plan: Plan,
+    pub(crate) resources: Vec<crate::domain::desired::ResolvedResourceOrchestration>,
 }
 
 /// Presents the exact resolved ordering facts belonging to the confirmed Plan.
@@ -1530,8 +1650,81 @@ fn reconcile_active_operation_with_report(
         home_directory,
         affected_action,
         effects,
+        super::directory_copy::RecoveryCleanup::Legacy,
         || FileLinkExecutor::new(home_directory).ok(),
     )
+}
+
+/// Prepares and reconciles existing file effects while the caller holds the schema-8 state lock.
+#[cfg(test)]
+pub(super) fn reconcile_candidate_file_operation(
+    request: &super::queries::DeclarationRequest,
+    locked: &mut LockedStateRepository,
+    known_trees: &[crate::domain::directory_copy::KnownDirectoryCopy],
+    recorded_trees: Vec<super::directory_copy::RecordedTreePaths<'_>>,
+    affected_action: &mut Option<ApplyAction>,
+    effects: Option<&mut Vec<RecoveryEffect>>,
+) -> Result<bool, Box<ApplyFailureCause>> {
+    let snapshot = super::directory_copy::RecoverySnapshot {
+        known: locked.state().known(),
+        known_trees,
+        recorded: locked
+            .state()
+            .active_operation()
+            .into_iter()
+            .flat_map(|operation| operation.actions().map(|(_, action)| action))
+            .collect(),
+        recorded_trees,
+    };
+    let prepared = super::directory_copy::prepare_recovery(request, snapshot, false)
+        .map_err(|error| Box::new(ApplyFailureCause::Input(error)))?;
+    let home = request.context.home_directory().as_path();
+    reconcile_active_operation_with_action_and_cleanup(
+        locked,
+        home,
+        affected_action,
+        effects,
+        super::directory_copy::RecoveryCleanup::Guarded(prepared.claims.as_ref()),
+        || FileLinkExecutor::new(home).ok(),
+    )
+    .map_err(|error| Box::new(ApplyFailureCause::Lifecycle(error)))
+}
+
+/// Resolves Sources and builds a new plan only after the locked recovery pass closes.
+#[cfg(test)]
+pub(super) fn plan_candidate_file_apply(
+    request: &super::queries::DeclarationRequest,
+    locked: &LockedStateRepository,
+    known_trees: &[crate::domain::directory_copy::KnownDirectoryCopy],
+) -> Result<
+    (
+        crate::resolver::directory_copy::DirectoryCopyCandidate,
+        super::directory_copy::CandidatePlan,
+    ),
+    Box<ApplyFailureCause>,
+> {
+    if locked.state().active_operation().is_some() {
+        return Err(Box::new(ApplyFailureCause::Lifecycle(
+            ApplyError::RecoveryRequired,
+        )));
+    }
+    let candidate = super::directory_copy::resolve_fresh_candidate(request, false)
+        .map_err(|error| Box::new(ApplyFailureCause::Input(error)))?;
+    let known = locked.state().known();
+    let plan = super::directory_copy::plan_candidate(&candidate, known, known_trees, &[], || {
+        let (actual, directory_actual) = super::directory_copy::observe_existing_files(
+            candidate.existing.desired(),
+            known,
+            request.context.home_directory().as_path(),
+        )?;
+        Ok((
+            actual,
+            directory_actual,
+            crate::domain::task::TaskActualState::default(),
+        ))
+    })
+    .map_err(|error| Box::new(ApplyFailureCause::Input(error)))?;
+    Ok((candidate, plan))
 }
 
 /// Reconciles recorded facts with an internal cleanup executor factory.
@@ -1541,6 +1734,7 @@ fn reconcile_active_operation_with_action_and_cleanup<F>(
     home_directory: &std::path::Path,
     affected_action: &mut Option<ApplyAction>,
     mut effects: Option<&mut Vec<RecoveryEffect>>,
+    cleanup: super::directory_copy::RecoveryCleanup<'_>,
     cleanup_executor: F,
 ) -> Result<bool, ApplyError>
 where
@@ -1570,6 +1764,7 @@ where
 
     for (action_id, action) in actions {
         let mut temporary_cleaned = false;
+        let mut cleanup_issue = None;
         if !action.status().closes_operation() {
             *affected_action = Some(ApplyAction {
                 action_id: Some(action_id.clone()),
@@ -1628,20 +1823,41 @@ where
                     })
                 {
                     // Cleanup is permitted only after the old effect or a missing final target is proven; a final or unprovable effect retains its temporary and remains uncertain.
-                    let cleaned = if action.directory_link_facts().is_some() {
+                    let allowed = cleanup.check(
+                        &action,
+                        inspector.as_ref().expect("cleanup requires an inspector"),
+                    );
+                    let cleaned = if let Err(issue) = allowed {
+                        cleanup_issue = Some(issue);
+                        false
+                    } else if allowed == Ok(false) {
+                        false
+                    } else if action.directory_link_facts().is_some() {
                         cleanup_executor().is_some_and(|executor| {
+                            let executor = cleanup.mutation_guard(&action).map_or_else(
+                                || executor.clone(),
+                                |guard| executor.clone().with_mutation_guard(guard),
+                            );
                             executor
                                 .cleanup_recorded_directory_link_temporary(&action)
                                 .is_ok()
                         })
                     } else if action.replacement_facts().is_some() {
                         cleanup_executor().is_some_and(|executor| {
+                            let executor = cleanup.mutation_guard(&action).map_or_else(
+                                || executor.clone(),
+                                |guard| executor.clone().with_mutation_guard(guard),
+                            );
                             executor
                                 .cleanup_recorded_replacement_temporary(&action)
                                 .is_ok()
                         })
                     } else {
                         FileCopyExecutor::new(home_directory).is_ok_and(|executor| {
+                            let executor = cleanup.mutation_guard(&action).map_or_else(
+                                || executor.clone(),
+                                |guard| executor.clone().with_mutation_guard(guard),
+                            );
                             executor.cleanup_recorded_temporary(&action).is_ok()
                         })
                     };
@@ -1678,7 +1894,7 @@ where
             .and_then(|operation| operation.action(&action_id))
             .expect("recovery retains the operation until every action is classified")
             .status();
-        if (next_status != action.status() || temporary_cleaned)
+        if (next_status != action.status() || temporary_cleaned || cleanup_issue.is_some())
             && let Some(effects) = effects.as_deref_mut()
         {
             effects.push(RecoveryEffect {
@@ -1687,6 +1903,7 @@ where
                 from: action.status(),
                 to: next_status,
                 temporary_cleaned,
+                cleanup_issue,
             });
         }
     }
@@ -1727,6 +1944,7 @@ fn reconcile_active_operation_with_retained_token_capability_for_test(
         home_directory,
         &mut None,
         None,
+        super::directory_copy::RecoveryCleanup::Legacy,
         || {
             FileLinkExecutor::new(home_directory)
                 .ok()
@@ -2099,6 +2317,7 @@ pub(super) fn condition_holds(
 
 #[cfg(test)]
 mod tests {
+    use crate::schema_generation::{CURRENT_MANAGED_GENERATION, current_profile};
     #[cfg(windows)]
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -2203,7 +2422,7 @@ mod tests {
         );
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n",
+            current_profile!("\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n"),
         );
         let request = super::super::queries::DeclarationRequest {
             context: ResolverContext::new(
@@ -2409,7 +2628,7 @@ mod tests {
         );
         let profile = |source| {
             format!(
-                "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: {source}\n      target: ~/.config/nvim\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: {source}\n      target: ~/.config/nvim\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile("old"));
@@ -2537,6 +2756,7 @@ mod tests {
                     workspace.path("home").as_path(),
                     &mut None,
                     None,
+                    super::super::directory_copy::RecoveryCleanup::Legacy,
                     || {
                         FileLinkExecutor::new(workspace.path("home").as_path())
                             .ok()
@@ -2652,7 +2872,7 @@ mod tests {
 
         fn request(&self, resources: &[(&str, &str)]) -> super::super::queries::DeclarationRequest {
             self.write("config/environment.yaml", "schema_version: 2\ndefault_profile: base\nprofile_discovery:\n  paths: [../profiles]\nstores:\n  dotfiles:\n    type: local\n    properties:\n      path: ../store\n");
-            let mut profile = String::from("schema_version: 7\nid: base\nresources:");
+            let mut profile = String::from(current_profile!("\nid: base\nresources:"));
             if resources.is_empty() {
                 profile.push_str(" {}\n");
             } else {
@@ -2779,7 +2999,7 @@ mod tests {
             self.write("config/environment.yaml", "schema_version: 1\n");
             self.write(
                 "profiles/workstation.yaml",
-                "schema_version: 7\nid: workstation\nresources:\n  git-config:\n    type: file\n    properties:\n      kind: file\n      source:\n        store: dotfiles\n        path: git/config\n      target: ~/.gitconfig\n      operation: link\n",
+                current_profile!("\nid: workstation\nresources:\n  git-config:\n    type: file\n    properties:\n      kind: file\n      source:\n        store: dotfiles\n        path: git/config\n      target: ~/.gitconfig\n      operation: link\n"),
             );
             let context = ResolverContext::new(
                 self.path("home"),
@@ -3157,14 +3377,14 @@ mod tests {
         let request = workspace.request(&[]);
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [first] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    depends_on: [first]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n",
+            current_profile!("\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [first] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    depends_on: [first]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n"),
         );
         apply_request(&request, |_| true).unwrap();
         let before = workspace.target_and_state_snapshot();
 
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n",
+            current_profile!("\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n"),
         );
         let report = apply_request(&request, |_| true).unwrap();
 
@@ -3185,7 +3405,7 @@ mod tests {
                 ""
             };
             format!(
-                "schema_version: 7\nid: base\nstages:\n  early: {{ after: [] }}\n  empty: {{ after: [early] }}\n  late: {{ after: [empty] }}\nresources:\n{early}  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.late\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages:\n  early: {{ after: [] }}\n  empty: {{ after: [early] }}\n  late: {{ after: [empty] }}\nresources:\n{early}  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.late\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile(true));
@@ -3238,7 +3458,7 @@ mod tests {
         let request = workspace.request(&[]);
         let profile = |late_after: &str, late_source: &str| {
             format!(
-                "schema_version: 7\nid: base\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [{late_after}] }}\nresources:\n  early-item:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.early\n  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: {late_source} }}\n      target: ~/.late\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [{late_after}] }}\nresources:\n  early-item:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.early\n  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: {late_source} }}\n      target: ~/.late\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile("", "git/config"));
@@ -3287,7 +3507,7 @@ mod tests {
                 )
             };
             format!(
-                "schema_version: 7\nid: base\nstages:\n  shared: {{ after: [] }}\nresources:\n{}{}",
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages:\n  shared: {{ after: [] }}\nresources:\n{}{}",
                 if include_new {
                     resource("a-new", "~/.new")
                 } else {
@@ -3334,7 +3554,7 @@ mod tests {
         let request = workspace.request(&[]);
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nstages:\n  early: { after: [] }\n  empty: { after: [early] }\n  late: { after: [empty] }\nresources:\n  early-item:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.early\n  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.late\n",
+            current_profile!("\nid: base\nstages:\n  early: { after: [] }\n  empty: { after: [early] }\n  late: { after: [empty] }\nresources:\n  early-item:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.early\n  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.late\n"),
         );
         let failure = apply_request_with_hooks(
             &request,
@@ -3373,7 +3593,7 @@ mod tests {
         let request = workspace.request(&[]);
         let profile = |a_after: &str, b_after: &str| {
             format!(
-                "schema_version: 7\nid: base\nstages:\n  a: {{ after: [{a_after}] }}\n  b: {{ after: [{b_after}] }}\nresources:\n  a-item:\n    type: file\n    stage: a\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.a\n  b-item:\n    type: file\n    stage: b\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.b\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages:\n  a: {{ after: [{a_after}] }}\n  b: {{ after: [{b_after}] }}\nresources:\n  a-item:\n    type: file\n    stage: a\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.a\n  b-item:\n    type: file\n    stage: b\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.b\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile("", "a"));
@@ -3417,7 +3637,7 @@ mod tests {
                 ""
             };
             format!(
-                "schema_version: 7\nid: base\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [{late_after}] }}\nresources:\n{new_member}  z-early:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: {early_source} }}\n      target: ~/.early\n  z-late:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.late\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [{late_after}] }}\nresources:\n{new_member}  z-early:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: {early_source} }}\n      target: ~/.early\n  z-late:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.late\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile("early", "git/config", false));
@@ -3498,7 +3718,7 @@ mod tests {
         let request = workspace.request(&[]);
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [first] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    depends_on: [first]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n",
+            current_profile!("\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [first] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    depends_on: [first]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n"),
         );
         let mut observed = Vec::new();
         let failure = apply_request_with_hooks(
@@ -3550,7 +3770,7 @@ mod tests {
         let request = workspace.request(&[]);
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nstages:\n  staged: { after: [] }\nresources:\n  staged:\n    type: file\n    stage: staged\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.staged\n  unstaged:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.unstaged\n",
+            current_profile!("\nid: base\nstages:\n  staged: { after: [] }\nresources:\n  staged:\n    type: file\n    stage: staged\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.staged\n  unstaged:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.unstaged\n"),
         );
         apply_request(&request, |_| true).unwrap();
 
@@ -3570,12 +3790,12 @@ mod tests {
         let request = workspace.request(&[]);
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  predecessor:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.predecessor\n",
+            current_profile!("\nid: base\nresources:\n  predecessor:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.predecessor\n"),
         );
         apply_request(&request, |_| true).unwrap();
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  predecessor:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.predecessor\n  successor:\n    type: file\n    depends_on: [predecessor]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.successor\n",
+            current_profile!("\nid: base\nresources:\n  predecessor:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.predecessor\n  successor:\n    type: file\n    depends_on: [predecessor]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.successor\n"),
         );
         let mut action_count = None;
         let report = apply_request_with_hooks(
@@ -4439,7 +4659,7 @@ mod tests {
         let request = workspace.request(&[("a", "a")]);
         workspace.write(
             "profiles/other.yaml",
-            "schema_version: 7\nid: other\nincludes: [{id: missing}]\nresources: {}\n",
+            current_profile!("\nid: other\nincludes: [{id: missing}]\nresources: {}\n"),
         );
         let before = workspace.snapshot();
         let _read_only = crate::test_support::forbid_mutation();
@@ -5953,7 +6173,7 @@ mod tests {
         );
         let profile = |source: &str| {
             format!(
-                "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: {source}\n      target: ~/.config/nvim\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: {source}\n      target: ~/.config/nvim\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile("old"));
@@ -6036,7 +6256,7 @@ mod tests {
         );
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n",
+            current_profile!("\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n"),
         );
         let request = super::super::queries::DeclarationRequest {
             context: ResolverContext::new(
@@ -6051,7 +6271,7 @@ mod tests {
         apply_request(&request, |_| true).unwrap();
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources: {}\n",
+            current_profile!("\nid: base\nresources: {}\n"),
         );
 
         let target = workspace.path("home/.config/nvim");
@@ -6095,7 +6315,7 @@ mod tests {
         );
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n",
+            current_profile!("\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n"),
         );
         let request = super::super::queries::DeclarationRequest {
             context: ResolverContext::new(

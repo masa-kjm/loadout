@@ -1,5 +1,8 @@
 //! Read-only application requests. Control-path discovery belongs to the loader.
 
+#[allow(dead_code)]
+pub(crate) mod directory_copy;
+
 use std::{fs, io};
 
 use crate::declaration::environment_config::{EnvironmentConfig, EnvironmentConfigError};
@@ -160,6 +163,7 @@ pub(crate) struct StatusResource {
 pub(crate) enum StatusActual {
     Available(ActualResource),
     Unavailable(StatusUnavailable),
+    NotObserved,
 }
 
 /// The typed reason an Actual observation is unavailable.
@@ -254,6 +258,12 @@ pub(crate) enum QueryError {
     ConfigField(String),
 }
 
+impl From<ResolverError> for QueryError {
+    fn from(error: ResolverError) -> Self {
+        Self::Resolution(error)
+    }
+}
+
 /// Converts validated persisted task effects into the planner's historical facts.
 #[allow(dead_code)]
 pub(crate) fn planner_known_tasks(
@@ -338,6 +348,22 @@ pub(crate) struct PreparedTaskApply {
     pub(crate) required: Vec<TaskObserveRequest>,
 }
 
+pub(super) fn resolve_recovery_declarations(
+    request: &DeclarationRequest,
+    generation: crate::declaration::profile::ProfileGeneration,
+    allow_tasks: bool,
+) -> Result<resolver::claims::RecoveryDeclarations, QueryError> {
+    let environment = load_environment(&request.context)?;
+    resolver::claims::resolve_recovery_declarations(
+        &request.context,
+        &environment,
+        request.root.as_deref(),
+        generation,
+        allow_tasks,
+    )
+    .map_err(QueryError::Resolution)
+}
+
 pub(crate) fn prepare_task_apply(
     request: &DeclarationRequest,
     state: &TaskStateDocument,
@@ -359,6 +385,15 @@ pub(crate) fn prepare_task_apply(
             });
         }
     }
+    let required = task_apply_observe_requests(request, state, resolved.desired())?;
+    Ok(PreparedTaskApply { resolved, required })
+}
+
+pub(super) fn task_apply_observe_requests(
+    request: &DeclarationRequest,
+    state: &TaskStateDocument,
+    desired: &ResolvedDesired,
+) -> Result<Vec<TaskObserveRequest>, QueryError> {
     let environment_config = request
         .context
         .environment_config_path()
@@ -367,14 +402,13 @@ pub(crate) fn prepare_task_apply(
         .ok_or(QueryError::TaskState(TaskDocumentError::Invalid(
             "task environment configuration path is not UTF-8",
         )))?;
-    let required = collect_task_observes(
-        Some(resolved.desired()),
+    collect_task_observes(
+        Some(desired),
         state,
         environment_config,
         TaskObserveScope::Apply,
     )
-    .map_err(QueryError::TaskRequest)?;
-    Ok(PreparedTaskApply { resolved, required })
+    .map_err(QueryError::TaskRequest)
 }
 
 /// Plans with task and file observations from one validated state snapshot.
@@ -521,7 +555,7 @@ fn observe_desired_task(
     task_inspection::observe(task.observe(), true, Some(&root))
 }
 
-fn observe_task_actual(
+pub(super) fn observe_task_actual(
     desired: &ResolvedDesired,
     state: &TaskStateDocument,
     resolved: &ResolvedApplyInput,
@@ -617,7 +651,7 @@ fn observe_task_actual(
     Ok(actual)
 }
 
-fn load_environment(context: &ResolverContext) -> Result<EnvironmentConfig, QueryError> {
+pub(super) fn load_environment(context: &ResolverContext) -> Result<EnvironmentConfig, QueryError> {
     #[cfg(test)]
     crate::test_support::assert_desired_dependencies_allowed();
     let yaml =
@@ -649,6 +683,9 @@ fn validate_configuration(
     context: &ResolverContext,
     configuration: EnvironmentConfig,
 ) -> Result<EnvironmentConfig, QueryError> {
+    if crate::schema_generation::CURRENT_MANAGED_GENERATION == 8 {
+        return directory_copy::validate_configuration(context, configuration);
+    }
     if let Some(default_profile) = configuration.default_profile() {
         resolver::resolve_with_tasks(context, &configuration, Some(default_profile))
             .map_err(QueryError::Resolution)?;
@@ -662,10 +699,17 @@ pub(crate) fn configuration_report(
     context: &ResolverContext,
 ) -> Result<ConfigurationReport, QueryError> {
     let configuration = configuration(context)?;
+    configuration_report_for(context, &configuration)
+}
+
+fn configuration_report_for(
+    context: &ResolverContext,
+    configuration: &EnvironmentConfig,
+) -> Result<ConfigurationReport, QueryError> {
     Ok(ConfigurationReport {
         configuration_path: context.environment_config_path().clone(),
         default_profile: configuration.default_profile().map(str::to_owned),
-        stores: resolver::resolved_store_paths(context, &configuration)
+        stores: resolver::resolved_store_paths(context, configuration)
             .map_err(QueryError::Resolution)?,
     })
 }
@@ -675,6 +719,14 @@ pub(crate) fn configuration_value(
     field: &str,
 ) -> Result<ConfigurationValueReport, QueryError> {
     let configuration = configuration(context)?;
+    configuration_value_for(context, &configuration, field)
+}
+
+fn configuration_value_for(
+    context: &ResolverContext,
+    configuration: &EnvironmentConfig,
+    field: &str,
+) -> Result<ConfigurationValueReport, QueryError> {
     if field == "default_profile" {
         return Ok(ConfigurationValueReport {
             configuration_path: context.environment_config_path().clone(),
@@ -689,7 +741,7 @@ pub(crate) fn configuration_value(
     else {
         return Err(QueryError::ConfigField(field.into()));
     };
-    let Some((_, path)) = resolver::resolved_store_paths(context, &configuration)
+    let Some((_, path)) = resolver::resolved_store_paths(context, configuration)
         .map_err(QueryError::Resolution)?
         .into_iter()
         .find(|(id, _)| id == store_id)
@@ -955,6 +1007,15 @@ fn file_status_resources(
     known: &KnownState,
     initialize_inspector: impl FnOnce() -> Result<FileLinkInspector, TargetInspectionError>,
 ) -> (Vec<StatusResource>, Option<TargetInspectionError>) {
+    file_status_resources_for_status(desired, known, initialize_inspector, &Default::default())
+}
+
+fn file_status_resources_for_status(
+    desired: Option<&ResolvedDesired>,
+    known: &KnownState,
+    initialize_inspector: impl FnOnce() -> Result<FileLinkInspector, TargetInspectionError>,
+    known_tree_ids: &std::collections::BTreeSet<&FullyQualifiedResourceId>,
+) -> (Vec<StatusResource>, Option<TargetInspectionError>) {
     let mut desired_by_id = desired
         .into_iter()
         .flat_map(ResolvedDesired::variants)
@@ -975,13 +1036,17 @@ fn file_status_resources(
     if ids.is_empty() {
         return (Vec::new(), None);
     }
-    let inspector = initialize_inspector();
+    let inspector = ids
+        .iter()
+        .any(|id| !known_tree_ids.contains(id))
+        .then(initialize_inspector);
     let mut resources = Vec::new();
     for id in ids {
         let desired_resource = desired_by_id.remove(&id);
         let known_resource = known_by_id.remove(&id);
         let actual = match &inspector {
-            Ok(inspector) => {
+            _ if known_tree_ids.contains(&id) => StatusActual::NotObserved,
+            Some(Ok(inspector)) => {
                 let result = match (&known_resource, &desired_resource) {
                     (Some(KnownResource::FileLink(known)), _) => inspector
                         .inspect_target_for_expected_link(known.target_path(), known.link_target())
@@ -1020,7 +1085,7 @@ fn file_status_resources(
                     Err(error) => StatusActual::Unavailable(StatusUnavailable::Observation(error)),
                 }
             }
-            Err(_) => StatusActual::Unavailable(StatusUnavailable::InspectorInitialization),
+            _ => StatusActual::Unavailable(StatusUnavailable::InspectorInitialization),
         };
         resources.push(StatusResource {
             resource_id: id,
@@ -1029,7 +1094,7 @@ fn file_status_resources(
             actual,
         });
     }
-    (resources, inspector.err())
+    (resources, inspector.and_then(Result::err))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1535,6 +1600,7 @@ mod tests {
     use crate::domain::directory_link::ResolvedDirectoryLink;
     use crate::domain::file_link::ResolvedFileLink;
     use crate::domain::known::KnownDirectoryLink;
+    use crate::schema_generation::{CURRENT_MANAGED_GENERATION, current_profile};
     use crate::test_support::{
         forbid_desired_dependencies, forbid_mutation, forbid_target_inspection,
     };
@@ -1597,7 +1663,7 @@ mod tests {
         fs::write(
             workspace.root.join("portable/profiles/base.yaml"),
             format!(
-                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: files, path: source }}\n      target: ~/.item\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: files, path: source }}\n      target: ~/.item\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
                 marker.display(),
                 workspace.root.display(),
                 workspace.root.display(),
@@ -1659,7 +1725,14 @@ mod tests {
         )
         .unwrap();
         let state = TaskStateDocument::decode(
-            br#"{"schema_version":7,"resources":{},"applied_lifecycle_topology":{"current":[],"historical":[]},"active_operation":null,"manual_resolutions":[]}"#,
+            &serde_json::to_vec(&serde_json::json!({
+                "schema_version": CURRENT_MANAGED_GENERATION,
+                "resources": {},
+                "applied_lifecycle_topology": {"current": [], "historical": []},
+                "active_operation": null,
+                "manual_resolutions": [],
+            }))
+            .unwrap(),
             &workspace.root.join("state"),
         )
         .unwrap();
@@ -1729,7 +1802,7 @@ mod tests {
             .unwrap();
             fs::write(
                 root.join("portable/profiles/base.yaml"),
-                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.item\n",
+                current_profile!("\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.item\n"),
             )
             .unwrap();
             let root = crate::domain::paths::ResolvedPath::from_platform_canonicalized(
@@ -1962,7 +2035,7 @@ mod tests {
         fs::write(
             workspace.root.join("state/state.json"),
             serde_json::json!({
-                "schema_version": 7,
+                "schema_version": CURRENT_MANAGED_GENERATION,
                 "manual_resolutions": [],
                 "resources": {},
                 "applied_lifecycle_topology": { "current": [], "historical": [] },
@@ -2028,7 +2101,7 @@ mod tests {
         let workspace = Workspace::new();
         fs::write(
             workspace.root.join("portable/profiles/base.yaml"),
-            "schema_version: 7\nid: base\nresources:\n  changed:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.changed\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.item\n",
+            current_profile!("\nid: base\nresources:\n  changed:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.changed\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.item\n"),
         )
         .unwrap();
         let desired_item = desired_resources(&DeclarationRequest {
@@ -2079,7 +2152,7 @@ mod tests {
         fs::write(
             workspace.root.join("state/state.json"),
             serde_json::json!({
-                "schema_version": 7,
+                "schema_version": CURRENT_MANAGED_GENERATION,
                 "manual_resolutions": [],
                 "resources": resources,
                 "applied_lifecycle_topology": { "current": [], "historical": [] },
@@ -2146,7 +2219,7 @@ mod tests {
         fs::write(
             workspace.root.join("state/state.json"),
             serde_json::json!({
-                "schema_version": 7,
+                "schema_version": CURRENT_MANAGED_GENERATION,
                 "manual_resolutions": [],
                 "resources": {
                     "base/item": persisted_known_file_link(&desired),
@@ -2264,7 +2337,7 @@ mod tests {
         let workspace = Workspace::new();
         fs::write(
             workspace.root.join("portable/profiles/base.yaml"),
-            "schema_version: 7\nid: base\nresources:\n  another:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.another\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.blocked/item\n",
+            current_profile!("\nid: base\nresources:\n  another:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.another\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.blocked/item\n"),
         )
         .unwrap();
         let blocked = workspace.root.join("home/.blocked");

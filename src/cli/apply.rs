@@ -104,6 +104,182 @@ pub(super) fn run(
     }
 }
 
+pub(super) fn run_schema_eight_file(
+    request: &DeclarationRequest,
+    options: ApplyOptions,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    use apply::CandidateFileApplyError;
+
+    let output = std::cell::RefCell::new(out);
+    let reporting = std::cell::RefCell::new(Ok(()));
+    let report = |message: &str| {
+        let mut result = reporting.borrow_mut();
+        if result.is_ok() {
+            *result = writeln!(&mut **output.borrow_mut(), "{message}");
+        }
+    };
+    let mut confirmation_error = None;
+    let mut confirmed = false;
+    let outcome = apply::apply_directory_copy_candidate(
+        request,
+        |plan, resources| {
+            if reporting.borrow().is_err() {
+                return false;
+            }
+            let result = (|| {
+                let out = &mut **output.borrow_mut();
+                render::plan_with_resources(out, err, None, plan, resources, options.verbose)?;
+                confirmed = confirm_apply(options.yes, options.interactive, input, out, err)?;
+                Ok(confirmed)
+            })();
+            result.unwrap_or_else(|error| {
+                confirmation_error = Some(error);
+                false
+            })
+        },
+        &mut |recovery| {
+            let mut result = reporting.borrow_mut();
+            if result.is_ok() {
+                *result = render_mixed_recovery(&mut **output.borrow_mut(), recovery);
+            }
+        },
+        &mut |issue| {
+            report(&format!(
+                "temporary cleanup blocked at {} by {} ({:?})",
+                issue.file.path.as_path().display(),
+                issue.other.display(),
+                issue.kind
+            ))
+        },
+        &mut |issue| report(issue),
+    );
+    reporting.into_inner()?;
+    if let Some(error) = confirmation_error {
+        return Err(error);
+    }
+    let out = output.into_inner();
+    match outcome {
+        Ok(result) => match result.outcome {
+            Some(outcome) => render_mixed_outcome(request, outcome, out, err),
+            None => render::plan_with_resources(
+                out,
+                err,
+                None,
+                &result.plan,
+                &result.resources,
+                options.verbose,
+            ),
+        },
+        Err(CandidateFileApplyError::Input(error)) => {
+            writeln!(
+                err,
+                "apply failed during Resolution: {}",
+                render::query_error(&error)
+            )?;
+            Ok(super::query_exit_code(&error))
+        }
+        Err(CandidateFileApplyError::Preparation(error)) => {
+            use crate::application::task_backend::TaskApplyPreparationError;
+            match &error {
+                TaskApplyPreparationError::Query(error) => {
+                    let stage =
+                        if matches!(error, crate::application::queries::QueryError::TaskState(_)) {
+                            "LockAndState"
+                        } else {
+                            "Resolution"
+                        };
+                    writeln!(
+                        err,
+                        "apply failed during {stage}: {}",
+                        render::query_error(error)
+                    )?;
+                    return Ok(super::query_exit_code(error));
+                }
+                TaskApplyPreparationError::Lock(_) => {
+                    writeln!(err, "apply failed during LockAndState")?
+                }
+                TaskApplyPreparationError::Unresolved(_)
+                | TaskApplyPreparationError::Recovery(_) => {
+                    writeln!(err, "apply failed during Recovery")?;
+                }
+                _ => {}
+            }
+            render_task_preparation_error(err, error)
+        }
+        Err(CandidateFileApplyError::Execution(failure)) => {
+            use crate::application::task_backend::MixedApplyError;
+            match failure.error {
+                MixedApplyError::Preflight(error) => {
+                    writeln!(err, "apply failed during Preflight: {error}")?;
+                    writeln!(err, "plan: executable; actions at failure:")?;
+                    let mut diagnostics = Vec::new();
+                    render::planned(
+                        err,
+                        &mut diagnostics,
+                        &failure.plan,
+                        &failure.resources,
+                        options.verbose,
+                        false,
+                    )?;
+                    err.write_all(&diagnostics)?;
+                    writeln!(err, "committed actions: 0")?;
+                    writeln!(err, "operation: absent")?;
+                    Ok(2)
+                }
+                MixedApplyError::OperationCreation(error) => {
+                    writeln!(
+                        err,
+                        "apply failed during OperationCreation: {}",
+                        render::task_state_error(&error)
+                    )?;
+                    writeln!(err, "committed actions: 0")?;
+                    Ok(1)
+                }
+                MixedApplyError::State(error) if confirmed => {
+                    writeln!(
+                        err,
+                        "apply failed after confirmation: {}",
+                        render::task_state_error(&error)
+                    )?;
+                    Ok(1)
+                }
+                error => render_mixed_error(err, error),
+            }
+        }
+    }
+}
+
+fn confirm_apply(
+    yes: bool,
+    interactive: bool,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<bool> {
+    out.flush()?;
+    if yes {
+        return Ok(true);
+    }
+    if !interactive {
+        writeln!(
+            err,
+            "confirmation unavailable: non-interactive apply requires --yes"
+        )?;
+        return Ok(false);
+    }
+    write!(err, "Apply this plan? [y/N] ")?;
+    err.flush()?;
+    let mut response = String::new();
+    input.read_line(&mut response)?;
+    Ok(matches!(
+        response.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 fn render_recovery(
     out: &mut impl Write,
     recovery: Option<&apply::RecoveryReport>,
@@ -126,6 +302,15 @@ fn render_recovery(
                 ""
             }
         )?;
+        if let Some(issue) = &effect.cleanup_issue {
+            writeln!(
+                out,
+                "    temporary cleanup blocked at {} by {} ({:?})",
+                issue.file.path.as_path().display(),
+                issue.other.display(),
+                issue.kind
+            )?;
+        }
     }
     Ok(())
 }
@@ -252,7 +437,11 @@ pub(super) fn run_tasks(
     err: &mut impl Write,
 ) -> io::Result<u8> {
     use crate::application::task_backend;
-    use task_backend::{MixedApplyError, MixedApplyOutcome};
+    use task_backend::MixedApplyError;
+
+    if super::SCHEMA_EIGHT {
+        return run_schema_eight_tasks(request, machine, options, input, out, err);
+    }
 
     let (locked, prepared) = match task_backend::begin_task_apply(request) {
         Ok(prepared) => prepared,
@@ -406,6 +595,187 @@ pub(super) fn run_tasks(
     {
         return Err(error);
     }
+    render_mixed_outcome(request, outcome, out, err)
+}
+
+fn run_schema_eight_tasks(
+    request: &DeclarationRequest,
+    machine: &crate::loader::MachinePaths,
+    options: TaskOptions,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    use crate::application::task_backend;
+    use crate::inspection::task::ObservationReporter;
+    use std::cell::RefCell;
+
+    let prepared = match task_backend::begin_candidate_task_apply(request) {
+        Ok(prepared) => prepared,
+        Err(error) => return render_task_preparation_error(err, error),
+    };
+    let approvals = match super::task_observe::authorize_requests(
+        &machine.runtime_directory.as_path().join("loadout.yaml"),
+        &prepared.required,
+        options.allow_observe,
+        options.interactive,
+        super::task_observe::ScopeNotice::PromptOnly,
+        input,
+        err,
+    ) {
+        Ok(approvals) => approvals,
+        Err(error) => {
+            writeln!(err, "task observation approval failed: {error}")?;
+            return Ok(1);
+        }
+    };
+    if options.show_task_output {
+        super::task_observe::warn_raw_output(out)?;
+    }
+    let output = RefCell::new(out);
+    let io_result = RefCell::new(Ok(()));
+    let report = |write: &mut dyn FnMut(&mut _) -> io::Result<()>| {
+        let mut result = io_result.borrow_mut();
+        if result.is_ok() {
+            *result = write(&mut **output.borrow_mut());
+        }
+    };
+    let observe: &mut ObservationReporter<'_> = &mut |resource, source, observation| {
+        report(&mut |out| {
+            super::task_observe::render_output(
+                out,
+                resource,
+                source,
+                &observation,
+                options.show_task_output,
+            )
+        })
+    };
+    let mut tree_issue = |issue: &str| report(&mut |out| writeln!(out, "{issue}"));
+    let locked = task_backend::recover_candidate_mixed_operation(
+        request,
+        prepared,
+        &approvals,
+        &mut |recovery| report(&mut |out| render_mixed_recovery(out, recovery)),
+        observe,
+        &mut |issue| {
+            report(&mut |out| {
+                writeln!(
+                    out,
+                    "temporary cleanup blocked at {} by {} ({:?})",
+                    issue.file.path.as_path().display(),
+                    issue.other.display(),
+                    issue.kind
+                )
+            });
+        },
+        &mut tree_issue,
+    );
+    let locked = match locked {
+        Ok(locked) => locked,
+        Err(error) => return render_task_preparation_error(err, error),
+    };
+    let (candidate, planned) =
+        match task_backend::plan_candidate_mixed_apply(request, &locked, &approvals, observe) {
+            Ok(planned) => planned,
+            Err(error) => return render_task_preparation_error(err, error),
+        };
+    let resources = candidate.existing.desired().orchestration().resources();
+    let plan = planned.plan.clone();
+    if !plan.is_executable() {
+        io_result.into_inner()?;
+        return render::plan_with_resources(
+            output.into_inner(),
+            err,
+            None,
+            &plan,
+            resources,
+            options.verbose,
+        );
+    }
+    let outcome = task_backend::execute_candidate_mixed_plan(
+        &request.context,
+        locked,
+        &candidate,
+        planned,
+        approvals,
+        || {
+            let mut accepted = false;
+            report(&mut |out| {
+                render::plan_with_resources(out, err, None, &plan, resources, options.verbose)?;
+                writeln!(
+                    out,
+                    "Task authors are responsible for external effects. Loadout cannot isolate them or detect secrets."
+                )?;
+                accepted = confirm_apply(options.yes, options.interactive, input, out, err)?;
+                Ok(())
+            });
+            accepted
+        },
+        observe,
+        |resource, outcome| {
+            report(&mut |out| {
+                render_task_process(out, resource, outcome, options.show_task_output)
+            });
+        },
+        &mut tree_issue,
+    );
+    io_result.into_inner()?;
+    let out = output.into_inner();
+    match outcome {
+        Ok(outcome) => render_mixed_outcome(request, outcome, out, err),
+        Err(error) => render_mixed_error(err, error),
+    }
+}
+
+fn render_mixed_recovery(
+    out: &mut impl Write,
+    report: &crate::application::task_backend::MixedRecoveryReport,
+) -> io::Result<()> {
+    writeln!(out, "prior operation recovery: {}", report.operation_id)?;
+    for effect in &report.effects {
+        writeln!(
+            out,
+            "  {} {}: {:?} -> {:?}{}",
+            effect.action_id,
+            effect.resource_id,
+            effect.from,
+            effect.to,
+            if effect.temporary_cleaned {
+                "; recorded temporary cleaned"
+            } else {
+                ""
+            }
+        )?;
+    }
+    Ok(())
+}
+
+fn render_mixed_error(
+    err: &mut impl Write,
+    error: crate::application::task_backend::MixedApplyError,
+) -> io::Result<u8> {
+    use crate::application::task_backend::MixedApplyError;
+    writeln!(err, "apply failed: {error:?}")?;
+    Ok(
+        if matches!(
+            error,
+            MixedApplyError::Blocked | MixedApplyError::Preflight(_) | MixedApplyError::Build(_)
+        ) {
+            2
+        } else {
+            1
+        },
+    )
+}
+
+fn render_mixed_outcome(
+    request: &DeclarationRequest,
+    outcome: crate::application::task_backend::MixedApplyOutcome,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    use crate::application::task_backend::MixedApplyOutcome;
     match outcome {
         MixedApplyOutcome::Applied(committed) => {
             writeln!(
@@ -430,11 +800,25 @@ pub(super) fn run_tasks(
                 "apply {status} after committing: {}",
                 committed.join(", ")
             )?;
+            writeln!(err, "failure stage: Execution")?;
+            writeln!(err, "committed actions: {}", committed.len())?;
             if let Ok(state) = crate::state::task_document::TaskStateDocument::load(
                 request.context.state_directory(),
             ) && let Some(operation) = state.operation()
             {
-                writeln!(err, "active operation: {}", operation.id())?;
+                writeln!(err, "operation retained: {}", operation.id())?;
+                if let Ok(actions) = operation.action_summaries() {
+                    for action in actions {
+                        writeln!(
+                            err,
+                            "  {} {}: recorded status {:?}",
+                            action.id, action.resource_id, action.status
+                        )?;
+                    }
+                }
+                if status == "uncertain" {
+                    writeln!(err, "recovery or manual resolution required")?;
+                }
             }
             Ok(1)
         }

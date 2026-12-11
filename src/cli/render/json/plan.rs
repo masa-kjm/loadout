@@ -8,9 +8,13 @@ use super::{
 };
 use crate::{
     application::queries::PlanReport,
-    cli::{render::action_name, task_observe::ObservationSummary},
+    cli::{
+        render::{JsonVersion, action_name},
+        task_observe::ObservationSummary,
+    },
     domain::{
-        diagnostic::{Diagnostic, OrderingBlockReason, TaskBlockReason},
+        diagnostic::{Diagnostic, DirectoryCopyBlockReason, OrderingBlockReason, TaskBlockReason},
+        directory_copy::DirectoryCopyTarget,
         ids::FullyQualifiedResourceId,
         plan::{ActionReason, PlannedResourceAction},
     },
@@ -150,6 +154,70 @@ fn sorted_ids(ids: &[FullyQualifiedResourceId]) -> Vec<&str> {
 impl<'a> From<&'a Diagnostic> for PlanDiagnostic<'a> {
     fn from(diagnostic: &'a Diagnostic) -> Self {
         match diagnostic {
+            Diagnostic::DirectoryCopyBlocked {
+                resource_id,
+                target_path,
+                reason,
+            } => {
+                let observation = match reason {
+                    DirectoryCopyBlockReason::MatchingUnmanaged(fingerprint) => {
+                        FileResult::MatchingUnmanagedDirectoryCopy {
+                            content_fingerprint: fingerprint.as_str(),
+                        }
+                    }
+                    DirectoryCopyBlockReason::UnexpectedTarget(actual) => match actual {
+                        DirectoryCopyTarget::Missing => FileResult::Missing,
+                        DirectoryCopyTarget::Complete(fingerprint) => {
+                            FileResult::OtherDirectoryTree {
+                                content_fingerprint: fingerprint.as_str(),
+                            }
+                        }
+                        DirectoryCopyTarget::Unsafe { path } => FileResult::UnsafeTree {
+                            failing_path: Some(ReportPath::new(path)),
+                        },
+                        DirectoryCopyTarget::UnsafeParent { safety, .. } => {
+                            FileResult::unsafe_path(*safety)
+                        }
+                        DirectoryCopyTarget::NonDirectory => FileResult::OtherEntry {
+                            entry_kind: "regular_file",
+                        },
+                        DirectoryCopyTarget::Unavailable { path } => FileResult::Unavailable {
+                            reason: "observation_failed",
+                            message: None,
+                            failing_path: Some(ReportPath::new(path)),
+                        },
+                    },
+                    DirectoryCopyBlockReason::PathConflict(path) => FileResult::Unavailable {
+                        reason: "observation_failed",
+                        message: Some(format!("Directory Copy path overlaps {}", path.display())),
+                        failing_path: Some(ReportPath::new(path)),
+                    },
+                    DirectoryCopyBlockReason::DisjointnessUnavailable(path) => {
+                        FileResult::Unavailable {
+                            reason: "observation_failed",
+                            message: Some(format!(
+                                "cannot establish disjointness from {}",
+                                path.display()
+                            )),
+                            failing_path: Some(ReportPath::new(path)),
+                        }
+                    }
+                    DirectoryCopyBlockReason::EffectHandoff
+                    | DirectoryCopyBlockReason::Relocation
+                    | DirectoryCopyBlockReason::InvalidDefinition => {
+                        return Self::UnsupportedResourceEffect {
+                            resource_id: resource_id.as_str(),
+                            target_path: ReportPath::new(target_path.as_path()),
+                            effect: "directory_copy",
+                        };
+                    }
+                };
+                Self::UnexpectedTarget {
+                    resource_id: resource_id.as_str(),
+                    target_path: ReportPath::new(target_path.as_path()),
+                    observation,
+                }
+            }
             Diagnostic::TargetCollision {
                 target_path,
                 resource_ids,
@@ -284,12 +352,14 @@ pub(in crate::cli::render) fn render(
     out: &mut impl Write,
     report: &PlanReport,
     observations: &[ObservationSummary],
+    version: JsonVersion,
 ) -> io::Result<()> {
     let mut task_observations: Vec<_> = observations.iter().map(TaskObservation::from).collect();
     task_observations
         .sort_unstable_by_key(|observation| (observation.resource_id, observation.comparison));
     write_report(
         out,
+        version,
         PlanOutput {
             profile_id: report.profile.as_str(),
             executable: report.plan.is_executable(),

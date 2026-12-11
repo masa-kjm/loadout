@@ -313,7 +313,7 @@ fn set_stages(
 }
 
 /// Converts the schema-5 side of a complete in-memory inventory.
-/// Inputs with generation 6 are retained byte-for-byte and participate in root contexts.
+/// Inputs already at generation 6 or later are retained byte-for-byte and participate in root contexts.
 pub(crate) fn convert_inventory(
     profiles: &BTreeMap<ProfileId, (u32, String)>,
 ) -> Result<ProfileConversion, String> {
@@ -333,15 +333,15 @@ pub(crate) fn convert_inventory(
             old.insert(id.clone(), parsed);
             let value: Value = serde_yaml::from_str(source).map_err(|error| error.to_string())?;
             values.insert(id.clone(), value);
-        } else if *generation == 6 {
+        } else if *generation >= 6 {
             result.documents.insert(id.clone(), source.clone());
         } else {
             return Err(format!("profile {id} must first advance to schema 5"));
         }
     }
-    // A schema-6 document is represented for context traversal only; it is never rewritten.
+    // A newer document is represented for context traversal only; it is never rewritten.
     for (id, (generation, source)) in profiles {
-        if *generation == 6 {
+        if *generation >= 6 {
             let parsed: Value = serde_yaml::from_str(source).map_err(|error| error.to_string())?;
             let mapping = parsed.as_mapping().ok_or("profile must be a mapping")?;
             let includes: Vec<LegacyInclude> = mapping
@@ -400,7 +400,7 @@ pub(crate) fn convert_inventory(
             old.insert(
                 id.clone(),
                 LegacyProfile {
-                    schema_version: 6,
+                    schema_version: *generation,
                     id: id.to_string(),
                     parameters,
                     includes,
@@ -486,7 +486,7 @@ pub(crate) fn convert_inventory(
                 phase_origin.insert(name.clone(), instance.profile.to_string());
             }
         }
-        if old[&root].schema_version == 6 {
+        if old[&root].schema_version >= 6 {
             for (name, after) in &phases {
                 let Some(stage) = old[&root].stages.get(name) else {
                     return Err(format!(
@@ -587,7 +587,7 @@ pub(crate) fn convert_inventory(
             }
         }
         for successor in phases.keys() {
-            if old[&root].schema_version == 6 {
+            if old[&root].schema_version >= 6 {
                 continue;
             }
             let mut pending = phases[successor]
@@ -664,7 +664,7 @@ pub(crate) fn convert_inventory(
                     let owner = &instances[&parent].profile;
                     let before = relative(&parent, &pre_path, &pre_name);
                     let after = relative(&parent, &instance.path, name);
-                    if old[owner].schema_version == 6
+                    if old[owner].schema_version >= 6
                         && !existing_edges
                             .get(owner)
                             .is_some_and(|edges| edges.contains(&(before.clone(), after.clone())))

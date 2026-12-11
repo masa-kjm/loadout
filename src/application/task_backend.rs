@@ -36,6 +36,7 @@ pub(crate) enum PlannedTaskExecutionError {
 pub(crate) enum TaskRecoveryError {
     State(TaskDocumentError),
     Execute(crate::application::task::TaskCoordinatorError<TaskDocumentError>),
+    DirectoryCopy(String),
 }
 
 /// Reconciles only recorded task facts; a caller must plan again after any retained operation.
@@ -101,11 +102,7 @@ where
                 .document()
                 .operation()
                 .expect("operation was checked");
-            let terminal_file = operation
-                .actions
-                .get(&id)
-                .is_some_and(|member| member.terminal_file());
-            if terminal_file {
+            if operation.terminal_file_action(&id) {
                 continue;
             }
             return Err(TaskRecoveryError::State(TaskDocumentError::Invalid(
@@ -148,6 +145,19 @@ where
     Ok(true)
 }
 
+pub(crate) struct MixedRecoveryReport {
+    pub(crate) operation_id: String,
+    pub(crate) effects: Vec<MixedRecoveryEffect>,
+}
+
+pub(crate) struct MixedRecoveryEffect {
+    pub(crate) action_id: String,
+    pub(crate) resource_id: String,
+    pub(crate) from: TaskActionStatusRecord,
+    pub(crate) to: TaskActionStatusRecord,
+    pub(crate) temporary_cleaned: bool,
+}
+
 /// Recovers a recorded mixed operation using its one locked state document.
 ///
 /// No planned action is replayed here. File decisions use recorded target predicates and task
@@ -164,17 +174,26 @@ pub(crate) fn recover_active_mixed_operation(
         state_directory.as_path(),
         home_directory,
         approvals,
+        super::directory_copy::RecoveryCleanup::Legacy,
+        &mut |_| {},
         &mut |_, _, _| {},
+        &mut |_| {},
+        &mut |_| {},
     )
     .map(|(_, unresolved)| unresolved)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_locked_mixed_operation(
     locked: TaskLockedDocument,
     state_directory: &Path,
     home_directory: &Path,
     approvals: ApprovalSet,
+    cleanup: super::directory_copy::RecoveryCleanup<'_>,
+    report_recovery: &mut dyn FnMut(&MixedRecoveryReport),
     report_observation: &mut ObservationReporter<'_>,
+    report_cleanup_issue: &mut dyn FnMut(&crate::inspection::path_claims::ClaimIssue),
+    report_filesystem_issue: &mut dyn FnMut(&str),
 ) -> Result<(TaskLockedDocument, bool), TaskRecoveryError> {
     use crate::application::{apply::RecoveryDecision, task::TaskActionResult};
 
@@ -220,6 +239,19 @@ fn recover_locked_mixed_operation(
         process_outcome_for_test: None,
         locked,
     };
+    let collect_effects = matches!(cleanup, super::directory_copy::RecoveryCleanup::Guarded(_));
+    let before = if collect_effects {
+        backend
+            .locked()
+            .document()
+            .operation()
+            .expect("operation was checked")
+            .action_summaries()
+            .map_err(TaskRecoveryError::State)?
+    } else {
+        Vec::new()
+    };
+    let mut cleaned = BTreeSet::new();
     let schedule = backend
         .locked()
         .document()
@@ -227,32 +259,126 @@ fn recover_locked_mixed_operation(
         .expect("operation was checked")
         .schedule()
         .to_vec();
-    for id in schedule {
-        if let Some(action) = backend
-            .locked()
-            .document()
-            .operation()
-            .and_then(|operation| operation.task_action(&id))
-            .cloned()
-        {
-            match action.status {
-                TaskActionStatusRecord::Running => {
-                    let result = crate::application::task::recover_action(
-                        &recovery_state_path,
-                        &action,
-                        &mut backend,
-                    )
-                    .map_err(TaskRecoveryError::Execute)?;
-                    if result != TaskActionResult::Succeeded {
+    let result = (|| {
+        for id in schedule {
+            if let Some(action) = backend
+                .locked()
+                .document()
+                .operation()
+                .and_then(|operation| operation.task_action(&id))
+                .cloned()
+            {
+                match action.status {
+                    TaskActionStatusRecord::Running => {
+                        let result = crate::application::task::recover_action(
+                            &recovery_state_path,
+                            &action,
+                            &mut backend,
+                        )
+                        .map_err(TaskRecoveryError::Execute)?;
+                        if result != TaskActionResult::Succeeded {
+                            backend
+                                .abort_after(&action)
+                                .map_err(TaskRecoveryError::State)?;
+                        }
+                        for (source, observation) in observations.take() {
+                            report_observation(&action.resource_id, source, observation);
+                        }
+                    }
+                    TaskActionStatusRecord::Pending => {
+                        let initiator = mixed_abort_initiator(
+                            backend
+                                .locked()
+                                .document()
+                                .operation()
+                                .expect("operation was checked"),
+                        )
+                        .map_err(TaskRecoveryError::State)?;
                         backend
-                            .abort_after(&action)
+                            .locked_mut()
+                            .transition(|document| {
+                                let operation = document
+                                    .operation_mut()
+                                    .ok_or(TaskDocumentError::Invalid("no active operation"))?;
+                                if let Some(initiator) = initiator.as_deref() {
+                                    operation.skip_pending_after_action(initiator)
+                                } else {
+                                    operation.recover_pending_task(&id)
+                                }
+                            })
                             .map_err(TaskRecoveryError::State)?;
                     }
-                    for (source, observation) in observations.take() {
-                        report_observation(&action.resource_id, source, observation);
-                    }
+                    _ => {}
                 }
-                TaskActionStatusRecord::Pending => {
+                continue;
+            }
+            let tree = backend
+                .locked()
+                .document()
+                .operation()
+                .expect("operation was checked")
+                .directory_copy_action(&id)
+                .map_err(TaskRecoveryError::State)?;
+            if let Some(tree) = tree {
+                match tree.status() {
+                    ActionStatus::Pending => backend
+                        .locked_mut()
+                        .recover_unstarted_directory_copy(&id)
+                        .map_err(TaskRecoveryError::State)?,
+                    ActionStatus::Running | ActionStatus::Uncertain => {
+                        if tree.status() == ActionStatus::Uncertain
+                            && backend
+                                .locked()
+                                .document()
+                                .operation()
+                                .expect("operation was checked")
+                                .action_summaries()
+                                .map_err(TaskRecoveryError::State)?
+                                .iter()
+                                .any(|action| action.status == TaskActionStatusRecord::Pending)
+                        {
+                            skip_remaining(backend.locked_mut(), &id)
+                                .map_err(TaskRecoveryError::State)?;
+                        }
+                        let claims = match cleanup {
+                            super::directory_copy::RecoveryCleanup::Legacy => None,
+                            super::directory_copy::RecoveryCleanup::Guarded(claims) => claims,
+                        };
+                        let recovery = super::directory_copy::recover_tree(
+                            backend.locked_mut(),
+                            &id,
+                            home_directory,
+                            claims,
+                            || {
+                                cleaned.insert(id.clone());
+                            },
+                        )
+                        .map_err(|error| match error {
+                            super::directory_copy::TreeActionError::State(error) => {
+                                TaskRecoveryError::State(error)
+                            }
+                            error => TaskRecoveryError::DirectoryCopy(error.to_string()),
+                        })?;
+                        if let Some(issue) = recovery.issue.as_deref() {
+                            report_filesystem_issue(issue);
+                        }
+                    }
+                    ActionStatus::Succeeded | ActionStatus::Failed | ActionStatus::Skipped => {}
+                }
+                continue;
+            }
+            let action = backend
+                .locked()
+                .document()
+                .operation()
+                .expect("operation was checked")
+                .file_action(&id)
+                .map_err(TaskRecoveryError::State)?
+                .ok_or(TaskRecoveryError::State(TaskDocumentError::Invalid(
+                    "mixed schedule names an absent action",
+                )))?;
+            match action.status() {
+                ActionStatus::Pending => {
                     let initiator = mixed_abort_initiator(
                         backend
                             .locked()
@@ -264,92 +390,89 @@ fn recover_locked_mixed_operation(
                     backend
                         .locked_mut()
                         .transition(|document| {
-                            let operation = document
-                                .operation_mut()
-                                .ok_or(TaskDocumentError::Invalid("no active operation"))?;
                             if let Some(initiator) = initiator.as_deref() {
-                                operation.skip_pending_after_action(initiator)
+                                document
+                                    .operation_mut()
+                                    .ok_or(TaskDocumentError::Invalid("no active operation"))?
+                                    .skip_pending_after_action(initiator)
                             } else {
-                                operation.recover_pending_task(&id)
+                                document.mark_file_without_known(&id, ActionStatus::Failed)
                             }
                         })
                         .map_err(TaskRecoveryError::State)?;
                 }
-                _ => {}
-            }
-            continue;
-        }
-        let action = backend
-            .locked()
-            .document()
-            .operation()
-            .expect("operation was checked")
-            .file_action(&id)
-            .map_err(TaskRecoveryError::State)?
-            .ok_or(TaskRecoveryError::State(TaskDocumentError::Invalid(
-                "mixed schedule names an absent action",
-            )))?;
-        match action.status() {
-            ActionStatus::Pending => {
-                let initiator = mixed_abort_initiator(
-                    backend
-                        .locked()
-                        .document()
-                        .operation()
-                        .expect("operation was checked"),
-                )
-                .map_err(TaskRecoveryError::State)?;
-                backend
-                    .locked_mut()
-                    .transition(|document| {
-                        if let Some(initiator) = initiator.as_deref() {
-                            document
-                                .operation_mut()
-                                .ok_or(TaskDocumentError::Invalid("no active operation"))?
-                                .skip_pending_after_action(initiator)
-                        } else {
-                            document.mark_file_without_known(&id, ActionStatus::Failed)
-                        }
-                    })
-                    .map_err(TaskRecoveryError::State)?;
-            }
-            ActionStatus::Running | ActionStatus::Uncertain => {
-                let decision = mixed_file_recovery_decision(home_directory, &action);
-                match decision {
-                    RecoveryDecision::Succeeded => backend
-                        .locked_mut()
-                        .transition(|document| document.commit_file_success(&id))
-                        .map_err(TaskRecoveryError::State)?,
-                    RecoveryDecision::Failed | RecoveryDecision::Uncertain => {
-                        let status = if decision == RecoveryDecision::Failed {
-                            ActionStatus::Failed
-                        } else {
-                            ActionStatus::Uncertain
-                        };
-                        backend
+                ActionStatus::Running | ActionStatus::Uncertain => {
+                    let (decision, temporary_cleaned) = mixed_file_recovery_decision(
+                        home_directory,
+                        &action,
+                        cleanup,
+                        report_cleanup_issue,
+                        report_filesystem_issue,
+                    );
+                    if temporary_cleaned {
+                        cleaned.insert(id.clone());
+                    }
+                    match decision {
+                        RecoveryDecision::Succeeded => backend
                             .locked_mut()
-                            .transition(|document| {
-                                if action.status() != status {
-                                    document.mark_file_without_known(&id, status)?;
-                                }
-                                document
-                                    .operation_mut()
-                                    .ok_or(TaskDocumentError::Invalid("no active operation"))?
-                                    .skip_pending_after_action(&id)
-                            })
-                            .map_err(TaskRecoveryError::State)?;
+                            .transition(|document| document.commit_file_success(&id))
+                            .map_err(TaskRecoveryError::State)?,
+                        RecoveryDecision::Failed | RecoveryDecision::Uncertain => {
+                            let status = if decision == RecoveryDecision::Failed {
+                                ActionStatus::Failed
+                            } else {
+                                ActionStatus::Uncertain
+                            };
+                            backend
+                                .locked_mut()
+                                .transition(|document| {
+                                    if action.status() != status {
+                                        document.mark_file_without_known(&id, status)?;
+                                    }
+                                    document
+                                        .operation_mut()
+                                        .ok_or(TaskDocumentError::Invalid("no active operation"))?
+                                        .skip_pending_after_action(&id)
+                                })
+                                .map_err(TaskRecoveryError::State)?;
+                        }
                     }
                 }
+                ActionStatus::Succeeded | ActionStatus::Failed | ActionStatus::Skipped => {}
             }
-            ActionStatus::Succeeded | ActionStatus::Failed | ActionStatus::Skipped => {}
         }
-    }
-    let terminal = backend
+        Ok(())
+    })();
+    let operation = backend
         .locked()
         .document()
         .operation()
-        .expect("operation remains until recovery finishes")
-        .all_actions_terminal();
+        .expect("operation remains until recovery finishes");
+    if collect_effects {
+        let after = operation
+            .action_summaries()
+            .map_err(TaskRecoveryError::State)?;
+        let effects = before
+            .into_iter()
+            .zip(after)
+            .filter_map(|(from, to)| {
+                let temporary_cleaned = cleaned.contains(&from.id);
+                (from.status != to.status || temporary_cleaned).then_some(MixedRecoveryEffect {
+                    action_id: from.id,
+                    resource_id: from.resource_id,
+                    from: from.status,
+                    to: to.status,
+                    temporary_cleaned,
+                })
+            })
+            .collect();
+        report_recovery(&MixedRecoveryReport {
+            operation_id: operation.id().to_owned(),
+            effects,
+        });
+    }
+    result?;
+    let terminal = operation.all_actions_terminal();
     if terminal {
         backend.finish().map_err(TaskRecoveryError::State)?;
     }
@@ -372,6 +495,11 @@ fn mixed_abort_initiator(
                 file.status(),
                 ActionStatus::Failed | ActionStatus::Uncertain
             )
+        }) || operation.directory_copy_action(id)?.is_some_and(|tree| {
+            matches!(
+                tree.status(),
+                ActionStatus::Failed | ActionStatus::Uncertain
+            )
         }) {
             return Ok(Some(id.clone()));
         }
@@ -379,10 +507,25 @@ fn mixed_abort_initiator(
     Ok(None)
 }
 
+fn skip_remaining(
+    locked: &mut TaskLockedDocument,
+    action_id: &str,
+) -> Result<(), TaskDocumentError> {
+    locked.transition(|document| {
+        document
+            .operation_mut()
+            .ok_or(TaskDocumentError::Invalid("mixed operation is absent"))?
+            .skip_pending_after_action(action_id)
+    })
+}
+
 fn mixed_file_recovery_decision(
     home_directory: &Path,
     action: &RecordedAction,
-) -> crate::application::apply::RecoveryDecision {
+    cleanup: super::directory_copy::RecoveryCleanup<'_>,
+    report_cleanup_issue: &mut dyn FnMut(&crate::inspection::path_claims::ClaimIssue),
+    report_issue: &mut dyn FnMut(&str),
+) -> (crate::application::apply::RecoveryDecision, bool) {
     use crate::application::apply::{RecoveryDecision, condition_holds, recovery_decision};
     use crate::domain::plan::TargetCondition;
     use crate::inspection::file_link::FileLinkInspector;
@@ -392,6 +535,7 @@ fn mixed_file_recovery_decision(
         .as_ref()
         .and_then(|inspector| recovery_decision(inspector, action).ok())
         .unwrap_or(RecoveryDecision::Uncertain);
+    let mut temporary_cleaned = false;
     if decision == RecoveryDecision::Uncertain
         && action.temporary_path().is_some()
         && action.temporary_staged().is_none_or(|staged| staged)
@@ -406,34 +550,74 @@ fn mixed_file_recovery_decision(
                 .unwrap_or(false)
         })
     {
-        let cleaned = if action.directory_link_facts().is_some() {
-            crate::executor::file_link::FileLinkExecutor::new(home_directory).is_ok_and(
-                |executor| {
-                    executor
-                        .cleanup_recorded_directory_link_temporary(action)
-                        .is_ok()
-                },
-            )
-        } else if action.replacement_facts().is_some() {
-            crate::executor::file_link::FileLinkExecutor::new(home_directory).is_ok_and(
-                |executor| {
-                    executor
-                        .cleanup_recorded_replacement_temporary(action)
-                        .is_ok()
-                },
-            )
-        } else {
-            crate::executor::file_copy::FileCopyExecutor::new(home_directory)
-                .is_ok_and(|executor| executor.cleanup_recorded_temporary(action).is_ok())
-        };
-        if cleaned {
-            decision = inspector
-                .as_ref()
-                .and_then(|inspector| recovery_decision(inspector, action).ok())
-                .unwrap_or(RecoveryDecision::Uncertain);
+        match cleanup.check(
+            action,
+            inspector.as_ref().expect("cleanup requires an inspector"),
+        ) {
+            Ok(true) => {}
+            Ok(false) => return (decision, false),
+            Err(issue) => {
+                report_cleanup_issue(&issue);
+                return (decision, false);
+            }
+        }
+        let guard = cleanup.mutation_guard(action);
+        let result =
+            if action.directory_link_facts().is_some() || action.replacement_facts().is_some() {
+                crate::executor::file_link::FileLinkExecutor::new(home_directory)
+                    .map_err(|error| error.to_string())
+                    .and_then(|executor| {
+                        let executor = if let Some(guard) = guard {
+                            executor.with_mutation_guard(guard)
+                        } else {
+                            executor
+                        };
+                        if action.directory_link_facts().is_some() {
+                            executor
+                                .cleanup_recorded_directory_link_temporary(action)
+                                .map_err(|error| error.to_string())
+                        } else {
+                            executor
+                                .cleanup_recorded_replacement_temporary(action)
+                                .map_err(|error| error.to_string())
+                        }
+                    })
+            } else {
+                crate::executor::file_copy::FileCopyExecutor::new(home_directory)
+                    .map_err(|error| error.to_string())
+                    .and_then(|executor| {
+                        let executor = if let Some(guard) = guard {
+                            executor.with_mutation_guard(guard)
+                        } else {
+                            executor
+                        };
+                        executor
+                            .cleanup_recorded_temporary(action)
+                            .map_err(|error| error.to_string())
+                    })
+            };
+        match result {
+            Ok(()) => {
+                temporary_cleaned = true;
+                decision = inspector
+                    .as_ref()
+                    .and_then(|inspector| recovery_decision(inspector, action).ok())
+                    .unwrap_or(RecoveryDecision::Uncertain)
+            }
+            Err(issue) => {
+                let temporary = action
+                    .temporary_path()
+                    .expect("recorded cleanup requires a temporary");
+                report_issue(&format!(
+                    "File effect {} at {}, temporary {}: {issue}",
+                    action.resource_id(),
+                    action.target_path().as_path().display(),
+                    temporary.as_path().display(),
+                ));
+            }
         }
     }
-    decision
+    (decision, temporary_cleaned)
 }
 
 /// Internal task-only entry used until manual resolution permits the normal CLI gate to open.
@@ -605,7 +789,11 @@ pub(crate) fn recover_and_plan_task_apply(
             state_directory.as_path(),
             request.context.home_directory().as_path(),
             approvals.clone(),
+            super::directory_copy::RecoveryCleanup::Legacy,
+            &mut |_| {},
             report_observation,
+            &mut |_| {},
+            &mut |_| {},
         )
         .map_err(TaskApplyPreparationError::Recovery)?;
         if unresolved {
@@ -627,6 +815,227 @@ pub(crate) fn recover_and_plan_task_apply(
     Ok((locked, prepared.resolved, plan))
 }
 
+/// Combined approvals and the fixed safety inventory are prepared from the same locked snapshot.
+pub(crate) struct PreparedCandidateTaskRecovery {
+    locked: TaskLockedDocument,
+    claims: Option<crate::domain::path_claims::ClaimContext>,
+    pub(crate) required: Vec<crate::application::queries::TaskObserveRequest>,
+}
+
+pub(crate) fn begin_candidate_task_apply(
+    request: &super::queries::DeclarationRequest,
+) -> Result<PreparedCandidateTaskRecovery, TaskApplyPreparationError> {
+    let locked = super::directory_copy::lock_candidate_apply(request, true)?;
+    prepare_candidate_mixed_recovery(request, locked, true)
+        .map_err(TaskApplyPreparationError::Query)
+}
+
+pub(super) fn prepare_candidate_mixed_recovery(
+    request: &super::queries::DeclarationRequest,
+    locked: TaskLockedDocument,
+    allow_tasks: bool,
+) -> Result<PreparedCandidateTaskRecovery, super::queries::QueryError> {
+    use super::queries::QueryError;
+    let state = locked.document();
+    let recorded = state
+        .operation()
+        .map(|operation| {
+            operation
+                .schedule()
+                .iter()
+                .filter_map(|id| operation.file_action(id).transpose())
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map_err(QueryError::TaskState)?
+        .unwrap_or_default();
+    let recorded_tree_actions = state
+        .operation()
+        .map(|operation| {
+            operation
+                .schedule()
+                .iter()
+                .filter_map(|id| operation.directory_copy_action(id).transpose())
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map_err(QueryError::TaskState)?
+        .unwrap_or_default();
+    let recorded_trees = recorded_tree_actions
+        .iter()
+        .map(|action| super::directory_copy::RecordedTreePaths {
+            action: action.action(),
+            temporary: action.temporary(),
+        })
+        .collect::<Vec<_>>();
+    if !allow_tasks
+        && state
+            .operation()
+            .is_some_and(|operation| operation.task_actions().next().is_some())
+    {
+        return Err(QueryError::TaskState(TaskDocumentError::Invalid(
+            "recorded task action requires Task-aware apply",
+        )));
+    }
+    if recorded.is_empty() && recorded_trees.is_empty() {
+        let required = if allow_tasks {
+            let resolved = super::directory_copy::resolve_fresh_candidate(request, true)?;
+            super::queries::task_apply_observe_requests(
+                request,
+                state,
+                resolved.existing.desired(),
+            )?
+        } else {
+            Vec::new()
+        };
+        return Ok(PreparedCandidateTaskRecovery {
+            locked,
+            claims: None,
+            required,
+        });
+    }
+    let known = state.file_known().map_err(QueryError::TaskState)?;
+    let known_trees = state
+        .directory_copy_known()
+        .map_err(QueryError::TaskState)?;
+    let prepared = super::directory_copy::prepare_recovery(
+        request,
+        super::directory_copy::RecoverySnapshot {
+            known: &known,
+            known_trees: &known_trees,
+            recorded: recorded.iter().collect(),
+            recorded_trees,
+        },
+        allow_tasks,
+    )?;
+    let required = if allow_tasks {
+        super::queries::task_apply_observe_requests(request, state, &prepared.tasks)?
+    } else {
+        Vec::new()
+    };
+    Ok(PreparedCandidateTaskRecovery {
+        locked,
+        claims: prepared.claims,
+        required,
+    })
+}
+
+pub(crate) fn recover_candidate_mixed_operation(
+    request: &super::queries::DeclarationRequest,
+    prepared: PreparedCandidateTaskRecovery,
+    approvals: &ApprovalSet,
+    report_recovery: &mut dyn FnMut(&MixedRecoveryReport),
+    report_observation: &mut ObservationReporter<'_>,
+    report_cleanup_issue: &mut dyn FnMut(&crate::inspection::path_claims::ClaimIssue),
+    report_filesystem_issue: &mut dyn FnMut(&str),
+) -> Result<TaskLockedDocument, TaskApplyPreparationError> {
+    let PreparedCandidateTaskRecovery {
+        locked,
+        claims,
+        required,
+    } = prepared;
+    if required
+        .iter()
+        .any(|entry| !approvals.is_allowed(&entry.approval))
+    {
+        return Err(TaskApplyPreparationError::Unapproved);
+    }
+    let Some(operation) = locked.document().operation() else {
+        return Ok(locked);
+    };
+    let id = operation.id().to_owned();
+    let (locked, unresolved) = recover_locked_mixed_operation(
+        locked,
+        request.context.state_directory().as_path(),
+        request.context.home_directory().as_path(),
+        approvals.clone(),
+        super::directory_copy::RecoveryCleanup::Guarded(claims.as_ref()),
+        report_recovery,
+        report_observation,
+        report_cleanup_issue,
+        report_filesystem_issue,
+    )
+    .map_err(TaskApplyPreparationError::Recovery)?;
+    if unresolved {
+        return Err(TaskApplyPreparationError::Unresolved(id));
+    }
+    Ok(locked)
+}
+
+/// Resolves all current Sources and refreshes approvals from the post-recovery state.
+pub(crate) fn plan_candidate_mixed_apply(
+    request: &super::queries::DeclarationRequest,
+    locked: &TaskLockedDocument,
+    approvals: &ApprovalSet,
+    report_observation: &mut ObservationReporter<'_>,
+) -> Result<
+    (
+        crate::resolver::directory_copy::DirectoryCopyCandidate,
+        super::directory_copy::CandidatePlan,
+    ),
+    TaskApplyPreparationError,
+> {
+    use super::{directory_copy, queries};
+    use TaskApplyPreparationError::Query;
+    let state = locked.document();
+    if let Some(operation) = state.operation() {
+        return Err(TaskApplyPreparationError::Unresolved(
+            operation.id().to_owned(),
+        ));
+    }
+    let known_trees = state
+        .directory_copy_known()
+        .map_err(|error| Query(queries::QueryError::TaskState(error)))?;
+    let mut candidate = directory_copy::resolve_fresh_candidate(request, true).map_err(Query)?;
+    candidate.existing.extend_task_artifact_exclusions(
+        known_trees
+            .iter()
+            .map(|tree| tree.definition.target_path.clone()),
+    );
+    let context = &request.context;
+    let known = state
+        .file_known()
+        .map_err(|error| Query(queries::QueryError::TaskState(error)))?;
+    let known_tasks = queries::planner_known_tasks(state, context.state_directory().as_path())
+        .map_err(|error| Query(queries::QueryError::TaskState(error)))?;
+    let plan =
+        directory_copy::plan_candidate(&candidate, &known, &known_trees, &known_tasks, || {
+            let desired = candidate.existing.desired();
+            let required =
+                queries::task_apply_observe_requests(request, state, desired).map_err(Query)?;
+            if required
+                .iter()
+                .any(|entry| !approvals.is_allowed(&entry.approval))
+            {
+                return Err(TaskApplyPreparationError::Unapproved);
+            }
+            let (actual, directory_actual) = directory_copy::observe_existing_files(
+                desired,
+                &known,
+                context.home_directory().as_path(),
+            )
+            .map_err(Query)?;
+            let task_actual = queries::observe_task_actual(
+                desired,
+                state,
+                &candidate.existing,
+                context.environment_config_path().as_path(),
+                context.state_directory().as_path(),
+                approvals,
+                report_observation,
+            )
+            .map_err(Query)?;
+            Ok((actual, directory_actual, task_actual))
+        })?;
+    Ok((candidate, plan))
+}
+
+impl From<crate::resolver::ResolverError> for TaskApplyPreparationError {
+    fn from(error: crate::resolver::ResolverError) -> Self {
+        Self::Query(super::queries::QueryError::Resolution(error))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum MixedApplyError {
     Blocked,
@@ -634,6 +1043,7 @@ pub(crate) enum MixedApplyError {
     Build(TaskBuildError),
     Preflight(String),
     Execution(String),
+    OperationCreation(TaskDocumentError),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -681,6 +1091,67 @@ pub(crate) fn execute_locked_mixed_plan(
     approvals: ApprovalSet,
     confirm: impl FnOnce() -> bool,
     report_observation: &mut ObservationReporter<'_>,
+    report_process: impl FnMut(&str, &crate::executor::task::TaskRunOutcome),
+) -> Result<MixedApplyOutcome, MixedApplyError> {
+    execute_mixed_plan_with_generation(
+        context,
+        locked,
+        resolved,
+        plan,
+        None,
+        approvals,
+        confirm,
+        report_observation,
+        report_process,
+    )
+}
+
+struct CandidateExecution<'a> {
+    candidate: &'a crate::resolver::directory_copy::DirectoryCopyCandidate,
+    plan: super::directory_copy::CandidatePlan,
+    report_issue: &'a mut dyn FnMut(&str),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_candidate_mixed_plan(
+    context: &crate::resolver::ResolverContext,
+    locked: TaskLockedDocument,
+    candidate: &crate::resolver::directory_copy::DirectoryCopyCandidate,
+    plan: super::directory_copy::CandidatePlan,
+    approvals: ApprovalSet,
+    confirm: impl FnOnce() -> bool,
+    report_observation: &mut ObservationReporter<'_>,
+    report_process: impl FnMut(&str, &crate::executor::task::TaskRunOutcome),
+    report_filesystem_issue: &mut dyn FnMut(&str),
+) -> Result<MixedApplyOutcome, MixedApplyError> {
+    let actions = plan.plan.clone();
+    execute_mixed_plan_with_generation(
+        context,
+        locked,
+        &candidate.existing,
+        &actions,
+        Some(CandidateExecution {
+            candidate,
+            plan,
+            report_issue: report_filesystem_issue,
+        }),
+        approvals,
+        confirm,
+        report_observation,
+        report_process,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_mixed_plan_with_generation(
+    context: &crate::resolver::ResolverContext,
+    locked: TaskLockedDocument,
+    resolved: &ResolvedApplyInput,
+    plan: &crate::domain::plan::Plan,
+    candidate: Option<CandidateExecution<'_>>,
+    approvals: ApprovalSet,
+    confirm: impl FnOnce() -> bool,
+    report_observation: &mut ObservationReporter<'_>,
     mut report_process: impl FnMut(&str, &crate::executor::task::TaskRunOutcome),
 ) -> Result<MixedApplyOutcome, MixedApplyError> {
     use crate::application::apply::{ExecutionClassification, classify_resource_execution_error};
@@ -689,23 +1160,34 @@ pub(crate) fn execute_locked_mixed_plan(
 
     let state_directory = context.state_directory().clone();
     let home_directory = context.home_directory().as_path();
-    let environment_config =
-        context
-            .environment_config_path()
-            .as_path()
-            .to_str()
-            .ok_or(MixedApplyError::Preflight(
-                "task environment configuration path is not UTF-8".into(),
-            ))?;
     if !plan.is_executable() {
         return Err(MixedApplyError::Blocked);
     }
+    let environment_config = match context.environment_config_path().as_path().to_str() {
+        Some(config) => config,
+        None if candidate.is_some()
+            && !plan
+                .resource_actions()
+                .iter()
+                .any(|action| matches!(action, PlannedResourceAction::Task(_))) =>
+        {
+            ""
+        }
+        None => {
+            return Err(MixedApplyError::Preflight(
+                "task environment configuration path is not UTF-8".into(),
+            ));
+        }
+    };
     let graph = plan.graph().cloned().ok_or(MixedApplyError::Preflight(
         "mixed plan lacks a durable graph".into(),
     ))?;
     let state_path = state_directory.as_path().to_path_buf();
-    let hash = crate::domain::hashes::desired_hash(resolved.desired())
-        .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+    let hash = match candidate.as_ref() {
+        Some(candidate) => candidate.candidate.desired_hash(),
+        None => crate::domain::hashes::desired_hash(resolved.desired()),
+    }
+    .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
     let operation_id = crate::state::repository::new_operation_id()
         .as_str()
         .to_owned();
@@ -748,36 +1230,80 @@ pub(crate) fn execute_locked_mixed_plan(
             "active operation blocks a new mixed plan",
         )));
     }
-    let required = crate::application::queries::required_task_observes(
-        Some(resolved.desired()),
-        backend.locked().document(),
-        environment_config,
-    )
-    .map_err(|error| {
-        MixedApplyError::Preflight(format!("invalid task approval request: {error:?}"))
-    })?;
-    if required
-        .iter()
-        .any(|request| !approvals.is_allowed(&request.approval))
-    {
-        return Err(MixedApplyError::Preflight(
-            "mixed plan observations are unapproved".into(),
-        ));
-    }
-    let current_plan = crate::application::queries::plan_task_with_state(
-        resolved,
-        backend.locked().document(),
-        context,
-        &approvals,
-        &mut **reporter.borrow_mut(),
-    )
-    .map_err(|error| {
-        MixedApplyError::Preflight(format!("locked mixed replan failed: {error:?}"))
-    })?;
-    if &current_plan != plan {
-        return Err(MixedApplyError::Preflight(
-            "mixed plan changed after acquiring state lock".into(),
-        ));
+    let preflight_candidate_trees =
+        |candidate: &CandidateExecution<'_>| -> Result<(), MixedApplyError> {
+            for action in plan.resource_actions() {
+                if let PlannedResourceAction::DirectoryCopy(tree) = action {
+                    super::directory_copy::preflight_tree(
+                        &candidate.plan.claims,
+                        tree,
+                        candidate.candidate.store_roots.get(action.resource_id()),
+                    )
+                    .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+                }
+            }
+            Ok(())
+        };
+    if let Some(candidate) = candidate.as_ref() {
+        preflight_candidate_trees(candidate)?;
+        if resolved
+            .desired()
+            .variants()
+            .iter()
+            .any(|resource| matches!(resource, crate::domain::desired::ResolvedResource::Task(_)))
+            || backend.locked().document().contains_task_history()
+        {
+            let request = super::queries::DeclarationRequest {
+                context: context.clone(),
+                root: Some(resolved.desired().root_profile().as_str().to_owned()),
+            };
+            let (_, current) = plan_candidate_mixed_apply(
+                &request,
+                backend.locked(),
+                &approvals,
+                &mut **reporter.borrow_mut(),
+            )
+            .map_err(|error| {
+                MixedApplyError::Preflight(format!("locked mixed replan failed: {error:?}"))
+            })?;
+            if &current.plan != plan {
+                return Err(MixedApplyError::Preflight(
+                    "mixed plan changed after acquiring state lock".into(),
+                ));
+            }
+        }
+    } else {
+        let required = crate::application::queries::required_task_observes(
+            Some(resolved.desired()),
+            backend.locked().document(),
+            environment_config,
+        )
+        .map_err(|error| {
+            MixedApplyError::Preflight(format!("invalid task approval request: {error:?}"))
+        })?;
+        if required
+            .iter()
+            .any(|request| !approvals.is_allowed(&request.approval))
+        {
+            return Err(MixedApplyError::Preflight(
+                "mixed plan observations are unapproved".into(),
+            ));
+        }
+        let current_plan = crate::application::queries::plan_task_with_state(
+            resolved,
+            backend.locked().document(),
+            context,
+            &approvals,
+            &mut **reporter.borrow_mut(),
+        )
+        .map_err(|error| {
+            MixedApplyError::Preflight(format!("locked mixed replan failed: {error:?}"))
+        })?;
+        if &current_plan != plan {
+            return Err(MixedApplyError::Preflight(
+                "mixed plan changed after acquiring state lock".into(),
+            ));
+        }
     }
     let link_executor = crate::executor::file_link::FileLinkExecutor::new(home_directory)
         .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
@@ -864,9 +1390,10 @@ pub(crate) fn execute_locked_mixed_plan(
                 .map_err(MixedApplyError::Build)?;
                 task_records.insert(action_id.clone(), record);
             }
-            _ => {
+            _ if candidate.is_none() => {
                 file_actions.push((action_id.clone(), (*action).clone()));
             }
+            _ => {}
         }
     }
     let task_order = graph
@@ -881,8 +1408,16 @@ pub(crate) fn execute_locked_mixed_plan(
             &mut |id, source, result| (reporter.borrow_mut())(id, source, result),
         )
         .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+    if let Some(candidate) = candidate.as_ref()
+        && !task_order.is_empty()
+    {
+        preflight_candidate_trees(candidate)?;
+    }
     for action in plan.resource_actions() {
-        if !matches!(action, PlannedResourceAction::Task(_)) {
+        if !matches!(
+            action,
+            PlannedResourceAction::Task(_) | PlannedResourceAction::DirectoryCopy(_)
+        ) {
             crate::application::dispatch::preflight(
                 &link_executor,
                 &copy_executor,
@@ -893,16 +1428,46 @@ pub(crate) fn execute_locked_mixed_plan(
             .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
         }
     }
-    let files = backend
-        .locked_mut()
-        .build_file_records(&file_actions)
-        .map_err(MixedApplyError::State)?;
+    let legacy_files = if candidate.is_some() {
+        BTreeMap::new()
+    } else {
+        backend
+            .locked_mut()
+            .build_file_records(&file_actions)
+            .map_err(MixedApplyError::State)?
+    };
+    backend
+        .locked()
+        .preflight_writable()
+        .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
     if !confirm() {
         return Ok(MixedApplyOutcome::Declined);
     }
     if graph.schedule.is_empty() {
         return Ok(MixedApplyOutcome::Applied(Vec::new()));
     }
+    let candidate_sources = candidate
+        .as_ref()
+        .map(|execution| &execution.candidate.store_roots);
+    let mut filesystem_reporter = None;
+    let prepared_operation = if let Some(execution) = candidate {
+        let temporaries = super::directory_copy::reserve_tree_temporaries(plan)
+            .map_err(|error| MixedApplyError::Preflight(error.to_string()))?;
+        let operation = execution
+            .plan
+            .prepare_operation(
+                backend.operation_id.clone(),
+                backend.desired_hash.clone(),
+                &known,
+                task_records.clone(),
+                temporaries,
+            )
+            .map_err(|error| MixedApplyError::Preflight(format!("{error:?}")))?;
+        filesystem_reporter = Some(execution.report_issue);
+        Some(operation)
+    } else {
+        None
+    };
     for (action_id, record) in &task_records {
         let action = by_resource[record.resource_id.as_str()];
         if let PlannedResourceAction::Task(task) = action
@@ -923,9 +1488,18 @@ pub(crate) fn execute_locked_mixed_plan(
             }
         }
     }
-    backend
-        .begin_mixed(files, task_records)
-        .map_err(MixedApplyError::State)?;
+    let claims = if let Some((operation, claims)) = prepared_operation {
+        backend
+            .locked_mut()
+            .begin_directory_copy_operation(operation)
+            .map_err(MixedApplyError::OperationCreation)?;
+        Some(claims)
+    } else {
+        backend
+            .begin_mixed(legacy_files, task_records)
+            .map_err(MixedApplyError::State)?;
+        None
+    };
     let mut committed = Vec::new();
     for action_id in &graph.schedule {
         let node = graph
@@ -980,6 +1554,45 @@ pub(crate) fn execute_locked_mixed_plan(
                 }
                 TaskActionResult::Uncertain => return Ok(MixedApplyOutcome::Uncertain(committed)),
             }
+        } else if let PlannedResourceAction::DirectoryCopy(_) = action {
+            let claims =
+                claims
+                    .as_ref()
+                    .ok_or(MixedApplyError::State(TaskDocumentError::Invalid(
+                        "scheduled Directory Copy action lacks its mutation safety context",
+                    )))?;
+            if let Err(error) = super::directory_copy::execute_tree(
+                backend.locked_mut(),
+                action_id,
+                claims,
+                candidate_sources.and_then(|sources| sources.get(action.resource_id())),
+            ) {
+                if let super::directory_copy::TreeActionError::State(error) = error {
+                    return Err(MixedApplyError::State(error));
+                }
+                let issue = error.to_string();
+                let recorded = backend
+                    .locked()
+                    .document()
+                    .operation()
+                    .expect("mixed operation was begun")
+                    .directory_copy_action(action_id)
+                    .map_err(MixedApplyError::State)?
+                    .expect("scheduled Directory Copy action was recorded");
+                match recorded.status() {
+                    ActionStatus::Failed | ActionStatus::Uncertain => {
+                        if let Some(report) = filesystem_reporter.as_deref_mut() {
+                            report(&issue);
+                        }
+                        if recorded.status() == ActionStatus::Failed {
+                            backend.finish().map_err(MixedApplyError::State)?;
+                            return Ok(MixedApplyOutcome::Failed(committed));
+                        }
+                        return Ok(MixedApplyOutcome::Uncertain(committed));
+                    }
+                    _ => return Err(MixedApplyError::Execution(issue)),
+                }
+            }
         } else {
             backend
                 .locked_mut()
@@ -997,27 +1610,42 @@ pub(crate) fn execute_locked_mixed_plan(
                 .ok_or(MixedApplyError::State(TaskDocumentError::Invalid(
                     "scheduled file record is absent",
                 )))?;
-            let execution = crate::application::dispatch::execute(
-                &link_executor,
-                &copy_executor,
-                &directory_executor,
-                action,
-                &recorded,
-                resolved,
-                &mut |progress| {
-                    backend
-                        .locked_mut()
-                        .transition(|document| match progress {
-                            crate::executor::file_copy::CopyExecutionProgress::TemporaryStaged => {
-                                document.mark_file_temporary_staged(action_id)
-                            }
-                            crate::executor::file_copy::CopyExecutionProgress::PublicationAttempted => {
-                                document.mark_file_publication_attempted(action_id)
-                            }
-                        })
-                        .map_err(std::io::Error::other)
-                },
-            );
+            let mut progress = |progress| {
+                use crate::executor::file_copy::CopyExecutionProgress;
+                backend
+                    .locked_mut()
+                    .transition(|document| match progress {
+                        CopyExecutionProgress::TemporaryStaged => {
+                            document.mark_file_temporary_staged(action_id)
+                        }
+                        CopyExecutionProgress::PublicationAttempted => {
+                            document.mark_file_publication_attempted(action_id)
+                        }
+                    })
+                    .map_err(std::io::Error::other)
+            };
+            let execution = if let Some(claims) = &claims {
+                crate::application::dispatch::execute_guarded(
+                    &link_executor,
+                    &copy_executor,
+                    &directory_executor,
+                    action,
+                    &recorded,
+                    resolved,
+                    &mut progress,
+                    crate::executor::MutationGuard::for_action(claims, &recorded),
+                )
+            } else {
+                crate::application::dispatch::execute(
+                    &link_executor,
+                    &copy_executor,
+                    &directory_executor,
+                    action,
+                    &recorded,
+                    resolved,
+                    &mut progress,
+                )
+            };
             let classification = execution
                 .as_ref()
                 .map(|_| ExecutionClassification::Succeeded)
@@ -1045,6 +1673,19 @@ pub(crate) fn execute_locked_mixed_plan(
                                 .skip_pending_after_action(action_id)
                         })
                         .map_err(MixedApplyError::State)?;
+                    if let (Err(error), Some(report)) =
+                        (execution, filesystem_reporter.as_deref_mut())
+                    {
+                        let temporary = recorded
+                            .temporary_path()
+                            .map(|path| format!(", temporary {}", path.as_path().display()))
+                            .unwrap_or_default();
+                        report(&format!(
+                            "File effect {} at {}{temporary}: {error}",
+                            recorded.resource_id(),
+                            recorded.target_path().as_path().display(),
+                        ));
+                    }
                     if classification == ExecutionClassification::Failed {
                         backend.finish().map_err(MixedApplyError::State)?;
                         return Ok(MixedApplyOutcome::Failed(committed));
@@ -1744,7 +2385,7 @@ mod tests {
         )
         .unwrap();
             let profile = format!(
-                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: files, path: source }}, target: ~/.item }}\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', 'test -f marker'] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', '{}'] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: 8\nid: base\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: files, path: source }}, target: ~/.item }}\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', 'test -f marker'] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', '{}'] }} }}\n        working_directory: {}\n      persistent: true\n",
                 root.display(),
                 apply_command,
                 root.display()
@@ -2716,7 +3357,7 @@ mod tests {
             graph,
         );
         let wire = serde_json::json!({
-            "schema_version": 7, "resources": known, "active_operation": operation,
+            "schema_version": 8, "resources": known, "active_operation": operation,
             "manual_resolutions": [],
             "applied_lifecycle_topology": {
                 "current": [{"id": "stage/base/group", "members": ["base/a", "base/b", "base/c"], "origin": "stage", "after": []}],
@@ -3406,7 +4047,11 @@ mod tests {
                 &state_path,
                 root.path(),
                 approvals.clone(),
+                super::super::directory_copy::RecoveryCleanup::Legacy,
+                &mut |_| {},
                 &mut |_, _, _| panic!("publication failure must take precedence over diagnostics"),
+                &mut |_| {},
+                &mut |_| {},
             );
             assert!(matches!(
                 result,
@@ -3423,7 +4068,11 @@ mod tests {
             &state_path,
             root.path(),
             approvals,
+            super::super::directory_copy::RecoveryCleanup::Legacy,
+            &mut |_| {},
             &mut |id, _, observation| reported.push((id.to_owned(), observation.actual)),
+            &mut |_| {},
+            &mut |_| {},
         )
         .unwrap();
         assert!(!unresolved);
@@ -3750,6 +4399,704 @@ mod tests {
     }
 
     #[test]
+    fn mixed_apply_defers_file_sources_until_approved_recovery_closes() {
+        use crate::application::queries::{DeclarationRequest, QueryError};
+        use crate::domain::file_link::ResolvedFileLink;
+        use crate::domain::plan::PlannedAction;
+        use crate::inspection::task_approval::ApprovalChoice;
+        use crate::resolver::{ResolverContext, ResolverError};
+        use std::fs;
+        let workspace = Fixture::new();
+        let root = workspace.path();
+        let state = ResolvedPath::new(root.join("state")).unwrap();
+        let home = root.join("home");
+        let profiles = root.join("profiles");
+        let config = root.join("config.yaml");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&profiles).unwrap();
+        fs::write(&config,
+            "schema_version: 2\ndefault_profile: base\nprofile_discovery: { paths: [profiles] }\nstores: { main: { type: local, properties: { path: missing-store } } }\n").unwrap();
+        fs::write(profiles.join("base.yaml"), r#"
+schema_version: 8
+id: base
+resources:
+  copy:
+    type: file
+    properties: { kind: file, operation: copy, source: { store: main, path: missing }, target: ~/new-copy }
+  job:
+    type: task
+    properties:
+      persistent: true
+      observe:
+        working_directory: '~/'
+        run: { process: { executable: /bin/sh, arguments: ['-c', 'touch observe-marker; exit 1'] } }
+      apply:
+        working_directory: '~/'
+        run: { process: { executable: /bin/sh, arguments: ['-c', 'touch apply-marker'] } }
+"#).unwrap();
+        let file_id = FullyQualifiedResourceId::parse("base/prior-file").unwrap();
+        let file = RecordedAction::from_action(&PlannedAction::create_link(
+            ResolvedFileLink::new(
+                file_id.clone(),
+                ResolvedPath::new(root.join("old-source")).unwrap(),
+                ResolvedPath::new(home.join("old-target")).unwrap(),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        let graph = PlannedActionGraph {
+            actions: vec![GraphAction {
+                id: "prior".into(),
+                resource_id: file_id,
+                role: ActionRole::CurrentCreate,
+                topology_authority: TopologyAuthority::default(),
+                topology_delta: TopologyDelta::default(),
+            }],
+            schedule: vec!["prior".into()],
+            ..PlannedActionGraph::default()
+        };
+        let operation = TaskOperationDocument::new_mixed(
+            "prior-operation".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([("prior".into(), file)]),
+            BTreeMap::new(),
+            graph,
+        )
+        .unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| document.set_operation(operation))
+            .unwrap();
+        locked
+            .transition(|document| document.mark_file_running("prior"))
+            .unwrap();
+        drop(locked);
+
+        let request = DeclarationRequest {
+            context: ResolverContext::new(
+                home.clone(),
+                root.join("runtime/loadout.yaml"),
+                config,
+                state.as_path().to_path_buf(),
+            )
+            .unwrap(),
+            root: None,
+        };
+        let locked = TaskLockedDocument::open(state.clone()).unwrap();
+        let prepared = prepare_candidate_mixed_recovery(&request, locked, true).unwrap();
+        assert!(
+            prepared
+                .required
+                .iter()
+                .any(|entry| entry.approval.resource_id() == "base/job")
+        );
+        let mut approvals = ApprovalSet::new(&[]);
+        assert!(matches!(
+            recover_candidate_mixed_operation(
+                &request,
+                prepared,
+                &approvals,
+                &mut |_| {},
+                &mut |_, _, _| panic!("preparation launched observe"),
+                &mut |_| panic!("unapproved recovery ran"),
+                &mut |_| panic!("unapproved tree recovery ran"),
+            ),
+            Err(TaskApplyPreparationError::Unapproved)
+        ));
+        assert!(
+            TaskStateDocument::load(&state)
+                .unwrap()
+                .operation()
+                .is_some()
+        );
+
+        let locked = TaskLockedDocument::open(state.clone()).unwrap();
+        let prepared = prepare_candidate_mixed_recovery(&request, locked, true).unwrap();
+        let required = prepared
+            .required
+            .iter()
+            .map(|entry| entry.approval.clone())
+            .collect::<Vec<_>>();
+        approvals.grant(&required, ApprovalChoice::Once);
+        let locked = recover_candidate_mixed_operation(
+            &request,
+            prepared,
+            &approvals,
+            &mut |_| {},
+            &mut |_, _, _| panic!("no recorded task called for observe"),
+            &mut |_| panic!("missing recorded target requires no cleanup"),
+            &mut |_| panic!("no recorded tree called for recovery"),
+        )
+        .unwrap();
+        assert!(locked.document().operation().is_none());
+        assert!(matches!(
+            plan_candidate_mixed_apply(&request, &locked, &approvals, &mut |_, _, _| panic!(
+                "fresh observation ran without a valid file Source"
+            ),),
+            Err(TaskApplyPreparationError::Query(QueryError::Resolution(
+                ResolverError::StoreVerification { .. }
+            )))
+        ));
+        drop(locked);
+        assert!(
+            TaskStateDocument::load(&state)
+                .unwrap()
+                .operation()
+                .is_none()
+        );
+        assert!(!home.join("observe-marker").exists());
+        assert!(!home.join("apply-marker").exists());
+    }
+
+    #[test]
+    fn candidate_task_only_recovery_requires_current_file_sources_before_state_changes() {
+        use crate::application::queries::{DeclarationRequest, QueryError};
+        use crate::resolver::{ResolverContext, ResolverError};
+        use std::fs;
+
+        let workspace = Fixture::new();
+        let root = workspace.path();
+        let (mut action, graph, prior_marker) = fixture(root);
+        let state = ResolvedPath::new(root.join("state")).unwrap();
+        let manifest = manifest_for(state.as_path(), &action).unwrap();
+        action.mark_running().unwrap();
+        action.mark_launch_attempted().unwrap();
+        action
+            .record_verified_outcome(
+                TaskVerifiedOutcome {
+                    exit_code: 0,
+                    post_observation: TaskPostObservation::Satisfied,
+                    managed_data: BTreeMap::new(),
+                },
+                &manifest,
+            )
+            .unwrap();
+        let operation = TaskOperationDocument::new(
+            "task-only".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([(action.resource_id.clone(), action)]),
+            graph,
+        );
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked
+            .transition(|document| document.set_operation(operation))
+            .unwrap();
+        let snapshot = locked.document().snapshot_bytes().unwrap();
+
+        for dir in ["home", "profiles", "store"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let config = root.join("config.yaml");
+        fs::write(
+            &config,
+            r#"
+schema_version: 2
+default_profile: base
+profile_discovery: { paths: [profiles] }
+stores: { main: { type: local, properties: { path: store } } }
+"#,
+        )
+        .unwrap();
+        fs::write(root.join("profiles/base.yaml"), r#"
+schema_version: 8
+id: base
+resources:
+  current:
+    type: file
+    properties: { kind: file, operation: link, source: { store: main, path: missing }, target: ~/current }
+"#).unwrap();
+        let request = DeclarationRequest {
+            context: ResolverContext::new(
+                root.join("home"),
+                root.join("runtime/loadout.yaml"),
+                config,
+                state.as_path().to_path_buf(),
+            )
+            .unwrap(),
+            root: None,
+        };
+
+        let result = prepare_candidate_mixed_recovery(&request, locked, true);
+        assert!(matches!(result,
+            Err(QueryError::Resolution(ResolverError::SourceVerification { resource_id, .. }))
+                if resource_id.as_str() == "base/current"
+        ));
+        let stored = TaskStateDocument::load(&state).unwrap();
+        assert_eq!(stored.snapshot_bytes().unwrap(), snapshot);
+        assert!(stored.task_known("base/job").is_none());
+        assert!(!prior_marker.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn candidate_tree_task_request(root: &Path) -> super::super::queries::DeclarationRequest {
+        use std::fs;
+
+        for dir in ["home", "profiles", "store"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let config = root.join("config.yaml");
+        fs::write(
+            &config,
+            "schema_version: 2\ndefault_profile: base\nprofile_discovery: { paths: [profiles] }\nstores: { main: { type: local, properties: { path: store } } }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("profiles/base.yaml"),
+            r#"
+schema_version: 8
+id: base
+resources:
+  tree:
+    type: file
+    properties: { kind: directory, operation: copy, source: { store: main, path: tree }, target: ~/tree }
+  job:
+    type: task
+    depends_on: [tree]
+    properties:
+      persistent: true
+      observe:
+        working_directory: '~/'
+        run: { process: { executable: /bin/sh, arguments: ['-c', 'test -f marker'] } }
+      apply:
+        working_directory: '~/'
+        run: { process: { executable: /bin/sh, arguments: ['-c', 'test -f tree/item && touch marker'] } }
+"#,
+        )
+        .unwrap();
+        super::super::queries::DeclarationRequest {
+            context: crate::resolver::ResolverContext::new(
+                root.join("home"),
+                root.join("runtime/loadout.yaml"),
+                config,
+                root.join("state"),
+            )
+            .unwrap(),
+            root: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn candidate_tree_fixture_supported(
+        request: &super::super::queries::DeclarationRequest,
+    ) -> bool {
+        use crate::inspection::directory_copy::{TreeObservation, observe_target};
+
+        let home = request.context.home_directory();
+        let target = ResolvedPath::new(home.as_path().join("tree")).unwrap();
+        let canonical = ResolvedPath::new(home.as_path().canonicalize().unwrap()).unwrap();
+        match observe_target(home, &canonical, &target) {
+            TreeObservation::Missing => true,
+            TreeObservation::Unavailable { source, .. }
+                if source.kind() == std::io::ErrorKind::Unsupported =>
+            {
+                false
+            }
+            other => panic!("unexpected tree fixture observation: {other}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn candidate_mixed_apply_confirms_before_directory_copy_and_task_execution() {
+        use crate::inspection::task_approval::ApprovalChoice;
+        use std::fs;
+
+        let workspace = Fixture::new();
+        let root = workspace.path();
+        let request = candidate_tree_task_request(root);
+        if !candidate_tree_fixture_supported(&request) {
+            return;
+        }
+        fs::create_dir(root.join("store/tree")).unwrap();
+        fs::write(root.join("store/tree/item"), b"source bytes").unwrap();
+        for (confirmed, change_noop_source) in [(false, false), (true, false), (true, true)] {
+            let prepared = begin_candidate_task_apply(&request).unwrap();
+            let mut approvals = ApprovalSet::new(&[]);
+            let required = prepared
+                .required
+                .iter()
+                .map(|request| request.approval.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(required.len(), 1);
+            approvals.grant(&required, ApprovalChoice::Once);
+            let locked = recover_candidate_mixed_operation(
+                &request,
+                prepared,
+                &approvals,
+                &mut |_| {},
+                &mut |_, _, _| panic!("fixture has no prior operation"),
+                &mut |_| panic!("fixture has no file cleanup"),
+                &mut |_| panic!("fixture has no tree cleanup"),
+            )
+            .unwrap();
+            let (candidate, plan) =
+                plan_candidate_mixed_apply(&request, &locked, &approvals, &mut |_, _, _| {})
+                    .unwrap();
+            if change_noop_source {
+                assert!(plan.plan.graph().unwrap().schedule.is_empty());
+                fs::write(root.join("store/tree/item"), b"changed after planning").unwrap();
+            }
+            let outcome = execute_candidate_mixed_plan(
+                &request.context,
+                locked,
+                &candidate,
+                plan,
+                approvals,
+                || {
+                    assert!(!change_noop_source, "stale no-op should fail preflight");
+                    assert!(!root.join("home/tree").exists());
+                    assert!(!root.join("home/marker").exists());
+                    assert!(!root.join("state/state.json").exists());
+                    confirmed
+                },
+                &mut |_, _, _| {},
+                |_, _| {},
+                &mut |issue| panic!("{issue}"),
+            );
+            if change_noop_source {
+                assert!(
+                    matches!(outcome, Err(MixedApplyError::Preflight(ref message))
+                    if message.contains("whole-tree fingerprint changed"))
+                );
+                assert_eq!(
+                    fs::read(root.join("home/tree/item")).unwrap(),
+                    b"source bytes"
+                );
+                let state =
+                    TaskStateDocument::load_directory_copy(request.context.state_directory())
+                        .unwrap();
+                assert!(state.operation().is_none());
+                continue;
+            }
+            let outcome = outcome.unwrap();
+            if !confirmed {
+                assert_eq!(outcome, MixedApplyOutcome::Declined);
+                assert_eq!(fs::read_dir(root.join("home")).unwrap().count(), 0);
+                assert!(!root.join("state/state.json").exists());
+                continue;
+            }
+            assert_eq!(
+                outcome,
+                MixedApplyOutcome::Applied(vec!["base/tree".into(), "base/job".into()])
+            );
+            assert_eq!(
+                fs::read(root.join("home/tree/item")).unwrap(),
+                b"source bytes"
+            );
+            assert!(root.join("home/marker").is_file());
+            let state =
+                TaskStateDocument::load_directory_copy(request.context.state_directory()).unwrap();
+            assert!(state.operation().is_none());
+            assert!(state.task_known("base/job").is_some());
+            assert_eq!(
+                state.directory_copy_known().unwrap()[0].applied_tree,
+                candidate.directory_copies[0].source_tree
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn candidate_tree_recovery_blocks_fresh_planning_and_preserves_task_skip() {
+        use super::super::queries::QueryError;
+        use crate::domain::directory_copy::{
+            DirectoryCopyAction, DirectoryCopyDefinition, DirectoryCopyTemporary,
+            KnownDirectoryCopy, TreeEntry, TreeEntryKind, TreeManifest,
+        };
+        use crate::domain::hashes::directory_copy_definition_hash;
+        use crate::domain::plan::GraphDirectEdge;
+        use crate::inspection::task_approval::ApprovalChoice;
+        use crate::state::directory_copy::{
+            DirectoryCopyTransition as Progress, PersistedDirectoryCopyAction,
+        };
+        use std::fs;
+
+        let workspace = Fixture::new();
+        let root = workspace.path();
+        let request = candidate_tree_task_request(root);
+        if !candidate_tree_fixture_supported(&request) {
+            return;
+        }
+        let (task, mut graph, marker) = fixture(root);
+        let task_action_id = graph.schedule[0].clone();
+        let target = ResolvedPath::new(root.join("home/tree")).unwrap();
+        let definition = DirectoryCopyDefinition::new(
+            ResolvedPath::new(root.join("store/tree")).unwrap(),
+            target,
+        )
+        .unwrap();
+        let id = FullyQualifiedResourceId::parse("base/tree").unwrap();
+        let tree = KnownDirectoryCopy {
+            resource_id: id.clone(),
+            definition_hash: directory_copy_definition_hash(&definition).unwrap(),
+            definition,
+            applied_tree: TreeManifest::from_observed_entries(vec![TreeEntry {
+                path: vec![],
+                kind: TreeEntryKind::Directory,
+            }])
+            .unwrap(),
+        };
+        let temporary = DirectoryCopyTemporary {
+            path: ResolvedPath::new(root.join("home/.temporary")).unwrap(),
+            fingerprint: tree.applied_tree.fingerprint().clone(),
+        };
+        graph.actions.push(GraphAction {
+            id: "tree".into(),
+            resource_id: id,
+            role: ActionRole::CurrentCreate,
+            topology_authority: TopologyAuthority::default(),
+            topology_delta: TopologyDelta::default(),
+        });
+        graph.schedule.insert(0, "tree".into());
+        graph.direct_edges.push(GraphDirectEdge {
+            from: "tree".into(),
+            to: task_action_id.clone(),
+            origin: "depends_on",
+        });
+        let wire = PersistedDirectoryCopyAction::new(
+            &DirectoryCopyAction::Create {
+                old: None,
+                final_effect: tree,
+            },
+            Some(&temporary),
+        )
+        .unwrap();
+        let operation = TaskOperationDocument::new_directory_copy(
+            "directory-copy-recovery".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([("tree".into(), wire)]),
+            BTreeMap::from([(task_action_id.clone(), task)]),
+            BTreeMap::new(),
+            &graph,
+        )
+        .unwrap();
+        let state = request.context.state_directory();
+        let mut locked = TaskLockedDocument::open_directory_copy(state.clone()).unwrap();
+        locked.begin_directory_copy_operation(operation).unwrap();
+        for progress in [
+            Progress::Running,
+            Progress::Staged,
+            Progress::PublicationAttempted,
+            Progress::ArmGuard,
+        ] {
+            locked
+                .record_directory_copy_progress("tree", progress)
+                .unwrap();
+        }
+        fs::create_dir(root.join("home/tree")).unwrap();
+        drop(locked);
+
+        let mut approvals = ApprovalSet::new(&[]);
+        let prepared = begin_candidate_task_apply(&request).unwrap();
+        let required = prepared
+            .required
+            .iter()
+            .map(|entry| entry.approval.clone())
+            .collect::<Vec<_>>();
+        approvals.grant(&required, ApprovalChoice::Once);
+        let mut issues = Vec::new();
+        let result = recover_candidate_mixed_operation(
+            &request,
+            prepared,
+            &approvals,
+            &mut |_| {},
+            &mut |_, _, _| panic!("pending task observe launched during recovery"),
+            &mut |issue| panic!("{issue:?}"),
+            &mut |issue| issues.push(issue.to_owned()),
+        );
+        assert!(matches!(
+            result,
+            Err(TaskApplyPreparationError::Unresolved(ref id)) if id == "directory-copy-recovery"
+        ));
+        let stored = TaskStateDocument::load_directory_copy(state).unwrap();
+        let operation = stored.operation().unwrap();
+        assert_eq!(
+            operation
+                .directory_copy_action("tree")
+                .unwrap()
+                .unwrap()
+                .status(),
+            ActionStatus::Uncertain
+        );
+        assert_eq!(
+            operation.task_action(&task_action_id).unwrap().status,
+            TaskActionStatusRecord::Skipped
+        );
+        assert_eq!(
+            operation
+                .action_summaries()
+                .unwrap()
+                .into_iter()
+                .find(|action| action.id == task_action_id)
+                .unwrap()
+                .skip_reason,
+            Some(crate::state::task_document::TaskSkipReason::Dependency {
+                blocking_action_id: "tree".into(),
+            })
+        );
+        assert!(stored.directory_copy_known().unwrap().is_empty());
+        assert!(!marker.exists());
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("base/tree"));
+
+        fs::rename(root.join("home/tree"), root.join("preserved-tree")).unwrap();
+        let prepared = begin_candidate_task_apply(&request).unwrap();
+        let locked = recover_candidate_mixed_operation(
+            &request,
+            prepared,
+            &approvals,
+            &mut |_| {},
+            &mut |_, _, _| panic!("skipped task observe launched during recovery"),
+            &mut |issue| panic!("{issue:?}"),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(locked.document().operation().is_none());
+        assert!(!marker.exists());
+        assert!(root.join("preserved-tree").is_dir());
+        assert!(matches!(
+            plan_candidate_mixed_apply(&request, &locked, &approvals, &mut |_, _, _| panic!(
+                "current Source is missing"
+            )),
+            Err(TaskApplyPreparationError::Query(QueryError::Resolution(_)))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn candidate_mixed_recovery_guards_legacy_temporary_with_current_tree_claim() {
+        use crate::domain::file_link::ResolvedFileLink;
+        use crate::domain::plan::PlannedAction;
+        use crate::inspection::task_approval::ApprovalChoice;
+        use std::{fs, os::unix::fs::symlink};
+
+        let workspace = Fixture::new();
+        let root = workspace.path();
+        let request = candidate_tree_task_request(root);
+        let state = request.context.state_directory();
+        let id = FullyQualifiedResourceId::parse("base/legacy").unwrap();
+        let old_source = ResolvedPath::new(root.join("store/old")).unwrap();
+        let new_source = ResolvedPath::new(root.join("store/new")).unwrap();
+        let target = ResolvedPath::new(root.join("home/legacy")).unwrap();
+        let temporary = ResolvedPath::new(root.join("home/tree")).unwrap();
+        fs::write(old_source.as_path(), b"old").unwrap();
+        let old = ResolvedFileLink::new(id.clone(), old_source.clone(), target.clone()).unwrap();
+        let replacement =
+            ResolvedFileLink::new(id.clone(), new_source.clone(), target.clone()).unwrap();
+        let operation = |name: &str, role, record| {
+            TaskOperationDocument::new_directory_copy(
+                name.into(),
+                format!("sha256:{}", "0".repeat(64)),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::from([("legacy".into(), record)]),
+                &PlannedActionGraph {
+                    schedule: vec!["legacy".into()],
+                    actions: vec![GraphAction {
+                        id: "legacy".into(),
+                        resource_id: id.clone(),
+                        role,
+                        topology_authority: TopologyAuthority::default(),
+                        topology_delta: TopologyDelta::default(),
+                    }],
+                    ..PlannedActionGraph::default()
+                },
+            )
+            .unwrap()
+        };
+        let mut locked = TaskLockedDocument::open_directory_copy(state.clone()).unwrap();
+        let create = RecordedAction::from_action(&PlannedAction::create_link(old)).unwrap();
+        locked
+            .begin_directory_copy_operation(operation("create", ActionRole::CurrentCreate, create))
+            .unwrap();
+        locked
+            .transition(|document| document.mark_file_running("legacy"))
+            .unwrap();
+        symlink(old_source.as_path(), target.as_path()).unwrap();
+        locked
+            .transition(|document| document.commit_file_success("legacy"))
+            .unwrap();
+        locked
+            .transition(|document| document.close_operation())
+            .unwrap();
+
+        let known = locked.document().file_known().unwrap();
+        let replace = RecordedAction::replace_link(
+            &PlannedAction::replace_link(replacement, known.get(&id).unwrap().clone()).unwrap(),
+            temporary.clone(),
+        )
+        .unwrap();
+        locked
+            .begin_directory_copy_operation(operation(
+                "replace",
+                ActionRole::CurrentChange,
+                replace,
+            ))
+            .unwrap();
+        locked
+            .transition(|document| document.mark_file_running("legacy"))
+            .unwrap();
+        symlink(new_source.as_path(), temporary.as_path()).unwrap();
+        drop(locked);
+
+        let mut approvals = ApprovalSet::new(&[]);
+        let prepared = begin_candidate_task_apply(&request).unwrap();
+        let required = prepared
+            .required
+            .iter()
+            .map(|entry| entry.approval.clone())
+            .collect::<Vec<_>>();
+        approvals.grant(&required, ApprovalChoice::Once);
+        let mut conflicts = Vec::new();
+        let result = recover_candidate_mixed_operation(
+            &request,
+            prepared,
+            &approvals,
+            &mut |_| {},
+            &mut |_, _, _| panic!("recovery launched a current Task observe"),
+            &mut |issue| conflicts.push(issue.file.path.clone()),
+            &mut |issue| panic!("{issue}"),
+        );
+        assert!(matches!(
+            result,
+            Err(TaskApplyPreparationError::Unresolved(_))
+        ));
+        assert_eq!(conflicts, vec![temporary.clone()]);
+        assert_eq!(
+            fs::read_link(temporary.as_path()).unwrap(),
+            new_source.as_path()
+        );
+        assert_eq!(
+            fs::read_link(target.as_path()).unwrap(),
+            old_source.as_path()
+        );
+
+        let profile = root.join("profiles/base.yaml");
+        let text = fs::read_to_string(&profile)
+            .unwrap()
+            .replace("target: ~/tree", "target: ~/other-tree");
+        fs::write(&profile, text).unwrap();
+        let prepared = begin_candidate_task_apply(&request).unwrap();
+        let locked = recover_candidate_mixed_operation(
+            &request,
+            prepared,
+            &approvals,
+            &mut |_| {},
+            &mut |_, _, _| panic!("recovery launched a current Task observe"),
+            &mut |issue| panic!("{issue:?}"),
+            &mut |issue| panic!("{issue}"),
+        )
+        .unwrap();
+        assert!(locked.document().operation().is_none());
+        assert!(fs::symlink_metadata(temporary.as_path()).is_err());
+        assert_eq!(
+            fs::read_link(target.as_path()).unwrap(),
+            old_source.as_path()
+        );
+        assert_eq!(locked.document().file_known().unwrap(), known);
+    }
+
+    #[test]
     fn task_apply_keeps_recovered_known_when_parameter_resolution_fails() {
         use crate::application::queries::{DeclarationRequest, QueryError};
         use crate::inspection::task_approval::ApprovalChoice;
@@ -3800,14 +5147,14 @@ mod tests {
         let root_profile = profiles.join("base.yaml");
         let profile = |value| {
             format!(
-                "schema_version: 7\nid: base\nincludes: [{{ id: tool, with: {{ value: {value} }} }}]\nresources: {{}}\n"
+                "schema_version: 8\nid: base\nincludes: [{{ id: tool, with: {{ value: {value} }} }}]\nresources: {{}}\n"
             )
         };
         fs::write(&root_profile, profile("valid")).unwrap();
         fs::write(
             profiles.join("tool.yaml"),
             "\
-schema_version: 7
+schema_version: 8
 id: tool
 parameters: { value: string }
 resources:
@@ -4659,7 +6006,7 @@ resources:
         state["active_operation"]["schedule"] = serde_json::json!(["a0", "base/job"]);
         std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
         let reopened = TaskLockedDocument::open(ResolvedPath::new(&state_path).unwrap()).unwrap();
-        assert_eq!(reopened.document().operation().unwrap().actions.len(), 2);
+        assert_eq!(reopened.document().operation().unwrap().schedule().len(), 2);
         drop(reopened);
         state["active_operation"]["actions"]["base/job"]["status"] = serde_json::json!("running");
         std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();

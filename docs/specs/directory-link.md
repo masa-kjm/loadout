@@ -26,8 +26,8 @@ properties:
 ```
 
 All shown fields are REQUIRED and unknown fields are errors.
-The accepted `(kind, operation)` pairs are a closed set: `(file, link)`, `(file, copy)`, and `(directory, link)`.
-`(directory, copy)` is invalid.
+The [profile schema](profiles.md#current-profile-schema) lists the accepted `(kind, operation)` pairs.
+Schema 7 rejects `(directory, copy)`. In schema 8 that pair selects [Directory Copy](directory-copy.md#declaration-and-resolution).
 
 `source.store` and `source.path` use the same syntax and local-store binding rules as [File Links](file-link.md#source-resolution).
 Every existing source-path component from the physical store root through the source parent MUST be a real directory and MUST NOT be a symbolic link, junction, or other reparse point.

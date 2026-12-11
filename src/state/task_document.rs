@@ -1,4 +1,4 @@
-//! Schema-7 state containing task effects, mixed operations, and resolution history.
+//! Managed state containing task effects, mixed operations, and resolution history.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -6,17 +6,25 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::domain::directory_copy::KnownDirectoryCopy;
 use crate::domain::hashes::DesiredHash;
 use crate::domain::ids::FullyQualifiedResourceId;
 use crate::domain::known::{
     AppliedBarrier, AppliedLifecycleTopology, KnownState, TopologyAuthority,
     TopologyBarrierReplacement, TopologyDelta,
 };
-use crate::domain::plan::{ActionKind, ActionRole, PlannedActionGraph, PlannedResourceAction};
+use crate::domain::path_claims::{FileClaim, FileClaimKind};
+use crate::domain::plan::{
+    ActionKind, ActionRole, GraphAction, PlannedActionGraph, PlannedResourceAction,
+};
 use crate::schema_generation::CURRENT_MANAGED_GENERATION;
 use crate::state::codec::{
     PersistedKnownResource, PersistedOperationGraph, PersistedRecordedAction, PersistedTopology,
     PersistedTopologyDelta, decode_schema_version, delta_to_persisted, persisted_to_delta,
+};
+use crate::state::directory_copy::{
+    DirectoryCopyTransition, PersistedDirectoryCopyAction, PersistedDirectoryCopyKnown,
+    RecordedDirectoryCopyAction,
 };
 use crate::state::operation::{
     ActionId, ActionStatus, OperationId, OperationRecord, RecordedAction, RecordedKnownStateUpdate,
@@ -28,12 +36,14 @@ use crate::state::task_record::{
     TaskActionKindRecord, TaskActionRecord, TaskActionStatusRecord, TaskArtifactManifestRecord,
     TaskKnownEffect, TaskKnownMember, TaskKnownOrigin,
 };
+use crate::strict_json::{self, Object};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 enum ResourceMember {
-    File(PersistedKnownResource),
-    Task(Box<TaskKnownMember>),
+    File(#[serde(deserialize_with = "strict_json::object")] PersistedKnownResource),
+    Task(#[serde(deserialize_with = "strict_json::object")] Box<TaskKnownMember>),
+    DirectoryCopy(PersistedDirectoryCopyKnown),
 }
 
 /// The internal reader accepts task facts only after their complete bundle is verified.
@@ -42,21 +52,37 @@ enum ResourceMember {
 pub(crate) struct TaskStateDocument {
     schema_version: u32,
     resources: BTreeMap<String, ResourceMember>,
+    #[serde(deserialize_with = "strict_json::object")]
     applied_lifecycle_topology: PersistedTopology,
-    #[serde(deserialize_with = "crate::strict_json::required_nullable")]
+    #[serde(deserialize_with = "strict_json::required_nullable_object")]
     active_operation: Option<TaskOperationDocument>,
+    #[serde(deserialize_with = "strict_json::objects")]
     manual_resolutions: Vec<ManualResolutionRecord>,
 }
 
-fn check_task_schema(bytes: &[u8]) -> Result<(), TaskDocumentError> {
+const LEGACY_TASK_STATE_SCHEMA: u32 = 7;
+pub(super) const DIRECTORY_COPY_STATE_SCHEMA: u32 = 8;
+
+fn check_task_schema(bytes: &[u8], expected_schema: u32) -> Result<(), TaskDocumentError> {
     let actual = decode_schema_version(bytes)
         .map_err(|error| TaskDocumentError::Decode(error.to_string()))?;
-    if actual != CURRENT_MANAGED_GENERATION {
+    if actual != expected_schema {
         return Err(TaskDocumentError::UnsupportedSchema { actual });
     }
     crate::strict_json::reject_duplicate_keys(bytes)
         .map_err(|error| TaskDocumentError::Decode(error.to_string()))?;
     Ok(())
+}
+
+fn operation_schema_version(state_schema: u32) -> Option<u32> {
+    (state_schema == DIRECTORY_COPY_STATE_SCHEMA).then_some(DIRECTORY_COPY_STATE_SCHEMA)
+}
+
+fn present_version<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u32::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -97,9 +123,9 @@ pub(crate) enum ResolutionObservation {
 #[serde(deny_unknown_fields)]
 struct ResolutionKnownDelta {
     resource_id: String,
-    #[serde(deserialize_with = "crate::strict_json::required_nullable")]
+    #[serde(deserialize_with = "strict_json::required_nullable_object")]
     before: Option<TaskKnownMember>,
-    #[serde(deserialize_with = "crate::strict_json::required_nullable")]
+    #[serde(deserialize_with = "strict_json::required_nullable_object")]
     after: Option<TaskKnownMember>,
 }
 
@@ -111,19 +137,39 @@ struct ManualResolutionRecord {
     action_id: String,
     resource_id: String,
     choice: ResolutionChoice,
+    #[serde(deserialize_with = "strict_json::object")]
     observation: ResolutionObservation,
     origin: ResolutionOrigin,
+    #[serde(deserialize_with = "strict_json::object")]
     known_delta: ResolutionKnownDelta,
+    #[serde(deserialize_with = "strict_json::object")]
     topology_delta: PersistedTopologyDelta,
+    #[serde(deserialize_with = "strict_json::object")]
     resolution_context: ResolutionContext,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ResolutionContext {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_version"
+    )]
+    operation_schema_version: Option<u32>,
+    #[serde(deserialize_with = "strict_json::object")]
     operation_before: TaskOperationDocument,
+    #[serde(deserialize_with = "strict_json::object")]
     operation_after: TaskOperationDocument,
+    #[serde(deserialize_with = "strict_json::object")]
     topology_before: PersistedTopology,
+}
+
+struct OperationKnown<'a> {
+    tasks: &'a BTreeMap<&'a str, &'a TaskKnownMember>,
+    files: &'a KnownState,
+    trees: BTreeSet<&'a str>,
+    ids: &'a BTreeSet<FullyQualifiedResourceId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -135,11 +181,19 @@ enum ResolutionOrigin {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskOperationDocument {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_version"
+    )]
+    schema_version: Option<u32>,
     id: String,
     desired_hash: String,
-    pub(crate) actions: BTreeMap<String, RecordedMember>,
+    actions: BTreeMap<String, RecordedMember>,
     schedule: Vec<String>,
+    #[serde(deserialize_with = "strict_json::object_values")]
     skip_reasons: BTreeMap<String, TaskSkipReason>,
+    #[serde(deserialize_with = "strict_json::object")]
     graph: PersistedOperationGraph,
 }
 
@@ -167,9 +221,10 @@ impl From<ActionStatus> for TaskActionStatusRecord {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
-pub(crate) enum RecordedMember {
-    File(Box<PersistedRecordedAction>),
-    Task(Box<TaskActionRecord>),
+enum RecordedMember {
+    File(#[serde(deserialize_with = "strict_json::object")] Box<PersistedRecordedAction>),
+    Task(#[serde(deserialize_with = "strict_json::object")] Box<TaskActionRecord>),
+    DirectoryCopy(Box<PersistedDirectoryCopyAction>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -180,13 +235,27 @@ pub(crate) enum TaskSkipReason {
 }
 
 impl RecordedMember {
-    pub(crate) fn terminal_file(&self) -> bool {
+    fn status(&self) -> Result<TaskActionStatusRecord, TaskDocumentError> {
+        match self {
+            Self::Task(action) => Ok(action.status),
+            Self::File(wire) => wire
+                .as_ref()
+                .clone()
+                .into_action()
+                .map(|action| action.status().into())
+                .map_err(|_| invalid("invalid recorded file action")),
+            Self::DirectoryCopy(wire) => Ok(wire.status().into()),
+        }
+    }
+
+    fn terminal_file(&self) -> bool {
         match self {
             Self::File(action) => action
                 .as_ref()
                 .clone()
                 .into_action()
                 .is_ok_and(|action| action.status().closes_operation()),
+            Self::DirectoryCopy(wire) => wire.status().closes_operation(),
             Self::Task(_) => false,
         }
     }
@@ -194,13 +263,13 @@ impl RecordedMember {
     pub(crate) fn task(&self) -> Option<&TaskActionRecord> {
         match self {
             Self::Task(action) => Some(action),
-            Self::File(_) => None,
+            Self::File(_) | Self::DirectoryCopy(_) => None,
         }
     }
     pub(crate) fn task_mut(&mut self) -> Option<&mut TaskActionRecord> {
         match self {
             Self::Task(action) => Some(action),
-            Self::File(_) => None,
+            Self::File(_) | Self::DirectoryCopy(_) => None,
         }
     }
 }
@@ -230,6 +299,32 @@ impl std::error::Error for TaskDocumentError {}
 
 fn invalid(message: &'static str) -> TaskDocumentError {
     TaskDocumentError::Invalid(message)
+}
+
+fn decode_directory_copy_action(
+    wire: &PersistedDirectoryCopyAction,
+) -> Result<RecordedDirectoryCopyAction, TaskDocumentError> {
+    wire.decode()
+        .map_err(|error| TaskDocumentError::Decode(error.to_string()))
+}
+
+fn encode_directory_copy_known(
+    known: &KnownDirectoryCopy,
+) -> Result<PersistedDirectoryCopyKnown, TaskDocumentError> {
+    PersistedDirectoryCopyKnown::from_known(known)
+        .map_err(|error| TaskDocumentError::Decode(error.to_string()))
+}
+
+fn validate_directory_copy_overlaps(claims: &BTreeSet<FileClaim>) -> Result<(), TaskDocumentError> {
+    for tree in claims.iter().filter(|claim| claim.kind.tree()) {
+        if claims
+            .iter()
+            .any(|other| other != tree && tree.overlaps(other))
+        {
+            return Err(invalid("persisted Directory Copy path claims overlap"));
+        }
+    }
+    Ok(())
 }
 
 fn apply_file_known_update(
@@ -266,10 +361,7 @@ fn apply_file_known_update(
     next.map_err(|_| invalid("file Known update differs from recorded premise"))
 }
 
-fn file_update_touches_task_known(
-    update: &RecordedKnownStateUpdate,
-    task_ids: &BTreeSet<&str>,
-) -> bool {
+fn file_update_touches_ids(update: &RecordedKnownStateUpdate, task_ids: &BTreeSet<&str>) -> bool {
     let contains = |id: &FullyQualifiedResourceId| task_ids.contains(id.as_str());
     match update {
         RecordedKnownStateUpdate::Upsert(value)
@@ -334,9 +426,14 @@ impl TaskStateDocument {
         references
     }
 
+    #[cfg(test)]
     fn empty() -> Self {
+        Self::empty_generation(CURRENT_MANAGED_GENERATION)
+    }
+
+    fn empty_generation(schema_version: u32) -> Self {
         Self {
-            schema_version: 7,
+            schema_version,
             resources: BTreeMap::new(),
             applied_lifecycle_topology: PersistedTopology::from_topology(
                 &AppliedLifecycleTopology::default(),
@@ -347,8 +444,30 @@ impl TaskStateDocument {
     }
 
     pub(crate) fn decode(bytes: &[u8], state_directory: &Path) -> Result<Self, TaskDocumentError> {
-        check_task_schema(bytes)?;
-        let document: Self = serde_json::from_slice(bytes)
+        Self::decode_generation(bytes, state_directory, CURRENT_MANAGED_GENERATION)
+    }
+
+    pub(crate) fn decode_directory_copy(
+        bytes: &[u8],
+        state_directory: &Path,
+    ) -> Result<Self, TaskDocumentError> {
+        Self::decode_generation(bytes, state_directory, DIRECTORY_COPY_STATE_SCHEMA)
+    }
+
+    pub(crate) fn decode_schema_seven(
+        bytes: &[u8],
+        state_directory: &Path,
+    ) -> Result<Self, TaskDocumentError> {
+        Self::decode_generation(bytes, state_directory, LEGACY_TASK_STATE_SCHEMA)
+    }
+
+    fn decode_generation(
+        bytes: &[u8],
+        state_directory: &Path,
+        expected_schema: u32,
+    ) -> Result<Self, TaskDocumentError> {
+        check_task_schema(bytes, expected_schema)?;
+        let Object(document): Object<Self> = serde_json::from_slice(bytes)
             .map_err(|error| TaskDocumentError::Decode(error.to_string()))?;
         document.validate(state_directory)?;
         Ok(document)
@@ -357,12 +476,25 @@ impl TaskStateDocument {
     pub(crate) fn load(
         state_directory: &crate::domain::paths::ResolvedPath,
     ) -> Result<Self, TaskDocumentError> {
+        Self::load_generation(state_directory, CURRENT_MANAGED_GENERATION)
+    }
+
+    pub(crate) fn load_directory_copy(
+        state_directory: &crate::domain::paths::ResolvedPath,
+    ) -> Result<Self, TaskDocumentError> {
+        Self::load_generation(state_directory, DIRECTORY_COPY_STATE_SCHEMA)
+    }
+
+    fn load_generation(
+        state_directory: &crate::domain::paths::ResolvedPath,
+        generation: u32,
+    ) -> Result<Self, TaskDocumentError> {
         let bytes = crate::state::repository::StateRepository::new(state_directory.clone())
             .read_task_source_unlocked()
             .map_err(|error| TaskDocumentError::Repository(error.to_string()))?;
         match bytes {
-            Some(bytes) => Self::decode(&bytes, state_directory.as_path()),
-            None => Ok(Self::empty()),
+            Some(bytes) => Self::decode_generation(&bytes, state_directory.as_path(), generation),
+            None => Ok(Self::empty_generation(generation)),
         }
     }
 
@@ -375,8 +507,8 @@ impl TaskStateDocument {
             .read_task_source_unlocked()
             .map_err(|error| TaskDocumentError::Repository(error.to_string()))?
             .ok_or_else(|| invalid("state has no active operation"))?;
-        check_task_schema(&bytes)?;
-        let document: Self = serde_json::from_slice(&bytes)
+        check_task_schema(&bytes, CURRENT_MANAGED_GENERATION)?;
+        let Object(document): Object<Self> = serde_json::from_slice(&bytes)
             .map_err(|error| TaskDocumentError::Decode(error.to_string()))?;
         document.validate_for_resolution(state_directory.as_path(), operation_id, action_id)?;
         Ok(document)
@@ -442,7 +574,7 @@ impl TaskStateDocument {
             .iter()
             .filter_map(|(id, member)| match member {
                 ResourceMember::Task(member) => Some((id.as_str(), member.as_ref())),
-                ResourceMember::File(_) => None,
+                ResourceMember::File(_) | ResourceMember::DirectoryCopy(_) => None,
             })
     }
 
@@ -452,7 +584,7 @@ impl TaskStateDocument {
             .iter()
             .filter_map(|(id, member)| match member {
                 ResourceMember::File(member) => Some((id, member)),
-                ResourceMember::Task(_) => None,
+                ResourceMember::Task(_) | ResourceMember::DirectoryCopy(_) => None,
             })
             .map(|(id, member)| {
                 member
@@ -464,6 +596,28 @@ impl TaskStateDocument {
         Ok(KnownState::new(resources)
             .map_err(|_| invalid("duplicate file Known target"))?
             .with_topology(self.topology()?))
+    }
+
+    pub(crate) fn directory_copy_known(
+        &self,
+    ) -> Result<Vec<KnownDirectoryCopy>, TaskDocumentError> {
+        self.resources
+            .iter()
+            .filter_map(|(id, member)| {
+                let ResourceMember::DirectoryCopy(wire) = member else {
+                    return None;
+                };
+                Some(
+                    FullyQualifiedResourceId::parse(id)
+                        .map_err(|_| invalid("invalid Directory Copy Known ID"))
+                        .and_then(|id| {
+                            wire.clone()
+                                .into_known(&id)
+                                .map_err(|error| TaskDocumentError::Decode(error.to_string()))
+                        }),
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn observation_unavailable_reason(
@@ -536,7 +690,10 @@ impl TaskStateDocument {
         FullyQualifiedResourceId::parse(id).map_err(|_| invalid("invalid task resource ID"))?;
         match member {
             Some(member) => {
-                if matches!(self.resources.get(id), Some(ResourceMember::File(_))) {
+                if matches!(
+                    self.resources.get(id),
+                    Some(ResourceMember::File(_) | ResourceMember::DirectoryCopy(_))
+                ) {
                     return Err(invalid("task identity collides with file Known"));
                 }
                 self.resources
@@ -558,6 +715,7 @@ impl TaskStateDocument {
         if self.active_operation.is_some() {
             return Err(invalid("active operation already exists"));
         }
+        operation.validate_version(operation_schema_version(self.schema_version))?;
         self.active_operation = Some(operation);
         Ok(())
     }
@@ -637,6 +795,126 @@ impl TaskStateDocument {
         self.change_file_action(action_id, RecordedAction::mark_running)
     }
 
+    fn transition_directory_copy(
+        &mut self,
+        action_id: &str,
+        transition: DirectoryCopyTransition,
+    ) -> Result<(), TaskDocumentError> {
+        let operation = self
+            .active_operation
+            .as_ref()
+            .ok_or_else(|| invalid("no active operation"))?;
+        let Some(RecordedMember::DirectoryCopy(wire)) = operation.actions.get(action_id) else {
+            return Err(invalid("Directory Copy action is absent"));
+        };
+        let action = decode_directory_copy_action(wire)?;
+        self.validate_directory_copy_known(&action)?;
+        let mut next_wire = wire.clone();
+        next_wire
+            .transition(transition)
+            .map_err(|error| TaskDocumentError::Decode(error.to_string()))?;
+        if next_wire.status() == ActionStatus::Succeeded {
+            let graph = operation.graph()?;
+            let node = graph
+                .actions
+                .iter()
+                .find(|node| node.id == action_id)
+                .ok_or_else(|| invalid("Directory Copy graph action is absent"))?;
+            let next_topology = self
+                .topology()?
+                .transition(&node.topology_authority, &node.topology_delta)
+                .map_err(|_| invalid("Directory Copy topology delta cannot commit"))?;
+            let id = action.resource_id().as_str();
+            if let Some(final_effect) = action.final_effect() {
+                self.resources.insert(
+                    id.to_owned(),
+                    ResourceMember::DirectoryCopy(encode_directory_copy_known(final_effect)?),
+                );
+            } else {
+                self.resources.remove(id);
+            }
+            self.applied_lifecycle_topology = PersistedTopology::from_topology(&next_topology);
+        }
+        self.active_operation
+            .as_mut()
+            .expect("operation checked")
+            .actions
+            .insert(
+                action_id.to_owned(),
+                RecordedMember::DirectoryCopy(next_wire),
+            );
+        Ok(())
+    }
+
+    fn validate_directory_copy_known(
+        &self,
+        action: &RecordedDirectoryCopyAction,
+    ) -> Result<(), TaskDocumentError> {
+        let expected = if action.status() == ActionStatus::Succeeded {
+            action.final_effect()
+        } else {
+            action.old()
+        };
+        let actual = self.resources.get(action.resource_id().as_str());
+        match (actual, expected) {
+            (None, None) => Ok(()),
+            (Some(ResourceMember::DirectoryCopy(wire)), Some(expected))
+                if wire
+                    .clone()
+                    .into_known(action.resource_id())
+                    .is_ok_and(|known| &known == expected) =>
+            {
+                Ok(())
+            }
+            _ => Err(invalid(
+                "Directory Copy action differs from its exact Known premise",
+            )),
+        }
+    }
+
+    fn validate_directory_copy_records(&self) -> Result<(), TaskDocumentError> {
+        let known = self.directory_copy_known()?;
+        if self.schema_version != DIRECTORY_COPY_STATE_SCHEMA && !known.is_empty() {
+            return Err(invalid("Directory Copy Known requires schema 8"));
+        }
+        let mut claims = BTreeSet::new();
+        if self.schema_version == DIRECTORY_COPY_STATE_SCHEMA {
+            for resource in self.file_known()?.resources() {
+                claims.insert(FileClaim {
+                    resource_id: resource.resource_id().clone(),
+                    path: resource.target_path().clone(),
+                    kind: FileClaimKind::Target,
+                });
+            }
+        }
+        for tree in known {
+            claims.insert(FileClaim {
+                resource_id: tree.resource_id,
+                path: tree.definition.target_path,
+                kind: FileClaimKind::Tree,
+            });
+        }
+        if let Some(operation) = &self.active_operation {
+            operation.validate_directory_copy_claims(claims, |action| {
+                self.validate_directory_copy_known(action)
+            })?;
+        } else {
+            validate_directory_copy_overlaps(&claims)?;
+        }
+        for audit in &self.manual_resolutions {
+            for snapshot in [
+                &audit.resolution_context.operation_before,
+                &audit.resolution_context.operation_after,
+            ] {
+                snapshot.validate_directory_copy_claims(BTreeSet::new(), |_| Ok(()))?;
+                if snapshot.schema_version() == Some(DIRECTORY_COPY_STATE_SCHEMA) {
+                    snapshot.validate_schedule(&snapshot.graph()?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn mark_file_temporary_staged(
         &mut self,
         action_id: &str,
@@ -690,17 +968,21 @@ impl TaskStateDocument {
         let update = action
             .mark_succeeded()
             .map_err(|_| invalid("file success is not verified"))?;
-        let task_ids = self
-            .task_known_entries()
-            .map(|(id, _)| id)
+        let other_effect_ids = self
+            .resources
+            .iter()
+            .filter(|(_, member)| !matches!(member, ResourceMember::File(_)))
+            .map(|(id, _)| id.as_str())
             .chain(
                 operation
                     .task_actions()
                     .map(|action| action.resource_id.as_str()),
             )
             .collect::<BTreeSet<_>>();
-        if file_update_touches_task_known(&update, &task_ids) {
-            return Err(invalid("file action cannot change a task Known identity"));
+        if file_update_touches_ids(&update, &other_effect_ids) {
+            return Err(invalid(
+                "file action cannot change another effect's Known identity",
+            ));
         }
         let known = self.file_known()?;
         let known = apply_file_known_update(known, update)?;
@@ -709,7 +991,7 @@ impl TaskStateDocument {
             .transition(&node.topology_authority, &node.topology_delta)
             .map_err(|_| invalid("file topology delta cannot commit"))?;
         self.resources
-            .retain(|_, member| matches!(member, ResourceMember::Task(_)));
+            .retain(|_, member| !matches!(member, ResourceMember::File(_)));
         for resource in known.resources() {
             if self.resources.contains_key(resource.resource_id().as_str()) {
                 return Err(invalid("file Known would overwrite task Known"));
@@ -869,6 +1151,7 @@ impl TaskStateDocument {
             .status = TaskActionStatusRecord::Resolved;
         operation_after.skip_pending_after_action(action_id)?;
         let resolution_context = ResolutionContext {
+            operation_schema_version: operation.schema_version,
             operation_before: operation.clone(),
             operation_after: operation_after.clone(),
             topology_before: self.applied_lifecycle_topology.clone(),
@@ -913,7 +1196,7 @@ impl TaskStateDocument {
             {
                 return Err(invalid("invalid historical resolution operation"));
             }
-            validate_task_graph(&graph)?;
+            validate_task_graph(&graph, before.schema_version())?;
             before.validate_skip_reasons(&graph)?;
             validate_mixed_predecessor_status(before, &graph)?;
             validate_committed_topology(
@@ -1001,6 +1284,16 @@ impl TaskStateDocument {
                         missing_old_observe,
                     )?;
                 } else {
+                    if let RecordedMember::DirectoryCopy(tree) = member {
+                        if tree.resource_id() != node.resource_id.as_str()
+                            || !crate::state::operation::role_matches(node.role, tree.kind())
+                        {
+                            return Err(invalid(
+                                "historical Directory Copy identity or role differs",
+                            ));
+                        }
+                        continue;
+                    }
                     let file = before
                         .file_action(&node.id)?
                         .ok_or_else(|| invalid("historical file action is absent"))?;
@@ -1011,7 +1304,11 @@ impl TaskStateDocument {
                     }
                 }
             }
-            let mut replay = Self::empty();
+            let mut replay = Self::empty_generation(
+                context
+                    .operation_schema_version
+                    .unwrap_or(LEGACY_TASK_STATE_SCHEMA),
+            );
             replay.active_operation = Some(before.clone());
             replay.applied_lifecycle_topology = context.topology_before.clone();
             replay.set_task_known(&audit.resource_id, audit.known_delta.before.clone())?;
@@ -1048,16 +1345,45 @@ impl TaskStateDocument {
         self.validate_inner(state_directory, None)
     }
 
+    fn validate_operation_generations(&self) -> Result<(), TaskDocumentError> {
+        let expected = operation_schema_version(self.schema_version);
+        let mut by_operation = BTreeMap::new();
+        if let Some(operation) = &self.active_operation {
+            operation.validate_version(expected)?;
+            by_operation.insert(operation.id.as_str(), expected);
+        }
+        for audit in &self.manual_resolutions {
+            let context = &audit.resolution_context;
+            let version = context.operation_schema_version;
+            if version.is_some() && version != expected {
+                return Err(invalid("unsupported audit operation schema version"));
+            }
+            context.operation_before.validate_version(version)?;
+            context.operation_after.validate_version(version)?;
+            if let Some(previous) = by_operation.insert(audit.operation_id.as_str(), version)
+                && previous != version
+            {
+                return Err(invalid("audit operation schema version changed"));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_inner(
         &self,
         state_directory: &Path,
         resolution_target: Option<(&str, &str)>,
     ) -> Result<(), TaskDocumentError> {
-        if self.schema_version != 7 {
+        if !matches!(
+            self.schema_version,
+            LEGACY_TASK_STATE_SCHEMA | DIRECTORY_COPY_STATE_SCHEMA
+        ) {
             return Err(TaskDocumentError::UnsupportedSchema {
                 actual: self.schema_version,
             });
         }
+        self.validate_operation_generations()?;
+        self.validate_directory_copy_records()?;
         let mut audit_ids = BTreeSet::new();
         let mut audit_actions = BTreeSet::new();
         for audit in &self.manual_resolutions {
@@ -1157,6 +1483,7 @@ impl TaskStateDocument {
                         .into_known(raw_id.clone())
                         .map_err(|_| invalid("invalid file Known member"))?,
                 ),
+                ResourceMember::DirectoryCopy(_) => {}
                 ResourceMember::Task(member) => {
                     let selected_missing =
                         resolution_target.is_some_and(|(operation_id, action_id)| {
@@ -1240,8 +1567,19 @@ impl TaskStateDocument {
         if let Some(operation) = &self.active_operation {
             operation.validate(
                 state_directory,
-                &task_known,
-                &file_known,
+                OperationKnown {
+                    tasks: &task_known,
+                    files: &file_known,
+                    trees: self
+                        .resources
+                        .iter()
+                        .filter_map(|(id, member)| {
+                            matches!(member, ResourceMember::DirectoryCopy(_))
+                                .then_some(id.as_str())
+                        })
+                        .collect(),
+                    ids: &known_ids,
+                },
                 &topology,
                 &self.manual_resolutions,
                 resolution_target,
@@ -1282,6 +1620,7 @@ pub(crate) struct TaskLockedDocument {
     session: crate::state::repository::MigrationLockedStateRepository,
     source: Option<Vec<u8>>,
     document: TaskStateDocument,
+    started_directory_copy_operation: Option<String>,
 }
 
 impl TaskLockedDocument {
@@ -1308,7 +1647,7 @@ impl TaskLockedDocument {
                 .known_state_update_after_success()
                 .map_err(|_| invalid("file action has invalid Known update"))?;
             if task_ids.contains(record.resource_id().as_str())
-                || file_update_touches_task_known(&update, &task_ids)
+                || file_update_touches_ids(&update, &task_ids)
             {
                 return Err(invalid(
                     "planned file action collides with task Known identity",
@@ -1393,16 +1732,19 @@ impl TaskLockedDocument {
                                 )
                             })?;
                             let document = match source {
-                                Some(source) => TaskStateDocument::decode(
+                                Some(source) => TaskStateDocument::decode_generation(
                                     &source,
                                     self.state_directory.as_path(),
+                                    self.document.schema_version,
                                 )
                                 .map_err(|error| {
                                     crate::state::task_artifact::TaskArtifactError::Invalid(
                                         error.to_string(),
                                     )
                                 })?,
-                                None => TaskStateDocument::empty(),
+                                None => TaskStateDocument::empty_generation(
+                                    self.document.schema_version,
+                                ),
                             };
                             Ok(!document.artifact_references().contains(&key))
                         },
@@ -1420,6 +1762,19 @@ impl TaskLockedDocument {
     pub(crate) fn open(
         state_directory: crate::domain::paths::ResolvedPath,
     ) -> Result<Self, TaskDocumentError> {
+        Self::open_generation(state_directory, CURRENT_MANAGED_GENERATION)
+    }
+
+    pub(crate) fn open_directory_copy(
+        state_directory: crate::domain::paths::ResolvedPath,
+    ) -> Result<Self, TaskDocumentError> {
+        Self::open_generation(state_directory, DIRECTORY_COPY_STATE_SCHEMA)
+    }
+
+    fn open_generation(
+        state_directory: crate::domain::paths::ResolvedPath,
+        expected_schema: u32,
+    ) -> Result<Self, TaskDocumentError> {
         let session = crate::state::repository::StateRepository::new(state_directory.clone())
             .acquire_exclusive_for_task()
             .map_err(|error| TaskDocumentError::Repository(error.to_string()))?;
@@ -1427,14 +1782,19 @@ impl TaskLockedDocument {
             .read_task_source()
             .map_err(|error| TaskDocumentError::Repository(error.to_string()))?;
         let document = match &source {
-            Some(bytes) => TaskStateDocument::decode(bytes, state_directory.as_path())?,
-            None => TaskStateDocument::empty(),
+            Some(bytes) => TaskStateDocument::decode_generation(
+                bytes,
+                state_directory.as_path(),
+                expected_schema,
+            )?,
+            None => TaskStateDocument::empty_generation(expected_schema),
         };
         Ok(Self {
             state_directory,
             session,
             source,
             document,
+            started_directory_copy_operation: None,
         })
     }
 
@@ -1450,8 +1810,8 @@ impl TaskLockedDocument {
             .read_task_source()
             .map_err(|error| TaskDocumentError::Repository(error.to_string()))?
             .ok_or_else(|| invalid("state has no active operation"))?;
-        check_task_schema(&source)?;
-        let document: TaskStateDocument = serde_json::from_slice(&source)
+        check_task_schema(&source, CURRENT_MANAGED_GENERATION)?;
+        let Object(document): Object<TaskStateDocument> = serde_json::from_slice(&source)
             .map_err(|error| TaskDocumentError::Decode(error.to_string()))?;
         document.validate_for_resolution(state_directory.as_path(), operation_id, action_id)?;
         Ok(Self {
@@ -1459,6 +1819,7 @@ impl TaskLockedDocument {
             session,
             source: Some(source),
             document,
+            started_directory_copy_operation: None,
         })
     }
 
@@ -1472,6 +1833,68 @@ impl TaskLockedDocument {
         &self.document
     }
 
+    pub(crate) fn begin_directory_copy_operation(
+        &mut self,
+        operation: TaskOperationDocument,
+    ) -> Result<(), TaskDocumentError> {
+        if operation.schema_version() != Some(DIRECTORY_COPY_STATE_SCHEMA) {
+            return Err(invalid("Directory Copy operation requires schema 8"));
+        }
+        operation.validate_pending_actions()?;
+        let id = operation.id().to_owned();
+        self.transition(|state| state.set_operation(operation))?;
+        self.started_directory_copy_operation = Some(id);
+        Ok(())
+    }
+
+    pub(crate) fn record_directory_copy_progress(
+        &mut self,
+        action_id: &str,
+        progress: DirectoryCopyTransition,
+    ) -> Result<(), TaskDocumentError> {
+        use DirectoryCopyTransition::*;
+        match progress {
+            RecoveredSucceeded | RecoveredFailed | Uncertain => {}
+            Skipped | AbandonUnstarted => {
+                return Err(invalid(
+                    "an unstarted action needs scheduled classification",
+                ));
+            }
+            _ => {
+                let active = self.document.operation().map(TaskOperationDocument::id);
+                if active.is_none() || active != self.started_directory_copy_operation.as_deref() {
+                    return Err(invalid(
+                        "Directory Copy execution requires an operation begun in this session",
+                    ));
+                }
+            }
+        }
+        self.transition(|state| {
+            state.transition_directory_copy(action_id, progress)?;
+            if matches!(progress, Failed | RecoveredFailed | Uncertain | BlockGuard) {
+                state
+                    .active_operation
+                    .as_mut()
+                    .expect("transition requires an active operation")
+                    .skip_pending_after_action(action_id)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn recover_unstarted_directory_copy(
+        &mut self,
+        action_id: &str,
+    ) -> Result<(), TaskDocumentError> {
+        self.transition(|state| {
+            let operation = state
+                .active_operation
+                .as_mut()
+                .ok_or_else(|| invalid("no active operation"))?;
+            operation.recover_pending_directory_copy(action_id)
+        })
+    }
+
     pub(crate) fn transition(
         &mut self,
         change: impl FnOnce(&mut TaskStateDocument) -> Result<(), TaskDocumentError>,
@@ -1479,18 +1902,23 @@ impl TaskLockedDocument {
         let mut candidate = self.document.clone();
         change(&mut candidate)?;
         let bytes = candidate.encode(self.state_directory.as_path())?;
+        let decode = |bytes: &[u8]| {
+            TaskStateDocument::decode_generation(
+                bytes,
+                self.state_directory.as_path(),
+                self.document.schema_version,
+            )
+        };
         let publication =
             self.session
                 .publish_task_candidate(self.source.as_deref(), &bytes, |reopened| {
-                    TaskStateDocument::decode(reopened, self.state_directory.as_path())
+                    decode(reopened)
                         .map(|_| ())
                         .map_err(|error| error.to_string())
                 });
         if let Err(error) = publication {
             if let Ok(source) = self.session.read_task_source() {
-                let decoded = source.as_ref().map(|source| {
-                    TaskStateDocument::decode(source, self.state_directory.as_path())
-                });
+                let decoded = source.as_ref().map(|source| decode(source));
                 if let Some(Ok(document)) = decoded {
                     self.source = source;
                     self.document = document;
@@ -1500,6 +1928,9 @@ impl TaskLockedDocument {
         }
         self.source = Some(bytes);
         self.document = candidate;
+        if self.document.operation().is_none() {
+            self.started_directory_copy_operation = None;
+        }
         Ok(())
     }
 
@@ -1533,9 +1964,13 @@ impl TaskLockedDocument {
         }
         self.session
             .publish_task_candidate(self.source.as_deref(), &bytes, |reopened| {
-                TaskStateDocument::decode(reopened, self.state_directory.as_path())
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
+                TaskStateDocument::decode_generation(
+                    reopened,
+                    self.state_directory.as_path(),
+                    self.document.schema_version,
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string())
             })
             .map_err(|error| TaskDocumentError::Repository(error.to_string()))?;
         self.source = Some(bytes);
@@ -1545,6 +1980,93 @@ impl TaskLockedDocument {
 }
 
 impl TaskOperationDocument {
+    fn validate_directory_copy_claims(
+        &self,
+        mut claims: BTreeSet<FileClaim>,
+        validate_known: impl Fn(&RecordedDirectoryCopyAction) -> Result<(), TaskDocumentError>,
+    ) -> Result<(), TaskDocumentError> {
+        let has_tree_action = self
+            .actions
+            .values()
+            .any(|member| matches!(member, RecordedMember::DirectoryCopy(_)));
+        if has_tree_action && self.schema_version() != Some(DIRECTORY_COPY_STATE_SCHEMA) {
+            return Err(invalid("Directory Copy action requires operation schema 8"));
+        }
+        if !has_tree_action && !claims.iter().any(|claim| claim.kind.tree()) {
+            return Ok(());
+        }
+        let mut duplicate_temporary = false;
+        for member in self.actions.values() {
+            match member {
+                RecordedMember::DirectoryCopy(wire) => {
+                    let action = decode_directory_copy_action(wire)?;
+                    validate_known(&action)?;
+                    claims.insert(FileClaim {
+                        resource_id: action.resource_id().clone(),
+                        path: action.target_path().clone(),
+                        kind: FileClaimKind::Tree,
+                    });
+                    if let Some(temporary) = action.temporary() {
+                        duplicate_temporary |= !claims.insert(FileClaim {
+                            resource_id: action.resource_id().clone(),
+                            path: temporary.path.clone(),
+                            kind: FileClaimKind::TreeTemporary,
+                        });
+                    }
+                }
+                RecordedMember::File(wire) => {
+                    let file = wire
+                        .as_ref()
+                        .clone()
+                        .into_action()
+                        .map_err(|_| invalid("invalid recorded file action"))?;
+                    for path in file.touched_target_paths() {
+                        claims.insert(FileClaim {
+                            resource_id: file.resource_id().clone(),
+                            path: path.clone(),
+                            kind: FileClaimKind::Target,
+                        });
+                    }
+                    if let Some(path) = file.temporary_path() {
+                        claims.insert(FileClaim {
+                            resource_id: file.resource_id().clone(),
+                            path: path.clone(),
+                            kind: FileClaimKind::Temporary,
+                        });
+                    }
+                }
+                RecordedMember::Task(_) => {}
+            }
+        }
+        if duplicate_temporary {
+            return Err(invalid("duplicate Directory Copy temporary claim"));
+        }
+        validate_directory_copy_overlaps(&claims)
+    }
+
+    pub(crate) fn directory_copy_action(
+        &self,
+        id: &str,
+    ) -> Result<Option<RecordedDirectoryCopyAction>, TaskDocumentError> {
+        match self.actions.get(id) {
+            Some(RecordedMember::DirectoryCopy(wire)) => {
+                decode_directory_copy_action(wire).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn schema_version(&self) -> Option<u32> {
+        self.schema_version
+    }
+
+    fn validate_version(&self, expected: Option<u32>) -> Result<(), TaskDocumentError> {
+        if self.schema_version != expected {
+            return Err(invalid("operation schema version differs from its context"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn action_summaries(
         &self,
     ) -> Result<Vec<TaskOperationActionSummary>, TaskDocumentError> {
@@ -1579,6 +2101,15 @@ impl TaskOperationDocument {
                             Some(action.target_path().clone()),
                         )
                     }
+                    RecordedMember::DirectoryCopy(wire) => {
+                        let action = decode_directory_copy_action(wire)?;
+                        (
+                            action.resource_id().as_str().to_owned(),
+                            action.kind(),
+                            action.status().into(),
+                            Some(action.target_path().clone()),
+                        )
+                    }
                 };
                 Ok(TaskOperationActionSummary {
                     id: id.clone(),
@@ -1596,6 +2127,7 @@ impl TaskOperationDocument {
         action_id: &str,
     ) -> Result<(), TaskDocumentError> {
         let graph = self.graph()?;
+        let operation_schema = self.schema_version();
         let initiator = self
             .schedule
             .iter()
@@ -1618,7 +2150,7 @@ impl TaskOperationDocument {
             action.status = TaskActionStatusRecord::Skipped;
             self.skip_reasons.insert(
                 action_id.to_owned(),
-                task_abort_reason(&graph, &initiator, action_id)?,
+                task_abort_reason(&graph, operation_schema, &initiator, action_id)?,
             );
         } else {
             action.status = TaskActionStatusRecord::Failed;
@@ -1626,20 +2158,57 @@ impl TaskOperationDocument {
         Ok(())
     }
 
+    fn recover_pending_directory_copy(&mut self, action_id: &str) -> Result<(), TaskDocumentError> {
+        let mut initiator = None;
+        for id in self
+            .schedule
+            .iter()
+            .take_while(|id| id.as_str() != action_id)
+        {
+            let status = self
+                .actions
+                .get(id)
+                .ok_or_else(|| invalid("scheduled action is absent"))?
+                .status()?;
+            if matches!(
+                status,
+                TaskActionStatusRecord::Failed
+                    | TaskActionStatusRecord::Uncertain
+                    | TaskActionStatusRecord::Resolved
+            ) {
+                initiator = Some(id.clone());
+                break;
+            }
+        }
+        let reason = initiator
+            .map(|id| task_abort_reason(&self.graph()?, self.schema_version(), &id, action_id))
+            .transpose()?;
+        let Some(RecordedMember::DirectoryCopy(action)) = self.actions.get_mut(action_id) else {
+            return Err(invalid("pending Directory Copy action is absent"));
+        };
+        let progress = if reason.is_some() {
+            DirectoryCopyTransition::Skipped
+        } else {
+            DirectoryCopyTransition::AbandonUnstarted
+        };
+        action
+            .transition(progress)
+            .map_err(|error| TaskDocumentError::Decode(error.to_string()))?;
+        if let Some(reason) = reason {
+            self.skip_reasons.insert(action_id.to_owned(), reason);
+        }
+        Ok(())
+    }
+
     pub(crate) fn all_actions_terminal(&self) -> bool {
-        self.actions.values().all(|member| match member {
-            RecordedMember::Task(action) => matches!(
-                action.status,
-                TaskActionStatusRecord::Succeeded
+        self.actions.values().all(|member| {
+            matches!(
+                member.status(),
+                Ok(TaskActionStatusRecord::Succeeded
                     | TaskActionStatusRecord::Failed
                     | TaskActionStatusRecord::Skipped
-                    | TaskActionStatusRecord::Resolved
-            ),
-            RecordedMember::File(action) => action
-                .as_ref()
-                .clone()
-                .into_action()
-                .is_ok_and(|action| action.status().closes_operation()),
+                    | TaskActionStatusRecord::Resolved)
+            )
         })
     }
 
@@ -1648,26 +2217,17 @@ impl TaskOperationDocument {
         action_id: &str,
     ) -> Result<(), TaskDocumentError> {
         let graph = self.graph()?;
+        let operation_schema = self.schema_version();
         let initiator = self
             .actions
             .get(action_id)
             .ok_or_else(|| invalid("abort initiator is absent"))?;
-        let aborting = match initiator {
-            RecordedMember::Task(action) => matches!(
-                action.status,
-                TaskActionStatusRecord::Failed
-                    | TaskActionStatusRecord::Uncertain
-                    | TaskActionStatusRecord::Resolved
-            ),
-            RecordedMember::File(wire) => matches!(
-                wire.as_ref()
-                    .clone()
-                    .into_action()
-                    .map_err(|_| invalid("invalid abort file action"))?
-                    .status(),
-                ActionStatus::Failed | ActionStatus::Uncertain
-            ),
-        };
+        let aborting = matches!(
+            initiator.status()?,
+            TaskActionStatusRecord::Failed
+                | TaskActionStatusRecord::Uncertain
+                | TaskActionStatusRecord::Resolved
+        );
         if !aborting {
             return Err(invalid(
                 "abort initiator has no failed, uncertain, or resolved result",
@@ -1686,8 +2246,10 @@ impl TaskOperationDocument {
                     if action.status == TaskActionStatusRecord::Pending =>
                 {
                     action.status = TaskActionStatusRecord::Skipped;
-                    self.skip_reasons
-                        .insert(id.clone(), task_abort_reason(&graph, action_id, id)?);
+                    self.skip_reasons.insert(
+                        id.clone(),
+                        task_abort_reason(&graph, operation_schema, action_id, id)?,
+                    );
                 }
                 RecordedMember::File(action) => {
                     let mut file = action
@@ -1700,9 +2262,22 @@ impl TaskOperationDocument {
                             .map_err(|_| invalid("pending file action cannot skip"))?;
                         **action = PersistedRecordedAction::from_action(&file)
                             .map_err(|_| invalid("cannot encode skipped file action"))?;
-                        self.skip_reasons
-                            .insert(id.clone(), task_abort_reason(&graph, action_id, id)?);
+                        self.skip_reasons.insert(
+                            id.clone(),
+                            task_abort_reason(&graph, operation_schema, action_id, id)?,
+                        );
                     }
+                }
+                RecordedMember::DirectoryCopy(action)
+                    if action.status() == ActionStatus::Pending =>
+                {
+                    action
+                        .transition(DirectoryCopyTransition::Skipped)
+                        .map_err(|error| TaskDocumentError::Decode(error.to_string()))?;
+                    self.skip_reasons.insert(
+                        id.clone(),
+                        task_abort_reason(&graph, operation_schema, action_id, id)?,
+                    );
                 }
                 _ => {}
             }
@@ -1725,6 +2300,12 @@ impl TaskOperationDocument {
 
     pub(crate) fn task_action(&self, id: &str) -> Option<&TaskActionRecord> {
         self.actions.get(id).and_then(RecordedMember::task)
+    }
+
+    pub(crate) fn terminal_file_action(&self, id: &str) -> bool {
+        self.actions
+            .get(id)
+            .is_some_and(RecordedMember::terminal_file)
     }
 
     pub(crate) fn file_action(
@@ -1768,6 +2349,7 @@ impl TaskOperationDocument {
     ) -> Self {
         let schedule = graph.schedule.clone();
         Self {
+            schema_version: operation_schema_version(CURRENT_MANAGED_GENERATION),
             id,
             desired_hash,
             actions: actions
@@ -1805,6 +2387,7 @@ impl TaskOperationDocument {
         }
         let schedule = graph.schedule.clone();
         Ok(Self {
+            schema_version: operation_schema_version(CURRENT_MANAGED_GENERATION),
             id,
             desired_hash,
             actions,
@@ -1814,6 +2397,45 @@ impl TaskOperationDocument {
         })
     }
 
+    /// Builds the candidate operation using the exact records prepared before preflight.
+    pub(crate) fn new_directory_copy(
+        id: String,
+        desired_hash: String,
+        tree_actions: BTreeMap<String, PersistedDirectoryCopyAction>,
+        task_actions: BTreeMap<String, TaskActionRecord>,
+        file_actions: BTreeMap<String, RecordedAction>,
+        graph: &PlannedActionGraph,
+    ) -> Result<Self, TaskDocumentError> {
+        let mut operation =
+            Self::new_mixed(id, desired_hash, file_actions, task_actions, graph.clone())?;
+        operation.schema_version = Some(DIRECTORY_COPY_STATE_SCHEMA);
+        for (id, action) in tree_actions {
+            if operation
+                .actions
+                .insert(id, RecordedMember::DirectoryCopy(Box::new(action)))
+                .is_some()
+            {
+                return Err(invalid(
+                    "Directory Copy operation must begin with unique pending actions",
+                ));
+            }
+        }
+        operation.validate_pending_actions()?;
+        operation.validate_schedule(graph)?;
+        Ok(operation)
+    }
+
+    fn validate_pending_actions(&self) -> Result<(), TaskDocumentError> {
+        for member in self.actions.values() {
+            if member.status()? != TaskActionStatusRecord::Pending {
+                return Err(invalid(
+                    "candidate operation must begin with pending actions",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn graph(&self) -> Result<PlannedActionGraph, TaskDocumentError> {
         self.graph
             .clone()
@@ -1821,29 +2443,20 @@ impl TaskOperationDocument {
             .map_err(|_| invalid("invalid task graph"))
     }
 
-    fn validate(
-        &self,
-        state_directory: &Path,
-        known: &BTreeMap<&str, &TaskKnownMember>,
-        file_known: &KnownState,
-        topology: &AppliedLifecycleTopology,
-        audits: &[ManualResolutionRecord],
-        resolution_target: Option<(&str, &str)>,
-    ) -> Result<(), TaskDocumentError> {
+    fn validate_schedule(&self, graph: &PlannedActionGraph) -> Result<(), TaskDocumentError> {
         if self.id.is_empty()
             || DesiredHash::parse(&self.desired_hash).is_err()
             || self.actions.is_empty()
         {
             return Err(invalid("invalid task operation header"));
         }
-        let graph = self.graph()?;
         if self.schedule != graph.schedule
             || self.schedule.len() != self.actions.len()
             || self.schedule.iter().collect::<BTreeSet<_>>().len() != self.actions.len()
             || self
                 .schedule
                 .iter()
-                .any(|id| !self.actions.contains_key(id))
+                .any(|id| id.is_empty() || !self.actions.contains_key(id))
             || graph.actions.len() != self.actions.len()
             || graph
                 .actions
@@ -1854,6 +2467,34 @@ impl TaskOperationDocument {
                 != self.actions.len()
         {
             return Err(invalid("invalid task operation schedule"));
+        }
+        Ok(())
+    }
+
+    fn validate(
+        &self,
+        state_directory: &Path,
+        known: OperationKnown<'_>,
+        topology: &AppliedLifecycleTopology,
+        audits: &[ManualResolutionRecord],
+        resolution_target: Option<(&str, &str)>,
+    ) -> Result<(), TaskDocumentError> {
+        let graph = self.graph()?;
+        self.validate_schedule(&graph)?;
+        if self.schema_version() == Some(DIRECTORY_COPY_STATE_SCHEMA) {
+            let scheduled = graph
+                .actions
+                .iter()
+                .map(|node| &node.resource_id)
+                .collect::<BTreeSet<_>>();
+            if graph
+                .actions
+                .iter()
+                .flat_map(|node| &node.topology_delta.add_current_direct)
+                .any(|edge| !scheduled.contains(&edge.from) && !known.ids.contains(&edge.from))
+            {
+                return Err(invalid("new topology references an absent predecessor"));
+            }
         }
         if audits
             .iter()
@@ -1868,11 +2509,28 @@ impl TaskOperationDocument {
                 "active operation audit action is absent or unresolved",
             ));
         }
-        validate_task_graph(&graph)?;
+        validate_task_graph(&graph, self.schema_version())?;
         validate_mixed_predecessor_status(self, &graph)?;
         validate_committed_topology(self, &graph, topology, audits)?;
         let mut seen_resources = BTreeSet::new();
         let mut file_actions: Vec<(ActionId, RecordedAction)> = Vec::new();
+        let non_file_ids = known
+            .tasks
+            .keys()
+            .copied()
+            .chain(known.trees.iter().copied())
+            .chain(
+                self.task_actions()
+                    .map(|action| action.resource_id.as_str()),
+            )
+            .chain(graph.actions.iter().filter_map(|node| {
+                matches!(
+                    self.actions.get(&node.id),
+                    Some(RecordedMember::DirectoryCopy(_))
+                )
+                .then_some(node.resource_id.as_str())
+            }))
+            .collect::<BTreeSet<_>>();
         for (id, member) in &self.actions {
             let node = graph
                 .actions
@@ -1881,27 +2539,34 @@ impl TaskOperationDocument {
                 .ok_or_else(|| invalid("graph action is absent"))?;
             let action = match member {
                 RecordedMember::Task(action) => action.as_ref(),
+                RecordedMember::DirectoryCopy(wire) => {
+                    if node.resource_id.as_str() != wire.resource_id()
+                        || !crate::state::operation::role_matches(node.role, wire.kind())
+                    {
+                        return Err(invalid(
+                            "Directory Copy graph action role or identity differs",
+                        ));
+                    }
+                    if !seen_resources.insert(node.resource_id.clone()) {
+                        return Err(invalid("mixed operation repeats a resource ID"));
+                    }
+                    continue;
+                }
                 RecordedMember::File(wire) => {
                     let file = wire
                         .as_ref()
                         .clone()
                         .into_action()
                         .map_err(|_| invalid("invalid file action in mixed operation"))?;
-                    let task_ids = known
-                        .keys()
-                        .copied()
-                        .chain(
-                            self.task_actions()
-                                .map(|action| action.resource_id.as_str()),
-                        )
-                        .collect::<BTreeSet<_>>();
                     let update = file
                         .known_state_update_after_success()
                         .map_err(|_| invalid("file action has invalid Known update"))?;
-                    if task_ids.contains(file.resource_id().as_str())
-                        || file_update_touches_task_known(&update, &task_ids)
+                    if non_file_ids.contains(file.resource_id().as_str())
+                        || file_update_touches_ids(&update, &non_file_ids)
                     {
-                        return Err(invalid("file action collides with task Known identity"));
+                        return Err(invalid(
+                            "file action collides with another effect's Known identity",
+                        ));
                     }
                     if node.resource_id != *file.resource_id()
                         || !crate::state::operation::role_matches(node.role, file.kind())
@@ -1938,6 +2603,11 @@ impl TaskOperationDocument {
             }
             let resource_id = FullyQualifiedResourceId::parse(&action.resource_id)
                 .map_err(|_| invalid("invalid task action resource ID"))?;
+            if known.trees.contains(resource_id.as_str()) {
+                return Err(invalid(
+                    "task action collides with Directory Copy Known identity",
+                ));
+            }
             if !seen_resources.insert(resource_id.clone()) {
                 return Err(invalid("mixed operation repeats a resource ID"));
             }
@@ -1980,7 +2650,7 @@ impl TaskOperationDocument {
                 audit_allows_missing || selected_allows_missing,
                 missing_old_observe,
             )?;
-            let current = known.get(action.resource_id.as_str()).copied();
+            let current = known.tasks.get(action.resource_id.as_str()).copied();
             match action.status {
                 TaskActionStatusRecord::Succeeded => match action.kind {
                     TaskActionKindRecord::Run => {
@@ -2063,10 +2733,10 @@ impl TaskOperationDocument {
                 file_actions,
             )
             .map_err(|_| invalid("invalid file action set in mixed operation"))?;
-            crate::state::repository::validate_succeeded_actions(file_known, &file_operation)
+            crate::state::repository::validate_succeeded_actions(known.files, &file_operation)
                 .map_err(|_| invalid("file success differs from Known in mixed operation"))?;
             crate::state::repository::validate_unfinished_stale_action_known_state(
-                file_known,
+                known.files,
                 &file_operation,
             )
             .map_err(|_| invalid("unfinished file action differs from Known"))?;
@@ -2076,17 +2746,7 @@ impl TaskOperationDocument {
 
     fn validate_skip_reasons(&self, graph: &PlannedActionGraph) -> Result<(), TaskDocumentError> {
         for (id, member) in &self.actions {
-            let skipped = match member {
-                RecordedMember::Task(action) => action.status == TaskActionStatusRecord::Skipped,
-                RecordedMember::File(wire) => {
-                    wire.as_ref()
-                        .clone()
-                        .into_action()
-                        .map_err(|_| invalid("invalid skipped file action"))?
-                        .status()
-                        == crate::state::operation::ActionStatus::Skipped
-                }
-            };
+            let skipped = member.status()? == TaskActionStatusRecord::Skipped;
             if skipped != self.skip_reasons.contains_key(id) {
                 return Err(invalid("task skip reason and status differ"));
             }
@@ -2124,8 +2784,20 @@ impl TaskOperationDocument {
                             ActionStatus::Failed | ActionStatus::Uncertain
                         ) || file.can_preserve_skip_after_recovery())
                 }
+                RecordedMember::DirectoryCopy(wire) => {
+                    super::operation::precedes_in_schedule(&self.schedule, initiator, id)
+                        && matches!(
+                            wire.status(),
+                            ActionStatus::Failed
+                                | ActionStatus::Uncertain
+                                | ActionStatus::Succeeded
+                        )
+                }
             };
-            if initiator == id || !aborted || *reason != task_abort_reason(graph, initiator, id)? {
+            if initiator == id
+                || !aborted
+                || *reason != task_abort_reason(graph, self.schema_version(), initiator, id)?
+            {
                 return Err(invalid("task skip cause is invalid"));
             }
         }
@@ -2225,16 +2897,14 @@ fn validate_committed_topology(
     current: &AppliedLifecycleTopology,
     audits: &[ManualResolutionRecord],
 ) -> Result<(), TaskDocumentError> {
-    let succeeded_before =
-        |operation: &TaskOperationDocument, id: &str| match operation.actions.get(id) {
-            Some(RecordedMember::Task(action)) => {
-                Ok(action.status == TaskActionStatusRecord::Succeeded)
-            }
-            Some(RecordedMember::File(_)) => Ok(operation
-                .file_action(id)?
-                .is_some_and(|action| action.status() == ActionStatus::Succeeded)),
-            None => Err(invalid("scheduled action is absent")),
-        };
+    let succeeded_before = |operation: &TaskOperationDocument, id: &str| {
+        Ok(operation
+            .actions
+            .get(id)
+            .ok_or_else(|| invalid("scheduled action is absent"))?
+            .status()?
+            == TaskActionStatusRecord::Succeeded)
+    };
     let mut automatic = Vec::new();
     let mut resolved = BTreeMap::new();
     for id in &graph.schedule {
@@ -2318,6 +2988,9 @@ fn validate_committed_topology(
         )
         .map_err(|_| invalid("committed topology cannot reverse to a valid prior state"))?;
     }
+    if operation.schema_version() == Some(DIRECTORY_COPY_STATE_SCHEMA) {
+        validate_planned_topology(operation, graph, &projected)?;
+    }
     for (node, delta, resolved_audit) in successful {
         if let Some(audit) = resolved_audit {
             let recorded = audit
@@ -2347,6 +3020,172 @@ fn validate_committed_topology(
     }
     if &projected != current {
         return Err(invalid("committed topology differs from action progress"));
+    }
+    Ok(())
+}
+
+fn validate_planned_topology(
+    operation: &TaskOperationDocument,
+    graph: &PlannedActionGraph,
+    initial: &AppliedLifecycleTopology,
+) -> Result<(), TaskDocumentError> {
+    let nodes = graph
+        .actions
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect::<BTreeMap<_, _>>();
+    let by_resource = graph
+        .actions
+        .iter()
+        .map(|node| (&node.resource_id, node))
+        .collect::<BTreeMap<_, _>>();
+    let stale = graph
+        .actions
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.role,
+                ActionRole::StaleRemove | ActionRole::ForgetMissing
+            )
+        })
+        .map(|node| &node.resource_id)
+        .collect::<BTreeSet<_>>();
+    if graph.stale_topology_snapshot != initial.stale_snapshot(|id| stale.contains(id)) {
+        return Err(invalid(
+            "recorded stale topology differs from pre-operation topology",
+        ));
+    }
+    let initial_barriers = initial
+        .current_barriers()
+        .iter()
+        .chain(initial.historical_barriers())
+        .map(|barrier| (barrier.id.as_str(), barrier))
+        .collect::<BTreeMap<_, _>>();
+    let mut projected = initial.clone();
+    for id in &graph.schedule {
+        let node = nodes
+            .get(id.as_str())
+            .ok_or_else(|| invalid("scheduled graph action is absent"))?;
+        validate_inherited_phase_predecessors(
+            operation,
+            graph,
+            &initial_barriers,
+            node,
+            &by_resource,
+        )?;
+        for predecessor in published_phases(node).flat_map(|(phase, previous_after)| {
+            phase
+                .after
+                .iter()
+                .filter(move |id| !previous_after.contains(id))
+        }) {
+            let phase = projected
+                .current_barriers()
+                .iter()
+                .chain(projected.historical_barriers())
+                .find(|phase| &phase.id == predecessor)
+                .ok_or_else(|| invalid("new phase predecessor has no recorded membership"))?;
+            validate_phase_member_actions(operation, graph, node, phase, &by_resource)?;
+        }
+        projected = projected
+            .transition(&node.topology_authority, &node.topology_delta)
+            .map_err(|_| invalid("planned topology delta lacks its exact premise"))?;
+        if stale.contains(&node.resource_id) {
+            let id = &node.resource_id;
+            let has_direct = projected
+                .current_direct()
+                .iter()
+                .chain(projected.historical_direct())
+                .any(|edge| &edge.from == id || &edge.to == id);
+            let has_barrier = projected
+                .current_barriers()
+                .iter()
+                .chain(projected.historical_barriers())
+                .any(|barrier| barrier.members.contains(id));
+            if has_direct || has_barrier {
+                return Err(invalid(
+                    "stale action does not withdraw its incident topology",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn published_phases(node: &GraphAction) -> impl Iterator<Item = (&AppliedBarrier, &[String])> {
+    let delta = &node.topology_delta;
+    delta
+        .add_current_barriers
+        .iter()
+        .map(|phase| (phase, &[][..]))
+        .chain(
+            delta
+                .advance_current_barriers
+                .iter()
+                .chain(&delta.advance_historical_barriers)
+                .map(|advance| (&advance.after, advance.before.after.as_slice())),
+        )
+}
+
+fn validate_inherited_phase_predecessors(
+    operation: &TaskOperationDocument,
+    graph: &PlannedActionGraph,
+    initial_barriers: &BTreeMap<&str, &AppliedBarrier>,
+    node: &GraphAction,
+    by_resource: &BTreeMap<&FullyQualifiedResourceId, &GraphAction>,
+) -> Result<(), TaskDocumentError> {
+    // Only new members acquire the original phase's inherited prerequisites.
+    let mut pending = published_phases(node)
+        .filter_map(|(phase, _)| initial_barriers.get(phase.id.as_str()))
+        .filter(|barrier| !barrier.members.contains(&node.resource_id))
+        .flat_map(|barrier| barrier.after.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    let mut visited = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let barrier = initial_barriers
+            .get(id)
+            .ok_or_else(|| invalid("planned predecessor phase has no recorded facts"))?;
+        pending.extend(barrier.after.iter().map(String::as_str));
+        validate_phase_member_actions(operation, graph, node, barrier, by_resource)?;
+    }
+    Ok(())
+}
+
+fn validate_phase_member_actions(
+    operation: &TaskOperationDocument,
+    graph: &PlannedActionGraph,
+    node: &GraphAction,
+    phase: &AppliedBarrier,
+    by_resource: &BTreeMap<&FullyQualifiedResourceId, &GraphAction>,
+) -> Result<(), TaskDocumentError> {
+    let started = !matches!(
+        operation.actions[&node.id].status()?,
+        TaskActionStatusRecord::Pending | TaskActionStatusRecord::Skipped
+    );
+    for prior in phase
+        .members
+        .iter()
+        .filter_map(|member| by_resource.get(member))
+    {
+        if !is_current_role(prior.role)
+            || !super::operation::precedes_in_schedule(&graph.schedule, &prior.id, &node.id)
+            || !matches!(
+                task_abort_reason(graph, operation.schema_version(), &prior.id, &node.id)?,
+                TaskSkipReason::Dependency { .. }
+            )
+        {
+            return Err(invalid(
+                "planned topology lacks an ordered phase predecessor",
+            ));
+        }
+        if started && operation.actions[&prior.id].status()? != TaskActionStatusRecord::Succeeded {
+            return Err(invalid(
+                "started action lacks a successful recorded phase predecessor",
+            ));
+        }
     }
     Ok(())
 }
@@ -2412,32 +3251,10 @@ fn validate_mixed_predecessor_status(
         .actions
         .iter()
         .map(|(id, member)| {
-            let value = match member {
-                RecordedMember::Task(action) => match action.status {
-                    TaskActionStatusRecord::Pending | TaskActionStatusRecord::Skipped => {
-                        (false, false)
-                    }
-                    TaskActionStatusRecord::Succeeded => (true, true),
-                    TaskActionStatusRecord::Running
-                    | TaskActionStatusRecord::Failed
-                    | TaskActionStatusRecord::Uncertain
-                    | TaskActionStatusRecord::Resolved => (true, false),
-                },
-                RecordedMember::File(wire) => {
-                    match wire
-                        .as_ref()
-                        .clone()
-                        .into_action()
-                        .map_err(|_| invalid("invalid graph predecessor file action"))?
-                        .status()
-                    {
-                        ActionStatus::Pending | ActionStatus::Skipped => (false, false),
-                        ActionStatus::Succeeded => (true, true),
-                        ActionStatus::Running | ActionStatus::Failed | ActionStatus::Uncertain => {
-                            (true, false)
-                        }
-                    }
-                }
+            let value = match member.status()? {
+                TaskActionStatusRecord::Pending | TaskActionStatusRecord::Skipped => (false, false),
+                TaskActionStatusRecord::Succeeded => (true, true),
+                _ => (true, false),
             };
             Ok((id.clone(), value))
         })
@@ -2501,7 +3318,10 @@ fn validate_started_predecessor_status(
     Ok(())
 }
 
-fn validate_task_graph(graph: &PlannedActionGraph) -> Result<(), TaskDocumentError> {
+fn validate_task_graph(
+    graph: &PlannedActionGraph,
+    schema_version: Option<u32>,
+) -> Result<(), TaskDocumentError> {
     let nodes = graph
         .actions
         .iter()
@@ -2690,6 +3510,27 @@ fn validate_task_graph(graph: &PlannedActionGraph) -> Result<(), TaskDocumentErr
             return Err(invalid("task graph barrier cycle"));
         }
     }
+    if schema_version == Some(DIRECTORY_COPY_STATE_SCHEMA) {
+        for node in &graph.actions {
+            for (phase, previous_after) in published_phases(node) {
+                let output = barriers
+                    .get(phase.id.as_str())
+                    .filter(|barrier| barrier.output.contains(&node.id))
+                    .ok_or_else(|| invalid("published phase lacks its graph output action"))?;
+                let predecessors = &ancestors[output.id.as_str()];
+                // Existing graph progress checks require successful actions in the ancestor phases.
+                if phase
+                    .after
+                    .iter()
+                    .any(|id| !previous_after.contains(id) && !predecessors.contains(id))
+                {
+                    return Err(invalid(
+                        "new phase predecessor is absent from the execution graph",
+                    ));
+                }
+            }
+        }
+    }
     for barrier in &graph.barriers {
         for predecessor in &ancestors[barrier.id.as_str()] {
             let previous = barriers[predecessor.as_str()];
@@ -2711,49 +3552,70 @@ fn validate_task_graph(graph: &PlannedActionGraph) -> Result<(), TaskDocumentErr
 
 fn task_abort_reason(
     graph: &PlannedActionGraph,
+    operation_schema: Option<u32>,
     initiator: &str,
     candidate: &str,
 ) -> Result<TaskSkipReason, TaskDocumentError> {
-    let mut outgoing = BTreeMap::<String, BTreeSet<String>>::new();
+    #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+    enum Vertex<'a> {
+        Action(&'a str),
+        Barrier(&'a str),
+    }
+    use Vertex::{Action, Barrier};
+
+    // Schema 7 used one namespace and did not traverse phase outputs into successor phases.
+    let versioned = operation_schema == Some(DIRECTORY_COPY_STATE_SCHEMA);
+    let phase_vertex = |id| if versioned { Barrier(id) } else { Action(id) };
+    let by_id = versioned.then(|| {
+        graph
+            .barriers
+            .iter()
+            .map(|barrier| (barrier.id.as_str(), barrier))
+            .collect::<BTreeMap<_, _>>()
+    });
+    let mut outgoing = BTreeMap::<Vertex<'_>, Vec<Vertex<'_>>>::new();
     for edge in &graph.direct_edges {
         outgoing
-            .entry(edge.from.clone())
+            .entry(Action(&edge.from))
             .or_default()
-            .insert(edge.to.clone());
+            .push(Action(&edge.to));
     }
     for barrier in &graph.barriers {
+        let phase = phase_vertex(&barrier.id);
         for from in &barrier.input {
-            outgoing
-                .entry(from.clone())
-                .or_default()
-                .insert(barrier.id.clone());
+            outgoing.entry(Action(from)).or_default().push(phase);
         }
         for predecessor in &barrier.after {
             outgoing
-                .entry(predecessor.clone())
+                .entry(phase_vertex(predecessor))
                 .or_default()
-                .insert(barrier.id.clone());
+                .push(phase);
+            if let Some(by_id) = &by_id {
+                let preceding = by_id
+                    .get(predecessor.as_str())
+                    .ok_or_else(|| invalid("graph phase predecessor is absent"))?;
+                for output in &preceding.output {
+                    outgoing.entry(Action(output)).or_default().push(phase);
+                }
+            }
         }
         for output in &barrier.output {
-            outgoing
-                .entry(barrier.id.clone())
-                .or_default()
-                .insert(output.clone());
+            outgoing.entry(phase).or_default().push(Action(output));
         }
     }
-    let mut pending = vec![initiator.to_owned()];
+    let mut pending = vec![Action(initiator)];
     let mut visited = BTreeSet::new();
     while let Some(id) = pending.pop() {
-        if !visited.insert(id.clone()) {
+        if !visited.insert(id) {
             continue;
         }
-        if id == candidate && id != initiator {
+        if id == Action(candidate) && id != Action(initiator) {
             return Ok(TaskSkipReason::Dependency {
                 blocking_action_id: initiator.to_owned(),
             });
         }
         if let Some(next) = outgoing.get(&id) {
-            pending.extend(next.iter().cloned());
+            pending.extend(next.iter().copied());
         }
     }
     Ok(TaskSkipReason::GlobalAbort {
@@ -2800,6 +3662,35 @@ fn check_resolution_continuity(
         if terminal {
             if !same_wire(action, next_action)? {
                 return Err(invalid("historical terminal action changed"));
+            }
+        } else if let RecordedMember::DirectoryCopy(tree) = action {
+            let RecordedMember::DirectoryCopy(next_tree) = next_action else {
+                return Err(invalid("historical Directory Copy action changed kind"));
+            };
+            let current = decode_directory_copy_action(tree)?;
+            let next = decode_directory_copy_action(next_tree)?;
+            let valid_status = match current.status() {
+                ActionStatus::Running => matches!(
+                    next.status(),
+                    ActionStatus::Running
+                        | ActionStatus::Uncertain
+                        | ActionStatus::Succeeded
+                        | ActionStatus::Failed
+                ),
+                ActionStatus::Uncertain => matches!(
+                    next.status(),
+                    ActionStatus::Uncertain | ActionStatus::Succeeded | ActionStatus::Failed
+                ),
+                _ => false,
+            };
+            if !valid_status
+                || current.action() != next.action()
+                || current.temporary() != next.temporary()
+                || current.progress() != next.progress()
+            {
+                return Err(invalid(
+                    "historical Directory Copy action changed recorded facts",
+                ));
             }
         } else {
             let facts = |member: &RecordedMember| -> Result<serde_json::Value, TaskDocumentError> {
@@ -2968,11 +3859,17 @@ fn physically_missing_artifact(
 }
 
 #[cfg(test)]
+mod generation_tests;
+
+#[cfg(test)]
+mod directory_copy_tests;
+
+#[cfg(test)]
 mod schema_tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        TaskDocumentError, TaskStateDocument, file_update_touches_task_known,
+        TaskDocumentError, TaskStateDocument, file_update_touches_ids,
         validate_started_predecessor_status,
     };
     use crate::domain::ids::FullyQualifiedResourceId;
@@ -3129,7 +4026,7 @@ mod schema_tests {
     fn file_update_may_not_remove_task_known_identity() {
         let id = FullyQualifiedResourceId::parse("base/task").unwrap();
         let task_ids = BTreeSet::from([id.as_str()]);
-        assert!(file_update_touches_task_known(
+        assert!(file_update_touches_ids(
             &RecordedKnownStateUpdate::RemoveMissing {
                 resource_id: id.clone(),
             },

@@ -1,3 +1,7 @@
+#[path = "../src/schema_generation.rs"]
+mod schema_generation;
+
+use schema_generation::CURRENT_MANAGED_GENERATION;
 use std::{
     collections::BTreeMap,
     fs,
@@ -47,7 +51,7 @@ impl Fixture {
         .unwrap();
         fs::write(
             root.join("portable/profiles/base.yaml"),
-            "schema_version: 7\nid: base\nresources: {}\n",
+            format!("schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources: {{}}\n"),
         )
         .unwrap();
         Self { root }

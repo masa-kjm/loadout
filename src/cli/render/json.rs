@@ -13,12 +13,12 @@ use std::{
     path::Path,
 };
 
-use super::{KnownListEntry, LOCAL_STORE_KIND};
+use super::{DesiredListEntry, JsonVersion, KnownListEntry, LOCAL_STORE_KIND};
 use crate::{
     application::queries::{ConfigurationReport, DesiredResourcesReport, ProfileListReport},
     domain::{
         desired::{ResolvedResource, ResolvedResourceOrchestration},
-        file_copy::ContentFingerprint,
+        directory_copy::{DirectoryCopyDefinition, KnownDirectoryCopy, ResolvedDirectoryCopy},
         file_link::LinkTarget,
         hashes::task_definition_hash,
         known::KnownResource,
@@ -34,11 +34,18 @@ struct Report<T> {
     body: T,
 }
 
-fn write_report(out: &mut impl Write, body: impl Serialize) -> io::Result<()> {
+fn write_report(
+    out: &mut impl Write,
+    version: JsonVersion,
+    body: impl Serialize,
+) -> io::Result<()> {
     serde_json::to_writer(
         &mut *out,
         &Report {
-            format_version: 1,
+            format_version: match version {
+                JsonVersion::V1 => 1,
+                JsonVersion::V2 => 2,
+            },
             body,
         },
     )?;
@@ -147,6 +154,7 @@ enum ResourceFacts<'a> {
     FileLink(LinkFacts<'a>),
     DirectoryLink(LinkFacts<'a>),
     FileCopy(CopyFacts<'a>),
+    DirectoryCopy(CopyFacts<'a>),
     Task(TaskFacts<'a>),
 }
 
@@ -178,12 +186,12 @@ impl<'a> CopyFacts<'a> {
     fn new(
         source: &'a ResolvedPath,
         target: &'a ResolvedPath,
-        fingerprint: &'a ContentFingerprint,
+        content_fingerprint: &'a str,
     ) -> Self {
         Self {
             source_path: ReportPath::new(source.as_path()),
             target_path: ReportPath::new(target.as_path()),
-            content_fingerprint: fingerprint.as_str(),
+            content_fingerprint,
         }
     }
 }
@@ -231,7 +239,7 @@ impl<'a> From<&'a ResolvedResource> for ResourceFacts<'a> {
             ResolvedResource::FileCopy(file) => Self::FileCopy(CopyFacts::new(
                 file.source_path(),
                 file.target_path(),
-                file.source_content_fingerprint(),
+                file.source_content_fingerprint().as_str(),
             )),
             ResolvedResource::Task(task) => Self::Task(TaskFacts {
                 definition_hash: Cow::Owned(task_definition_hash(task).as_str().to_owned()),
@@ -261,8 +269,9 @@ impl<'a> From<&KnownListEntry<'a>> for ResourceFacts<'a> {
             KnownListEntry::File(KnownResource::FileCopy(file)) => Self::FileCopy(CopyFacts::new(
                 file.source_path(),
                 file.target_path(),
-                file.content_fingerprint(),
+                file.content_fingerprint().as_str(),
             )),
+            KnownListEntry::DirectoryCopy(resource) => Self::from(*resource),
             KnownListEntry::Task { task, .. } => Self::Task(TaskFacts {
                 definition_hash: Cow::Borrowed(&task.definition_hash),
                 effect_key: task.effect.effect_key.as_deref(),
@@ -275,16 +284,47 @@ impl<'a> From<&KnownListEntry<'a>> for ResourceFacts<'a> {
 
 impl<'a> DesiredEntry<'a> {
     fn new(
-        resource: &'a ResolvedResource,
+        resource: &DesiredListEntry<'a>,
         orchestration: &'a ResolvedResourceOrchestration,
     ) -> Self {
         Self {
             resource: ResourceEntry {
                 resource_id: resource.resource_id().as_str(),
-                facts: resource.into(),
+                facts: match resource {
+                    DesiredListEntry::Existing(resource) => ResourceFacts::from(*resource),
+                    DesiredListEntry::DirectoryCopy(resource) => ResourceFacts::from(*resource),
+                },
             },
             orchestration: orchestration.into(),
         }
+    }
+}
+
+impl<'a> ResourceFacts<'a> {
+    fn directory_copy(definition: &'a DirectoryCopyDefinition, fingerprint: &'a str) -> Self {
+        Self::DirectoryCopy(CopyFacts::new(
+            &definition.source_path,
+            &definition.target_path,
+            fingerprint,
+        ))
+    }
+}
+
+impl<'a> From<&'a ResolvedDirectoryCopy> for ResourceFacts<'a> {
+    fn from(resource: &'a ResolvedDirectoryCopy) -> Self {
+        Self::directory_copy(
+            &resource.definition,
+            resource.source_tree.fingerprint().as_str(),
+        )
+    }
+}
+
+impl<'a> From<&'a KnownDirectoryCopy> for ResourceFacts<'a> {
+    fn from(resource: &'a KnownDirectoryCopy) -> Self {
+        Self::directory_copy(
+            &resource.definition,
+            resource.applied_tree.fingerprint().as_str(),
+        )
     }
 }
 
@@ -309,7 +349,11 @@ impl<'a> From<&'a ResolvedResourceOrchestration> for Orchestration<'a> {
     }
 }
 
-pub(super) fn profile_list(out: &mut impl Write, report: &ProfileListReport) -> io::Result<()> {
+pub(super) fn profile_list(
+    out: &mut impl Write,
+    report: &ProfileListReport,
+    version: JsonVersion,
+) -> io::Result<()> {
     let profiles = report
         .profiles
         .iter()
@@ -317,15 +361,16 @@ pub(super) fn profile_list(out: &mut impl Write, report: &ProfileListReport) -> 
             profile_id: profile.id().as_str(),
         })
         .collect();
-    write_report(out, ListReport::Declarations { profiles })
+    write_report(out, version, ListReport::Declarations { profiles })
 }
 
 pub(super) fn desired_resources(
     out: &mut impl Write,
     report: &DesiredResourcesReport,
+    entries: &[DesiredListEntry<'_>],
+    version: JsonVersion,
 ) -> io::Result<()> {
-    let resources = report
-        .resources
+    let resources = entries
         .iter()
         .map(|resource| {
             let id = resource.resource_id();
@@ -338,6 +383,7 @@ pub(super) fn desired_resources(
         .collect();
     write_report(
         out,
+        version,
         ListReport::Desired {
             profile_id: report.root_profile.as_str(),
             resources,
@@ -348,6 +394,7 @@ pub(super) fn desired_resources(
 pub(super) fn known_resources(
     out: &mut impl Write,
     entries: &[KnownListEntry<'_>],
+    version: JsonVersion,
 ) -> io::Result<()> {
     let resources = entries
         .iter()
@@ -356,10 +403,14 @@ pub(super) fn known_resources(
             facts: entry.into(),
         })
         .collect();
-    write_report(out, ListReport::Known { resources })
+    write_report(out, version, ListReport::Known { resources })
 }
 
-pub(super) fn config_list(out: &mut impl Write, report: &ConfigurationReport) -> io::Result<()> {
+pub(super) fn config_list(
+    out: &mut impl Write,
+    report: &ConfigurationReport,
+    version: JsonVersion,
+) -> io::Result<()> {
     let stores = report
         .stores
         .iter()
@@ -371,6 +422,7 @@ pub(super) fn config_list(out: &mut impl Write, report: &ConfigurationReport) ->
         .collect();
     write_report(
         out,
+        version,
         ListReport::Configuration {
             configuration_path: ReportPath::new(report.configuration_path.as_path()),
             default_profile: report.default_profile.as_deref(),

@@ -2,6 +2,7 @@ use serde::Serialize;
 
 use super::ReportPath;
 use crate::{
+    application::queries::directory_copy::{DirectoryCopyObservation, DirectoryCopyUnavailable},
     cli::task_observe::ObservationSummary,
     domain::{
         actual::{CopyTargetObservation, OtherEntryKind, ParentSafety, TargetObservation},
@@ -31,6 +32,19 @@ pub(super) enum FileResult<'a> {
     ExpectedCopy {
         content_fingerprint: &'a str,
     },
+    ExpectedDirectoryCopy {
+        content_fingerprint: &'a str,
+    },
+    MatchingUnmanagedDirectoryCopy {
+        content_fingerprint: &'a str,
+    },
+    OtherDirectoryTree {
+        content_fingerprint: &'a str,
+    },
+    UnsafeTree {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failing_path: Option<ReportPath<'a>>,
+    },
     OtherRegularFile {
         content_fingerprint: &'a str,
     },
@@ -44,6 +58,8 @@ pub(super) enum FileResult<'a> {
         reason: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failing_path: Option<ReportPath<'a>>,
     },
 }
 
@@ -76,7 +92,7 @@ impl FileResult<'_> {
         }
     }
 
-    fn unsafe_path(parent: ParentSafety) -> Self {
+    pub(super) fn unsafe_path(parent: ParentSafety) -> Self {
         Self::UnsafePath {
             parent_safety: match parent {
                 ParentSafety::OutsideHome => "outside_home",
@@ -86,6 +102,41 @@ impl FileResult<'_> {
                 ParentSafety::Junction => "junction",
                 ParentSafety::ReparsePoint => "reparse_point",
                 ParentSafety::Safe => unreachable!("unsafe observation must have an unsafe parent"),
+            },
+        }
+    }
+}
+
+impl<'a> From<&'a DirectoryCopyObservation> for FileResult<'a> {
+    fn from(observation: &'a DirectoryCopyObservation) -> Self {
+        use DirectoryCopyObservation::*;
+        match observation {
+            Missing => Self::Missing,
+            NonDirectory => Self::other_entry(OtherEntryKind::RegularFile),
+            Expected(fingerprint) => Self::ExpectedDirectoryCopy {
+                content_fingerprint: fingerprint.as_str(),
+            },
+            MatchingUnmanaged(fingerprint) => Self::MatchingUnmanagedDirectoryCopy {
+                content_fingerprint: fingerprint.as_str(),
+            },
+            OtherTree(fingerprint) => Self::OtherDirectoryTree {
+                content_fingerprint: fingerprint.as_str(),
+            },
+            UnsafeTree { path } => Self::UnsafeTree {
+                failing_path: Some(ReportPath::new(path)),
+            },
+            UnsafeParent { safety, .. } => Self::unsafe_path(*safety),
+            Unavailable {
+                path,
+                message,
+                reason,
+            } => Self::Unavailable {
+                reason: match reason {
+                    DirectoryCopyUnavailable::InspectorInitialization => "inspector_initialization",
+                    DirectoryCopyUnavailable::ObservationFailed => "observation_failed",
+                },
+                message: Some(message.clone()),
+                failing_path: path.as_deref().map(ReportPath::new),
             },
         }
     }

@@ -87,6 +87,109 @@ fn fingerprint(contents: &[u8]) -> ContentFingerprint {
 }
 
 #[test]
+fn replacement_guard_checks_both_rename_operands() {
+    let fixture = Fixture::new();
+    let final_path = fixture.path("home/parent/target");
+    let temporary_path = fixture.path("home/parent/temporary");
+    let old = fixture.old();
+    let new = fixture.new_link();
+    fixture.link("home/parent/target", &old);
+    fixture.link("home/parent/temporary", &new);
+
+    for blocked in [temporary_path.clone(), final_path.clone()] {
+        let target = fixture
+            .target()
+            .with_mutation_check(std::sync::Arc::new(move |path| {
+                if path == &blocked {
+                    return Err(io::Error::other("claim proof became unavailable"));
+                }
+                Ok(())
+            }));
+        let result = target
+            .prepare_replace(&temporary_path, &old, &new, &fixture.path("store"))
+            .unwrap()
+            .attempt();
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "claim proof became unavailable"
+        );
+        assert_eq!(
+            fs::read_link(final_path.as_ref()).unwrap(),
+            old.as_path().as_path()
+        );
+        assert_eq!(
+            fs::read_link(temporary_path.as_ref()).unwrap(),
+            new.as_path().as_path()
+        );
+    }
+}
+
+#[test]
+fn guarded_copy_rechecks_the_created_temporary_before_writing() {
+    let fixture = Fixture::new();
+    let temporary = fixture.path("home/parent/temporary");
+    let moved = fixture.path("home/parent/moved");
+    let target = ExecutionTarget::open(&fixture.path("home"), &temporary)
+        .unwrap()
+        .with_mutation_check(std::sync::Arc::new(|_| Ok(())));
+    let rejected_path = temporary.clone();
+    let moved_path = moved.clone();
+    let _hook = on_execution_boundary(Boundary::BeforeTemporaryWrite, move || {
+        fs::rename(rejected_path.as_ref(), moved_path.as_ref())?;
+        fs::write(rejected_path.as_ref(), b"external entry")
+    });
+
+    let error = target
+        .copy_source_to_temporary(
+            &fixture.path("store"),
+            &fixture.path("store/new"),
+            &fingerprint(b"new contents"),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("created copy temporary no longer matches its recorded path")
+    );
+    assert!(fs::read(moved.as_ref()).unwrap().is_empty());
+    assert_eq!(fs::read(temporary.as_ref()).unwrap(), b"external entry");
+}
+
+#[test]
+fn copy_write_rechecks_claims_after_exclusive_creation() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = Fixture::new();
+    let temporary = fixture.path("home/parent/temporary");
+    let proof_revoked = Arc::new(AtomicBool::new(false));
+    let check = Arc::clone(&proof_revoked);
+    let target = ExecutionTarget::open(&fixture.path("home"), &temporary)
+        .unwrap()
+        .with_mutation_check(Arc::new(move |_| {
+            if check.load(Ordering::Relaxed) {
+                return Err(io::Error::other("claim proof became unavailable"));
+            }
+            Ok(())
+        }));
+    let _hook = on_execution_boundary(Boundary::BeforeTemporaryWrite, move || {
+        proof_revoked.store(true, Ordering::Relaxed);
+        Ok(())
+    });
+
+    let error = target
+        .copy_source_to_temporary(
+            &fixture.path("store"),
+            &fixture.path("store/new"),
+            &fingerprint(b"new contents"),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "claim proof became unavailable");
+    assert!(fs::read(temporary.as_ref()).unwrap().is_empty());
+}
+
+#[test]
 fn copy_temporary_is_flushed_verified_and_published_without_replacing_a_target() {
     let f = Fixture::new();
     let target = f.target();

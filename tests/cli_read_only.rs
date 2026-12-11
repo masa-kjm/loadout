@@ -18,6 +18,16 @@ use std::{
 #[path = "support/child.rs"]
 mod child;
 
+#[path = "../src/schema_generation.rs"]
+mod schema_generation;
+use schema_generation::CURRENT_MANAGED_GENERATION;
+
+const FORMAT_VERSION: u32 = if CURRENT_MANAGED_GENERATION == 8 {
+    2
+} else {
+    1
+};
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
@@ -38,9 +48,14 @@ fn normal_existing_path(path: PathBuf) -> PathBuf {
 
 struct Fixture {
     root: PathBuf,
+    binary: PathBuf,
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_binary(Path::new(env!("CARGO_BIN_EXE_loadout")))
+    }
+
+    fn with_binary(binary: &Path) -> Self {
         let root = std::env::temp_dir().join(format!(
             "loadout-cli-{}-{}",
             std::process::id(),
@@ -48,7 +63,10 @@ impl Fixture {
         ));
         fs::create_dir(&root).unwrap();
         let root = normal_existing_path(root);
-        let fixture = Self { root };
+        let fixture = Self {
+            root,
+            binary: binary.to_owned(),
+        };
         for dir in [
             "home",
             "config/loadout",
@@ -72,6 +90,12 @@ impl Fixture {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
+    fn write_current_profile(&self, path: &str, body: &str) {
+        self.write(
+            path,
+            &format!("schema_version: {CURRENT_MANAGED_GENERATION}\n{body}"),
+        );
+    }
     fn environment(&self, default: Option<&str>) {
         let default = default
             .map(|id| format!("default_profile: {id}\n"))
@@ -79,13 +103,13 @@ impl Fixture {
         self.write("portable/config.yaml", &format!("schema_version: 2\n{default}profile_discovery:\n  paths: [profiles]\nstores:\n  files:\n    type: local\n    properties:\n      path: ../store\n"));
     }
     fn profile(&self, id: &str, resource: &str, target: &str) {
-        self.write(&format!("portable/profiles/{id}.yaml"), &format!("schema_version: 7\nid: {id}\nresources:\n  {resource}:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: {target}\n"));
+        self.write_current_profile(&format!("portable/profiles/{id}.yaml"), &format!("id: {id}\nresources:\n  {resource}:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: {target}\n"));
     }
     fn command(&self) -> Command {
         self.command_with_home(&self.path("home"))
     }
     fn command_with_home(&self, home: &Path) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_loadout"));
+        let mut command = Command::new(&self.binary);
         command.current_dir(self.path("cwd"));
         // Keep platform process-launch essentials while overriding every application location.
         command
@@ -173,6 +197,12 @@ impl Fixture {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
+                if CURRENT_MANAGED_GENERATION == 8 {
+                    operation.insert(
+                        "schema_version".to_owned(),
+                        json!(CURRENT_MANAGED_GENERATION),
+                    );
+                }
                 operation.insert("schedule".to_owned(), json!(schedule));
                 operation.insert("skip_reasons".to_owned(), json!({}));
                 operation.insert(
@@ -189,9 +219,13 @@ impl Fixture {
             }
             active => active,
         };
+        self.write_state(u64::from(CURRENT_MANAGED_GENERATION), resources, active);
+    }
+
+    fn write_state(&self, generation: u64, resources: Value, active: Value) {
         self.write(
             "state/loadout/state.json",
-            &json!({"schema_version": 7,"resources":resources,"applied_lifecycle_topology":{"current":[],"historical":[]},"active_operation":active,"manual_resolutions":[]})
+            &json!({"schema_version": generation,"resources":resources,"applied_lifecycle_topology":{"current":[],"historical":[]},"active_operation":active,"manual_resolutions":[]})
                 .to_string(),
         );
     }
@@ -246,7 +280,7 @@ fn json_report(output: Output, code: i32) -> Value {
     assert_eq!(output.status.code(), Some(code), "{}", text(&output));
     assert!(output.stdout.ends_with(b"\n"), "{}", text(&output));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["format_version"], 1, "{report}");
+    assert_eq!(report["format_version"], FORMAT_VERSION, "{report}");
     report
 }
 
@@ -483,9 +517,9 @@ fn selected_root_validation_and_argument_rejections() {
         0,
         &["work"],
     );
-    f.write(
+    f.write_current_profile(
         "portable/profiles/work.yaml",
-        "schema_version: 7\nid: work\nincludes: [{id: missing}]\nresources: {}\n",
+        "id: work\nincludes: [{id: missing}]\nresources: {}\n",
     );
     expect(
         f.run(&["validate", "--config", "../portable/config.yaml", "work"]),
@@ -519,13 +553,13 @@ fn selected_root_validation_and_argument_rejections() {
 #[test]
 fn selected_root_reports_phase_and_dependency_provenance_without_mutation() {
     let f = Fixture::new();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/child.yaml",
-        "schema_version: 7\nid: child\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/child-target\n",
+        "id: child\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/child-target\n",
     );
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nstages:\n  early: {after: []}\n  late: {after: [early]}\nincludes: [{id: child, as: child, stage: early}]\nresource_dependencies:\n  - {before: child/item, after: item}\nresources:\n  item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/target\n",
+        "id: base\nstages:\n  early: {after: []}\n  late: {after: [early]}\nincludes: [{id: child, as: child, stage: early}]\nresource_dependencies:\n  - {before: child/item, after: item}\nresources:\n  item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/target\n",
     );
     let config = "../portable/config.yaml";
     let validate = f.run(&["validate", "--config", config]);
@@ -548,7 +582,7 @@ fn selected_root_reports_phase_and_dependency_provenance_without_mutation() {
         ],
     );
     let json = successful_json_report(f.run(&["plan", "--config", config, "--format", "json"]));
-    assert_eq!(json["format_version"], 1);
+    assert_eq!(json["format_version"], FORMAT_VERSION);
     assert_eq!(json["profile_id"], "base");
     assert_eq!(json["executable"], true);
     assert_eq!(json["diagnostics"], json!([]));
@@ -627,7 +661,7 @@ fn plan_conflict_and_runtime_state_error_have_distinct_exit_status() {
     ]);
     assert_eq!(output.status.code(), Some(2), "{}", text(&output));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["format_version"], FORMAT_VERSION);
     assert_eq!(report["executable"], false);
     assert_eq!(
         report["diagnostics"],
@@ -744,13 +778,13 @@ fn migration_hint_requires_a_named_state_schema_version() {
 fn cli_accepts_parameterized_source_path_with_default_instance_name() {
     let f = Fixture::new();
     f.write("store/alternate", "alternate content\n");
-    f.write(
+    f.write_current_profile(
         "portable/profiles/reusable.yaml",
-        "schema_version: 7\nid: reusable\nparameters: { source-path: string, target-path: string }\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: files, path: { parameter: source-path } }\n      target: { parameter: target-path }\n",
+        "id: reusable\nparameters: { source-path: string, target-path: string }\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: files, path: { parameter: source-path } }\n      target: { parameter: target-path }\n",
     );
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nincludes:\n  - id: reusable\n    with: { source-path: alternate, target-path: ~/target }\nresources: {}\n",
+        "id: base\nincludes:\n  - id: reusable\n    with: { source-path: alternate, target-path: ~/target }\nresources: {}\n",
     );
 
     expect(
@@ -771,9 +805,9 @@ fn cli_accepts_parameterized_source_path_with_default_instance_name() {
 fn cli_rejects_conflicting_default_alias_and_invalid_bound_source_without_mutation() {
     let f = Fixture::new();
     f.write("home/untouched", "unchanged\n");
-    f.write(
+    f.write_current_profile(
         "portable/profiles/reusable.yaml",
-        "schema_version: 7\nid: reusable\nparameters: { source-path: string, target-path: string }\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: files, path: { parameter: source-path } }\n      target: { parameter: target-path }\n",
+        "id: reusable\nparameters: { source-path: string, target-path: string }\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: files, path: { parameter: source-path } }\n      target: { parameter: target-path }\n",
     );
     for (name, includes, diagnostic) in [
         (
@@ -787,9 +821,9 @@ fn cli_rejects_conflicting_default_alias_and_invalid_bound_source_without_mutati
             "invalid source path",
         ),
     ] {
-        f.write(
+        f.write_current_profile(
             "portable/profiles/base.yaml",
-            &format!("schema_version: 7\nid: base\nincludes:\n{includes}resources: {{}}\n"),
+            &format!("id: base\nincludes:\n{includes}resources: {{}}\n"),
         );
         for command in ["validate", "plan"] {
             expect(
@@ -898,9 +932,9 @@ fn diff_reports_every_observation_and_noop_plan_succeeds_without_mutation() {
             "already satisfied",
         ],
     );
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/target\n  added:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/added\n",
+        "id: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/target\n  added:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/added\n",
     );
     let mixed = f.run(&["apply", "--dry-run", "--config", "../portable/config.yaml"]);
     assert!(!text(&mixed).contains("base/item"));
@@ -1133,7 +1167,7 @@ fn noncurrent_profile_apply_rejects_before_lock_or_recovery_with_active_operatio
             output,
             2,
             &[&format!(
-                "unsupported schema_version {schema_version}; expected 7"
+                "unsupported schema_version {schema_version}; expected {CURRENT_MANAGED_GENERATION}"
             )],
         );
         assert_eq!(
@@ -1220,9 +1254,9 @@ fn status_returns_partial_report_after_an_unavailable_desired_target_observation
     use std::os::unix::fs::PermissionsExt;
 
     let f = Fixture::new();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  available:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.available\n  unavailable:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.blocked/target\n",
+        "id: base\nresources:\n  available:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.available\n  unavailable:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.blocked/target\n",
     );
     let blocked = f.path("home/.blocked");
     fs::create_dir(&blocked).unwrap();
@@ -1452,10 +1486,7 @@ fn cross_format_output(fixture: &Fixture, args: &[&str], code: i32) -> Output {
 fn empty_reports_share_their_text_exit_status_and_json_envelope() {
     let f = Fixture::new();
     let config = "../portable/config.yaml";
-    f.write(
-        "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources: {}\n",
-    );
+    f.write_current_profile("portable/profiles/base.yaml", "id: base\nresources: {}\n");
 
     for (args, field) in [
         (&["plan", "--config", config][..], "actions"),
@@ -1552,10 +1583,9 @@ fn list_formats_report_all_profiles_file_resources_and_configuration() {
     let f = Fixture::new();
     f.profile("work", "work-item", "~/work-target");
     f.write("store/directory/file", "directory contents");
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        r#"schema_version: 7
-id: base
+        r#"id: base
 stages:
   managed: {after: []}
 resources:
@@ -1614,7 +1644,7 @@ resources:
         &["profile", "list", "--config", config],
         &["Profiles: 2", "base\nwork\n"],
         json!({
-            "format_version": 1, "view": "declarations",
+            "format_version": FORMAT_VERSION, "view": "declarations",
             "profiles": [{"profile_id": "base"}, {"profile_id": "work"}],
         }),
     );
@@ -1628,7 +1658,7 @@ resources:
             "base/link: file link",
         ],
         json!({
-            "format_version": 1, "view": "desired", "profile_id": "base",
+            "format_version": FORMAT_VERSION, "view": "desired", "profile_id": "base",
             "resources": [
                 with_orchestration(copy.clone(), Value::Null, json!([])),
                 with_orchestration(directory.clone(), Value::Null, json!([])),
@@ -1660,7 +1690,7 @@ resources:
                 ),
             ],
             json!({
-                "format_version": 1, "view": "configuration",
+                "format_version": FORMAT_VERSION, "view": "configuration",
                 "configuration_path": path("portable/config.yaml"), "default_profile": default,
                 "stores": [{"store_id": "files", "kind": "local", "path": path("store")}],
             }),
@@ -1685,14 +1715,14 @@ resources:
             "base/directory: directory link",
             "base/link: file link",
         ],
-        json!({"format_version": 1, "view": "known", "resources": [copy, directory, link]}),
+        json!({"format_version": FORMAT_VERSION, "view": "known", "resources": [copy, directory, link]}),
     );
     f.state(json!({}), Value::Null);
     check_list(
         &f,
         &["resource", "list", "--known"],
         &["Known resources: 0"],
-        json!({"format_version": 1, "view": "known", "resources": []}),
+        json!({"format_version": FORMAT_VERSION, "view": "known", "resources": []}),
     );
 }
 
@@ -1794,7 +1824,7 @@ fn config_list_preserves_a_non_utf8_path_in_text_and_json() {
         .unwrap();
     assert!(displayed.contains('\u{fffd}'), "{displayed}");
     let json = successful_json_report(run("json"));
-    assert_eq!(json["format_version"], 1);
+    assert_eq!(json["format_version"], FORMAT_VERSION);
     let path = &json["configuration_path"];
     assert_eq!(path["display"], displayed);
     assert_eq!(path["native"]["encoding"], "unix_bytes");
@@ -2071,9 +2101,9 @@ fn status_stdout_stays_empty_on_configuration_selection_and_state_failures() {
 #[test]
 fn copy_inspection_reports_typed_known_and_desired_only_facts_without_side_effects() {
     let f = Fixture::new();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
     f.write("home/.copy-target", "content\n");
     f.state(
@@ -2131,9 +2161,9 @@ fn copy_inspection_reports_typed_known_and_desired_only_facts_without_side_effec
         &["replace_copy", "base/copied"],
     );
 
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
     expect(
         f.run(&["status", "--config", "../portable/config.yaml"]),
@@ -2146,9 +2176,9 @@ fn copy_inspection_reports_typed_known_and_desired_only_facts_without_side_effec
     );
 
     let desired_only = Fixture::new();
-    desired_only.write(
+    desired_only.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
     desired_only.write("home/.copy-target", "content\n");
     expect(
@@ -2188,9 +2218,9 @@ fn copy_inspection_reports_typed_known_and_desired_only_facts_without_side_effec
         "expected_copy",
     );
 
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
     f.write("home/.copy-target", "drifted\n");
     expect(f.run(&["diff"]), 0, &["base/copied", "other_regular_file"]);
@@ -2205,9 +2235,9 @@ fn copy_inspection_reports_typed_known_and_desired_only_facts_without_side_effec
 #[test]
 fn copy_create_applies_exact_source_bytes_and_commits_known_state() {
     let f = Fixture::new();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
     let target = f.path("home/.copy-target");
     assert!(fs::symlink_metadata(&target).is_err());
@@ -2240,9 +2270,9 @@ fn directory_link_create_applies_and_commits_known_only_after_verification() {
     let f = Fixture::new();
     fs::create_dir_all(f.path("store/nvim")).unwrap();
     fs::create_dir_all(f.path("home/.config")).unwrap();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: files\n        path: nvim\n      target: ~/.config/nvim\n",
+        "id: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: files\n        path: nvim\n      target: ~/.config/nvim\n",
     );
     let target = f.path("home/.config/nvim");
     let output = f
@@ -2277,9 +2307,9 @@ fn directory_link_is_reported_by_read_only_commands_without_mutation() {
     fs::create_dir_all(f.path("store/nvim")).unwrap();
     fs::create_dir_all(f.path("home/.config")).unwrap();
     symlink(f.path("store/nvim"), f.path("home/.config/nvim")).unwrap();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: files\n        path: nvim\n      target: ~/.config/nvim\n",
+        "id: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: files\n        path: nvim\n      target: ~/.config/nvim\n",
     );
     f.state(
         json!({"base/nvim": f.known_directory_link("store/nvim", ".config/nvim")}),
@@ -2367,7 +2397,7 @@ fn directory_link_replace_relocate_handoff_and_remove_commit_the_verified_effect
     fs::create_dir_all(f.path("home/.config")).unwrap();
     let profile = |resource: &str, source: &str, target: &str| {
         format!(
-            "schema_version: 7\nid: base\nresources:\n  {resource}:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: files\n        path: {source}\n      target: ~/{target}\n"
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  {resource}:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: files\n        path: {source}\n      target: ~/{target}\n"
         )
     };
     f.write(
@@ -2436,10 +2466,7 @@ fn directory_link_replace_relocate_handoff_and_remove_commit_the_verified_effect
         json!({"base/editor": f.known_directory_link("store/new", ".config/nvim-next")})
     );
 
-    f.write(
-        "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources: {}\n",
-    );
+    f.write_current_profile("portable/profiles/base.yaml", "id: base\nresources: {}\n");
     expect(
         f.command()
             .args(["apply", "--yes", "--config", "../portable/config.yaml"])
@@ -2457,12 +2484,12 @@ fn directory_link_replace_relocate_handoff_and_remove_commit_the_verified_effect
 fn directory_link_rejections_preserve_target_store_and_state() {
     use std::os::unix::fs::symlink;
 
-    let profile = "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: files\n        path: nvim\n      target: ~/.config/nvim\n";
+    let profile = "id: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: files\n        path: nvim\n      target: ~/.config/nvim\n";
     for rejection in ["unmanaged-target", "unsafe-parent", "unsafe-source"] {
         let f = Fixture::new();
         fs::create_dir_all(f.path("store/nvim")).unwrap();
         fs::create_dir_all(f.path("home/.config")).unwrap();
-        f.write("portable/profiles/base.yaml", profile);
+        f.write_current_profile("portable/profiles/base.yaml", profile);
         match rejection {
             "unmanaged-target" => {
                 symlink(f.path("store/nvim"), f.path("home/.config/nvim")).unwrap()
@@ -2509,9 +2536,9 @@ fn directory_link_rejections_preserve_target_store_and_state() {
 #[test]
 fn copy_capability_preflight_rejection_creates_no_operation_or_target() {
     let f = Fixture::new();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
 
     expect(
@@ -2533,9 +2560,9 @@ fn copy_capability_preflight_rejection_creates_no_operation_or_target() {
 #[test]
 fn copy_replace_relocate_and_remove_fail_preflight_without_mutating_target_or_state() {
     let replace = Fixture::new();
-    replace.write(
+    replace.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
     replace.write("store/source", "new\n");
     replace.write("home/.copy-target", "old\n");
@@ -2567,9 +2594,9 @@ fn copy_replace_relocate_and_remove_fail_preflight_without_mutating_target_or_st
     );
 
     let relocate = Fixture::new();
-    relocate.write(
+    relocate.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.new-target\n",
+        "id: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.new-target\n",
     );
     relocate.write("home/.old-target", "content\n");
     relocate.state(
@@ -2601,10 +2628,7 @@ fn copy_replace_relocate_and_remove_fail_preflight_without_mutating_target_or_st
     );
 
     let remove = Fixture::new();
-    remove.write(
-        "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources: {}\n",
-    );
+    remove.write_current_profile("portable/profiles/base.yaml", "id: base\nresources: {}\n");
     remove.write("home/.copy-target", "content\n");
     remove.state(
         json!({"base/item": remove.known_copy(".copy-target", b"content\n")}),
@@ -2647,7 +2671,7 @@ fn copy_handoffs_fail_preflight_without_mutating_target_or_state() {
         json!({"base/item": link_to_copy.known(".handoff")}),
         Value::Null,
     );
-    link_to_copy.write("portable/profiles/base.yaml", "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.handoff\n");
+    link_to_copy.write_current_profile("portable/profiles/base.yaml", "id: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.handoff\n");
     let before_target = fs::read_link(&target).unwrap();
     let before_state = fs::read(link_to_copy.path("state/loadout/state.json")).unwrap();
     expect(
@@ -2700,8 +2724,45 @@ fn copy_handoffs_fail_preflight_without_mutating_target_or_state() {
 #[cfg(any(unix, windows))]
 #[test]
 fn sequential_copy_actions_apply_and_commit_known_state() {
-    let create = Fixture::new();
-    create.write("portable/profiles/base.yaml", "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n");
+    let candidate = std::env::var_os("LOADOUT_DIRECTORY_COPY_CUTOVER_BIN").map(PathBuf::from);
+    let binary = candidate
+        .as_deref()
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_loadout")));
+    let new_fixture = || Fixture::with_binary(binary);
+    let probe = new_fixture();
+    expect(
+        probe.command().arg("init").output().unwrap(),
+        0,
+        &["initialized"],
+    );
+    let profile: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(probe.path("cwd/.loadout/profiles/base.yaml")).unwrap())
+            .unwrap();
+    let generation = profile["schema_version"].as_u64().unwrap();
+    assert!(matches!(generation, 7 | 8));
+    if candidate.is_some() {
+        assert_eq!(generation, 8);
+    }
+    let write_profile = |fixture: &Fixture, resources: &str| {
+        fixture.write(
+            "portable/profiles/base.yaml",
+            &format!("schema_version: {generation}\nid: base\nresources:{resources}"),
+        );
+    };
+    let copy_profile = |fixture: &Fixture, target: &str| {
+        write_profile(
+            fixture,
+            &format!(
+                "\n  item:\n    type: file\n    properties: {{ kind: file, operation: copy, source: {{ store: files, path: source }}, target: {target} }}\n",
+            ),
+        );
+    };
+    let seed_state = |fixture: &Fixture, known| {
+        fixture.write_state(generation, json!({"base/item": known}), Value::Null);
+    };
+
+    let create = new_fixture();
+    copy_profile(&create, "~/.copy-target");
     expect(
         create
             .command()
@@ -2715,19 +2776,17 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         fs::read(create.path("home/.copy-target")).unwrap(),
         b"content\n"
     );
+    assert_eq!(state(&create)["schema_version"], generation);
     assert_eq!(
         state(&create)["resources"],
         json!({"base/item": create.known_copy(".copy-target", b"content\n")})
     );
 
-    let replace = Fixture::new();
+    let replace = new_fixture();
     replace.write("store/source", "new\n");
     replace.write("home/.copy-target", "old\n");
-    replace.state(
-        json!({"base/item": replace.known_copy(".copy-target", b"old\n")}),
-        Value::Null,
-    );
-    replace.write("portable/profiles/base.yaml", "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n");
+    seed_state(&replace, replace.known_copy(".copy-target", b"old\n"));
+    copy_profile(&replace, "~/.copy-target");
     expect(
         replace
             .command()
@@ -2746,13 +2805,10 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         json!({"base/item": replace.known_copy(".copy-target", b"new\n")})
     );
 
-    let relocate = Fixture::new();
+    let relocate = new_fixture();
     relocate.write("home/.old-target", "content\n");
-    relocate.state(
-        json!({"base/item": relocate.known_copy(".old-target", b"content\n")}),
-        Value::Null,
-    );
-    relocate.write("portable/profiles/base.yaml", "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.new-target\n");
+    seed_state(&relocate, relocate.known_copy(".old-target", b"content\n"));
+    copy_profile(&relocate, "~/.new-target");
     expect(
         relocate
             .command()
@@ -2767,17 +2823,15 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         fs::read(relocate.path("home/.new-target")).unwrap(),
         b"content\n"
     );
+    assert_eq!(
+        state(&relocate)["resources"],
+        json!({"base/item": relocate.known_copy(".new-target", b"content\n")})
+    );
 
-    let remove = Fixture::new();
-    remove.write(
-        "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources: {}\n",
-    );
+    let remove = new_fixture();
+    write_profile(&remove, " {}\n");
     remove.write("home/.copy-target", "content\n");
-    remove.state(
-        json!({"base/item": remove.known_copy(".copy-target", b"content\n")}),
-        Value::Null,
-    );
+    seed_state(&remove, remove.known_copy(".copy-target", b"content\n"));
     expect(
         remove
             .command()
@@ -2790,17 +2844,14 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
     assert!(fs::symlink_metadata(remove.path("home/.copy-target")).is_err());
     assert!(state(&remove)["resources"].as_object().unwrap().is_empty());
 
-    let link_to_copy = Fixture::new();
+    let link_to_copy = new_fixture();
     let target = link_to_copy.path("home/.handoff");
     #[cfg(unix)]
     std::os::unix::fs::symlink(link_to_copy.path("store/source"), &target).unwrap();
     #[cfg(windows)]
     std::os::windows::fs::symlink_file(link_to_copy.path("store/source"), &target).unwrap();
-    link_to_copy.state(
-        json!({"base/item": link_to_copy.known(".handoff")}),
-        Value::Null,
-    );
-    link_to_copy.write("portable/profiles/base.yaml", "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.handoff\n");
+    seed_state(&link_to_copy, link_to_copy.known(".handoff"));
+    copy_profile(&link_to_copy, "~/.handoff");
     expect(
         link_to_copy
             .command()
@@ -2816,14 +2867,17 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         json!({"base/item": link_to_copy.known_copy(".handoff", b"content\n")})
     );
 
-    let copy_to_link = Fixture::new();
+    let copy_to_link = new_fixture();
     let target = copy_to_link.path("home/.handoff");
     fs::write(&target, b"content\n").unwrap();
-    copy_to_link.state(
-        json!({"base/item": copy_to_link.known_copy(".handoff", b"content\n")}),
-        Value::Null,
+    seed_state(
+        &copy_to_link,
+        copy_to_link.known_copy(".handoff", b"content\n"),
     );
-    copy_to_link.profile("base", "item", "~/.handoff");
+    write_profile(
+        &copy_to_link,
+        "\n  item:\n    type: file\n    properties: { kind: file, operation: link, source: { store: files, path: source }, target: ~/.handoff }\n",
+    );
     expect(
         copy_to_link
             .command()
@@ -2847,9 +2901,9 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
 #[test]
 fn copy_recovery_closes_a_retained_create_before_applying_a_fresh_copy_on_apfs() {
     let f = Fixture::new();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
     let fingerprint = format!("sha256:{:x}", Sha256::digest(b"content\n"));
     f.state(
@@ -2905,9 +2959,9 @@ fn copy_recovery_closes_a_retained_create_before_applying_a_fresh_copy_on_apfs()
 #[test]
 fn copy_recovery_keeps_matching_create_uncertain_and_blocks_a_fresh_plan() {
     let f = Fixture::new();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
     let fingerprint = format!("sha256:{:x}", Sha256::digest(b"content\n"));
     f.state(
@@ -2944,7 +2998,14 @@ fn copy_recovery_keeps_matching_create_uncertain_and_blocks_a_fresh_plan() {
             .output()
             .unwrap(),
         2,
-        &["apply failed during Recovery", "must be recovered"],
+        &[
+            "apply failed during Recovery",
+            if CURRENT_MANAGED_GENERATION == 8 {
+                "unresolved operation uncertain-copy-create"
+            } else {
+                "must be recovered"
+            },
+        ],
     );
     assert_eq!(fs::read(f.path("home/.copy-target")).unwrap(), b"content\n");
     let state =
@@ -2960,9 +3021,9 @@ fn copy_recovery_keeps_matching_create_uncertain_and_blocks_a_fresh_plan() {
 #[test]
 fn copy_replacement_recovery_closes_a_different_final_as_conflict() {
     let f = Fixture::new();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
     let old_fingerprint = format!("sha256:{:x}", Sha256::digest(b"old\n"));
     let new_fingerprint = format!("sha256:{:x}", Sha256::digest(b"content\n"));
@@ -3021,9 +3082,9 @@ fn copy_replacement_recovery_closes_a_different_final_as_conflict() {
 #[test]
 fn copy_lifecycle_commands_render_typed_actions_and_apply_on_apfs() {
     let f = Fixture::new();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
 
     expect(
@@ -3066,9 +3127,9 @@ fn copy_lifecycle_commands_render_typed_actions_and_apply_on_apfs() {
     assert!(state["active_operation"].is_null());
 
     let conflict = Fixture::new();
-    conflict.write(
+    conflict.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/target\n",
     );
     conflict.write("home/target", "unmanaged");
     expect(
@@ -3098,9 +3159,9 @@ fn copy_schema_rejection_precedes_target_observation_or_lifecycle_mutation() {
     assert!(!f.path("state/loadout/state.json").exists());
 
     let state_fixture = Fixture::new();
-    state_fixture.write(
+    state_fixture.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
     state_fixture.write(
         "state/loadout/state.json",
@@ -3118,9 +3179,9 @@ fn copy_schema_rejection_precedes_target_observation_or_lifecycle_mutation() {
 #[test]
 fn copy_declarations_render_in_read_only_queries() {
     let f = Fixture::new();
-    f.write(
+    f.write_current_profile(
         "portable/profiles/base.yaml",
-        "schema_version: 7\nid: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
+        "id: base\nresources:\n  copied:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source:\n        store: files\n        path: source\n      target: ~/.copy-target\n",
     );
 
     expect(
@@ -3184,10 +3245,10 @@ fn contended_task_apply_never_prompts_saves_approval_or_launches_observe() {
     };
     let fixture = Fixture::new();
     let home = fixture.path("home");
-    fixture.write(
+    fixture.write_current_profile(
         "portable/profiles/base.yaml",
         &format!(
-            "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch observed; test -f applied'] }} }}\n        working_directory: {0}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch applied'] }} }}\n        working_directory: {0}\n      persistent: true\n",
+            "id: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch observed; test -f applied'] }} }}\n        working_directory: {0}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch applied'] }} }}\n        working_directory: {0}\n      persistent: true\n",
             home.display()
         ),
     );

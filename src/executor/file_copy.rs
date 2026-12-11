@@ -6,13 +6,13 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+use super::file_link::open_mutation_target;
 use crate::domain::actual::{CopyTargetObservation, TargetObservation};
 use crate::domain::desired::ResolvedResource;
 use crate::domain::file_copy::ContentFingerprint;
 use crate::domain::plan::{
     ActionKind, PlannedEffectHandoff, PlannedFileCopyAction, PlannedResourceAction, TargetCondition,
 };
-use crate::filesystem::ExecutionTarget;
 #[cfg(target_os = "macos")]
 use crate::filesystem::ensure_file_copy_publication_supported;
 use crate::inspection::file_link::{FileLinkInspector, TargetInspectionError};
@@ -23,6 +23,7 @@ use crate::state::operation::RecordedAction;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FileCopyExecutor {
     inspector: FileLinkInspector,
+    mutation_guard: Option<super::MutationGuard>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,7 +37,13 @@ impl FileCopyExecutor {
     pub(crate) fn new(home_directory: &Path) -> Result<Self, TargetInspectionError> {
         Ok(Self {
             inspector: FileLinkInspector::new(home_directory)?,
+            mutation_guard: None,
         })
+    }
+
+    pub(crate) fn with_mutation_guard(mut self, guard: super::MutationGuard) -> Self {
+        self.mutation_guard = Some(guard);
+        self
     }
 
     /// Performs the non-mutating source, target, and platform checks required before recording a copy action.
@@ -63,7 +70,8 @@ impl FileCopyExecutor {
             },
             PlannedResourceAction::FileLink(_)
             | PlannedResourceAction::DirectoryLink(_)
-            | PlannedResourceAction::Task(_) => {
+            | PlannedResourceAction::Task(_)
+            | PlannedResourceAction::DirectoryCopy(_) => {
                 return Err(CopyPreflightError::WrongAction);
             }
         };
@@ -156,7 +164,8 @@ impl FileCopyExecutor {
             PlannedResourceAction::ReplaceEffect(_) => self.ensure_copy_mutation_capability(action),
             PlannedResourceAction::FileLink(_)
             | PlannedResourceAction::DirectoryLink(_)
-            | PlannedResourceAction::Task(_) => Err(CopyPreflightError::WrongAction),
+            | PlannedResourceAction::Task(_)
+            | PlannedResourceAction::DirectoryCopy(_) => Err(CopyPreflightError::WrongAction),
         }
     }
 
@@ -213,7 +222,8 @@ impl FileCopyExecutor {
             PlannedResourceAction::ReplaceEffect(action) => action.final_effect().target_path(),
             PlannedResourceAction::FileLink(_)
             | PlannedResourceAction::DirectoryLink(_)
-            | PlannedResourceAction::Task(_) => None,
+            | PlannedResourceAction::Task(_)
+            | PlannedResourceAction::DirectoryCopy(_) => None,
         }
         .ok_or(CopyPreflightError::WrongAction)?;
         ensure_file_copy_publication_supported(
@@ -295,18 +305,12 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(facts.temporary_path())
             .map_err(CreateCopyExecutionError::TemporaryInspection)?;
-        let target_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &target,
-        )
-        .map_err(CreateCopyExecutionError::Filesystem)?;
-        let temporary_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &temporary,
-        )
-        .map_err(CreateCopyExecutionError::Filesystem)?;
+        let target_context =
+            open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+                .map_err(CreateCopyExecutionError::Filesystem)?;
+        let temporary_context =
+            open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                .map_err(CreateCopyExecutionError::Filesystem)?;
 
         temporary_context
             .copy_source_to_temporary(
@@ -419,18 +423,12 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(facts.temporary_path())
             .map_err(ReplaceCopyExecutionError::TemporaryInspection)?;
-        let target_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &target,
-        )
-        .map_err(ReplaceCopyExecutionError::Filesystem)?;
-        let temporary_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &temporary,
-        )
-        .map_err(ReplaceCopyExecutionError::Filesystem)?;
+        let target_context =
+            open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+                .map_err(ReplaceCopyExecutionError::Filesystem)?;
+        let temporary_context =
+            open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                .map_err(ReplaceCopyExecutionError::Filesystem)?;
         temporary_context
             .copy_source_to_temporary(
                 reverified.physical_root(),
@@ -513,12 +511,8 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(previous.target_path())
             .map_err(RemoveCopyExecutionError::TargetInspection)?;
-        let context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &target,
-        )
-        .map_err(RemoveCopyExecutionError::Filesystem)?;
+        let context = open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+            .map_err(RemoveCopyExecutionError::Filesystem)?;
         context
             .remove_expected_copy(previous.content_fingerprint())
             .map_err(RemoveCopyExecutionError::Filesystem)?;
@@ -620,24 +614,15 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(facts.temporary_path())
             .map_err(RelocateCopyExecutionError::TemporaryInspection)?;
-        let old_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &old_target,
-        )
-        .map_err(RelocateCopyExecutionError::Filesystem)?;
-        let new_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &new_target,
-        )
-        .map_err(RelocateCopyExecutionError::Filesystem)?;
-        let temporary_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &temporary,
-        )
-        .map_err(RelocateCopyExecutionError::Filesystem)?;
+        let old_context =
+            open_mutation_target(&self.inspector, &old_target, self.mutation_guard.as_ref())
+                .map_err(RelocateCopyExecutionError::Filesystem)?;
+        let new_context =
+            open_mutation_target(&self.inspector, &new_target, self.mutation_guard.as_ref())
+                .map_err(RelocateCopyExecutionError::Filesystem)?;
+        let temporary_context =
+            open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                .map_err(RelocateCopyExecutionError::Filesystem)?;
         temporary_context
             .copy_source_to_temporary(
                 source.physical_root(),
@@ -761,18 +746,12 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(temporary_path)
             .map_err(LinkToCopyHandoffExecutionError::TemporaryInspection)?;
-        let target_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &target,
-        )
-        .map_err(LinkToCopyHandoffExecutionError::Filesystem)?;
-        let temporary_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &temporary,
-        )
-        .map_err(LinkToCopyHandoffExecutionError::Filesystem)?;
+        let target_context =
+            open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+                .map_err(LinkToCopyHandoffExecutionError::Filesystem)?;
+        let temporary_context =
+            open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                .map_err(LinkToCopyHandoffExecutionError::Filesystem)?;
         temporary_context
             .copy_source_to_temporary(
                 source.physical_root(),
@@ -895,12 +874,9 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(final_link.target_path())
             .map_err(CopyToLinkHandoffExecutionError::TargetInspection)?;
-        let target_context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &target,
-        )
-        .map_err(CopyToLinkHandoffExecutionError::Filesystem)?;
+        let target_context =
+            open_mutation_target(&self.inspector, &target, self.mutation_guard.as_ref())
+                .map_err(CopyToLinkHandoffExecutionError::Filesystem)?;
         target_context
             .remove_expected_copy(old_copy.content_fingerprint())
             .map_err(CopyToLinkHandoffExecutionError::Filesystem)?;
@@ -943,12 +919,9 @@ impl FileCopyExecutor {
             .inspector
             .physical_target_path_for_execution(temporary_path)
             .map_err(CopyTemporaryCleanupError::Inspection)?;
-        let context = ExecutionTarget::open_with_declared_root(
-            self.inspector.canonical_home(),
-            self.inspector.declared_home(),
-            &temporary,
-        )
-        .map_err(CopyTemporaryCleanupError::Filesystem)?;
+        let context =
+            open_mutation_target(&self.inspector, &temporary, self.mutation_guard.as_ref())
+                .map_err(CopyTemporaryCleanupError::Filesystem)?;
         match final_effect {
             crate::domain::known::KnownResource::FileCopy(copy) => {
                 let observation = self
@@ -1762,6 +1735,109 @@ mod tests {
         assert!(publication_attempted);
         assert_eq!(fs::read(&target).unwrap(), b"external final bytes\n");
         assert_eq!(fs::read(&temporary).unwrap(), b"replacement source bytes\n");
+
+        #[cfg(target_os = "linux")]
+        {
+            use crate::domain::path_claims::{
+                ClaimContext, FileClaim, FileClaimKind, ProtectedClaim,
+            };
+            use crate::executor::MutationGuard;
+            use std::os::unix::fs::symlink;
+
+            let home = ResolvedPath::new(root.join("home")).unwrap();
+            let competing = root.join("home/competing");
+            let protected = root.join("protected");
+            let moved = root.join("moved");
+            fs::create_dir_all(competing.join("tree")).unwrap();
+            fs::create_dir(&protected).unwrap();
+            let claims = ClaimContext {
+                declared_home: home.clone(),
+                canonical_home: home,
+                files: [
+                    FileClaim {
+                        resource_id: FullyQualifiedResourceId::parse("base/competing").unwrap(),
+                        kind: FileClaimKind::Tree,
+                        path: ResolvedPath::new(competing.join("tree")).unwrap(),
+                    },
+                    FileClaim {
+                        resource_id: recorded.resource_id().clone(),
+                        kind: FileClaimKind::Target,
+                        path: target.clone(),
+                    },
+                    FileClaim {
+                        resource_id: recorded.resource_id().clone(),
+                        kind: FileClaimKind::Temporary,
+                        path: temporary.clone(),
+                    },
+                ]
+                .into(),
+                protected: [ProtectedClaim {
+                    lexical: Some(ResolvedPath::new(&protected).unwrap()),
+                    declared: protected.clone(),
+                    directory: true,
+                    store: true,
+                }]
+                .into(),
+            };
+            let executor = FileCopyExecutor::new(&root.join("home"))
+                .unwrap()
+                .with_mutation_guard(MutationGuard::for_action(&claims, &recorded));
+            fs::remove_file(&temporary).unwrap();
+            for (path, referent, rebind_at) in [
+                (
+                    &competing,
+                    moved.as_path(),
+                    CopyExecutionProgress::TemporaryStaged,
+                ),
+                (
+                    &protected,
+                    root.join("home").as_path(),
+                    CopyExecutionProgress::PublicationAttempted,
+                ),
+            ] {
+                fs::write(&target, b"old owned bytes\n").unwrap();
+                executor
+                    .preflight(
+                        &PlannedResourceAction::FileCopy(action.clone()),
+                        Some(&source),
+                    )
+                    .unwrap();
+                let error = executor
+                    .execute_replace_with_progress(&action, &recorded, &source, &mut |progress| {
+                        if progress == rebind_at {
+                            fs::rename(path, &moved)?;
+                            symlink(referent, path)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap_err();
+                let diagnosis = error.to_string();
+                assert!(
+                    diagnosis.contains("Directory Copy disjointness"),
+                    "{diagnosis}"
+                );
+                assert!(diagnosis.contains(path.to_str().unwrap()), "{diagnosis}");
+                if rebind_at == CopyExecutionProgress::TemporaryStaged {
+                    assert_eq!(fs::read(&target).unwrap(), b"old owned bytes\n");
+                } else {
+                    assert!(!target.as_path().exists());
+                }
+                assert_eq!(fs::read(&temporary).unwrap(), b"replacement source bytes\n");
+                let error = executor.cleanup_recorded_temporary(&recorded).unwrap_err();
+                assert!(error.to_string().contains("Directory Copy disjointness"));
+                assert_eq!(fs::read(&temporary).unwrap(), b"replacement source bytes\n");
+
+                fs::remove_file(path).unwrap();
+                fs::rename(&moved, path).unwrap();
+                executor.cleanup_recorded_temporary(&recorded).unwrap();
+                fs::write(&target, b"old owned bytes\n").unwrap();
+                executor
+                    .execute_replace(&action, &recorded, &source)
+                    .unwrap();
+                assert_eq!(fs::read(&target).unwrap(), b"replacement source bytes\n");
+                assert!(fs::symlink_metadata(&temporary).is_err());
+            }
+        }
 
         #[cfg(windows)]
         {

@@ -8,6 +8,7 @@ mod resolve;
 mod task_observe;
 use crate::application::queries::{
     self, DeclarationRequest, QueryError, StatusDesired, ValidationRequest, ValidationSelection,
+    directory_copy as tree_queries,
 };
 use crate::authoring::{config_set, config_use, init};
 use crate::domain::ids::{FullyQualifiedResourceId, ProfileId};
@@ -20,6 +21,8 @@ use std::{
     io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
 };
+
+const SCHEMA_EIGHT: bool = crate::schema_generation::CURRENT_MANAGED_GENERATION == 8;
 
 pub(crate) fn run() -> ExitCode {
     let mut stdout = io::stdout().lock();
@@ -84,7 +87,27 @@ fn run_with(
             Ok(paths) => paths,
             Err(error) => return load_error(err, error),
         };
-        if queries::task_state_present(&paths.state_directory) {
+        if SCHEMA_EIGHT {
+            match tree_queries::prepare_diff(&paths.state_directory) {
+                Ok(required) if required.is_empty() => {
+                    return render_result(
+                        tree_queries::diff(
+                            &paths.home,
+                            &paths.state_directory,
+                            &crate::inspection::task_approval::ApprovalSet::new(&[]),
+                            &mut |_, _, _| {},
+                        )
+                        .map(|report| {
+                            render::candidate_inspection(out, &report, true, output, &[])
+                        }),
+                        err,
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => return render_result(Err(error), err),
+            }
+        }
+        if SCHEMA_EIGHT || queries::task_state_present(&paths.state_directory) {
             let machine = match MachinePaths::from_environment() {
                 Ok(machine) => machine,
                 Err(error) => return load_error(err, error),
@@ -131,11 +154,16 @@ fn run_command(
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
-            queries::validate_with_tasks(&ValidationRequest {
+            let request = ValidationRequest {
                 context,
                 selection: ValidationSelection::Root(root),
-            })
-            .map(|report| render::validation(out, err, &report))
+            };
+            let validation = if SCHEMA_EIGHT {
+                tree_queries::validate(&request)
+            } else {
+                queries::validate_with_tasks(&request)
+            };
+            validation.map(|report| render::validation(out, err, &report))
         }
         Command::Apply {
             config,
@@ -151,7 +179,8 @@ fn run_command(
                 Err(error) => return load_error(err, error),
             };
             let request = DeclarationRequest { context, root };
-            if queries::task_command_required(&request) {
+            let uses_tasks = queries::task_command_required(&request);
+            if uses_tasks || (SCHEMA_EIGHT && dry_run) {
                 let mut input = io::stdin().lock();
                 let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
                 return if dry_run {
@@ -185,7 +214,12 @@ fn run_command(
                     )
                 };
             }
-            return apply::run(
+            let run = if SCHEMA_EIGHT {
+                apply::run_schema_eight_file
+            } else {
+                apply::run
+            };
+            return run(
                 &request,
                 apply::ApplyOptions {
                     yes,
@@ -210,7 +244,7 @@ fn run_command(
                 Err(error) => return load_error(err, error),
             };
             let request = DeclarationRequest { context, root };
-            if queries::task_command_required(&request) {
+            if SCHEMA_EIGHT || queries::task_command_required(&request) {
                 return run_task_plan(
                     &request,
                     machine,
@@ -239,9 +273,13 @@ fn run_command(
             };
             let request = DeclarationRequest { context, root };
             let repository = StateRepository::new(machine.state_directory.clone());
-            let uses_tasks = match queries::status_task_command_required(&request, &repository) {
-                Ok(uses_tasks) => uses_tasks,
-                Err(error) => return render_result(Err(error), err),
+            let uses_tasks = if SCHEMA_EIGHT {
+                true
+            } else {
+                match queries::status_task_command_required(&request, &repository) {
+                    Ok(uses_tasks) => uses_tasks,
+                    Err(error) => return render_result(Err(error), err),
+                }
             };
             if uses_tasks {
                 return run_task_status(
@@ -308,7 +346,21 @@ fn run_task_plan(
             verbose,
         } => (args::OutputFormat::Text, verbose, show_task_output),
     };
-    let required = match queries::prepare_task_plan_request(request) {
+    let prepare: fn(&DeclarationRequest) -> _ = if SCHEMA_EIGHT {
+        tree_queries::prepare_plan
+    } else {
+        queries::prepare_task_plan_request
+    };
+    let plan: fn(
+        &DeclarationRequest,
+        &crate::inspection::task_approval::ApprovalSet,
+        &mut crate::inspection::task::ObservationReporter<'_>,
+    ) -> _ = if SCHEMA_EIGHT {
+        tree_queries::plan
+    } else {
+        queries::plan_task_request
+    };
+    let required = match prepare(request) {
         Ok(required) => required,
         Err(error) => {
             writeln!(err, "error: {}", render::query_error(&error))?;
@@ -340,7 +392,7 @@ fn run_task_plan(
             task_observe::warn_raw_output(out)?;
         }
         let report = task_observe::with_observation_output(out, true, |observe| {
-            queries::plan_task_request(request, &approvals, observe)
+            plan(request, &approvals, observe)
         })?;
         return render_result(
             report.map(|report| render::plan(out, err, &report, verbose)),
@@ -349,7 +401,7 @@ fn run_task_plan(
     }
 
     let mut observations = Vec::new();
-    let report = queries::plan_task_request(request, &approvals, &mut |id, source, observed| {
+    let report = plan(request, &approvals, &mut |id, source, observed| {
         observations.push(task_observe::ObservationSummary::new(id, source, &observed));
     });
     let diagnostics = observations.iter().filter(|item| item.has_diagnostic());
@@ -385,7 +437,11 @@ fn run_task_status(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<u8> {
-    let required = match queries::prepare_task_status_request(request) {
+    let required = match if SCHEMA_EIGHT {
+        tree_queries::prepare_status(request)
+    } else {
+        queries::prepare_task_status_request(request)
+    } {
         Ok(required) => required,
         Err(error) => {
             writeln!(err, "error: {}", render::query_error(&error))?;
@@ -412,11 +468,14 @@ fn run_task_status(
     let mut observe = |id: &str, source, observed| {
         observations.push(task_observe::ObservationSummary::new(id, source, &observed));
     };
-    let report = queries::task_status(request, &approvals, &mut observe);
-    render_result(
-        report.map(|report| render::task_inspection(out, &report, false, output, &observations)),
-        err,
-    )
+    let report = if SCHEMA_EIGHT {
+        tree_queries::status(request, &approvals, &mut observe)
+            .map(|report| render::candidate_inspection(out, &report, false, output, &observations))
+    } else {
+        queries::task_status(request, &approvals, &mut observe)
+            .map(|report| render::task_inspection(out, &report, false, output, &observations))
+    };
+    render_result(report, err)
 }
 
 /// Read-only task diff adapter; never reads the portable environment configuration.
@@ -429,7 +488,11 @@ fn run_task_diff(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<u8> {
-    let required = match queries::prepare_task_diff_request(&machine.state_directory) {
+    let required = match if SCHEMA_EIGHT {
+        tree_queries::prepare_diff(&machine.state_directory)
+    } else {
+        queries::prepare_task_diff_request(&machine.state_directory)
+    } {
         Ok(required) => required,
         Err(error) => {
             writeln!(err, "error: {}", render::query_error(&error))?;
@@ -456,16 +519,24 @@ fn run_task_diff(
     let mut observe = |id: &str, source, observed| {
         observations.push(task_observe::ObservationSummary::new(id, source, &observed));
     };
-    let report = queries::task_diff(
-        &machine.home,
-        &machine.state_directory,
-        &approvals,
-        &mut observe,
-    );
-    render_result(
-        report.map(|report| render::task_inspection(out, &report, true, output, &observations)),
-        err,
-    )
+    let report = if SCHEMA_EIGHT {
+        tree_queries::diff(
+            &machine.home,
+            &machine.state_directory,
+            &approvals,
+            &mut observe,
+        )
+        .map(|report| render::candidate_inspection(out, &report, true, output, &observations))
+    } else {
+        queries::task_diff(
+            &machine.home,
+            &machine.state_directory,
+            &approvals,
+            &mut observe,
+        )
+        .map(|report| render::task_inspection(out, &report, true, output, &observations))
+    };
+    render_result(report, err)
 }
 
 fn run_migration(
@@ -571,8 +642,12 @@ fn run_profile(
                 Err(error) => return load_error(err, error),
             };
             render_result(
-                queries::profiles(&context)
-                    .map(|report| render::profile_list(out, &report, format).map(|()| 0)),
+                (if SCHEMA_EIGHT {
+                    tree_queries::profiles(&context)
+                } else {
+                    queries::profiles(&context)
+                })
+                .map(|report| render::profile_list(out, &report, format).map(|()| 0)),
                 err,
             )
         }
@@ -585,7 +660,11 @@ fn run_profile(
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
-            match queries::profile(&context, &profile_id) {
+            match if SCHEMA_EIGHT {
+                tree_queries::profile(&context, &profile_id)
+            } else {
+                queries::profile(&context, &profile_id)
+            } {
                 Ok(Some(report)) => render::profile_show(out, &report).map(|()| 0),
                 Ok(None) => input_error(err, format!("unknown profile ID: {profile_id}")),
                 Err(error) => render_result(Err(error), err),
@@ -601,6 +680,11 @@ fn run_resource(
     err: &mut impl Write,
 ) -> io::Result<u8> {
     match command {
+        args::ResourceCommand::KnownList { format } if SCHEMA_EIGHT => render_result(
+            tree_queries::known_resources(&machine.state_directory)
+                .map(|report| render::candidate_known_resources(out, &report, format).map(|()| 0)),
+            err,
+        ),
         args::ResourceCommand::KnownList { format } => render_result(
             queries::known_resources(&StateRepository::new(machine.state_directory.clone()))
                 .map(|report| render::known_resources(out, &report, format).map(|()| 0)),
@@ -611,14 +695,24 @@ fn run_resource(
                 Ok(resource_id) => resource_id,
                 Err(error) => return input_error(err, error),
             };
-            match queries::known_resources(&StateRepository::new(machine.state_directory.clone())) {
-                Ok(report) => {
+            let report = if SCHEMA_EIGHT {
+                tree_queries::known_resources(&machine.state_directory)
+                    .map(|report| (report.existing, report.directory_copies))
+            } else {
+                queries::known_resources(&StateRepository::new(machine.state_directory.clone()))
+                    .map(|report| (report, Vec::new()))
+            };
+            match report {
+                Ok((report, trees)) => {
                     if let Some((id, task)) = report
                         .tasks
                         .iter()
                         .find(|(id, _)| id == resource_id.as_str())
                     {
                         return render::known_task(out, id, task).map(|()| 0);
+                    }
+                    if let Some(tree) = trees.iter().find(|tree| tree.resource_id == resource_id) {
+                        return render::known_directory_copy(out, tree).map(|()| 0);
                     }
                     match report
                         .resources
@@ -641,11 +735,16 @@ fn run_resource(
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
-            render_result(
-                queries::desired_resources(&DeclarationRequest { context, root })
-                    .map(|report| render::desired_resources(out, &report, format).map(|()| 0)),
-                err,
-            )
+            let request = DeclarationRequest { context, root };
+            let report = if SCHEMA_EIGHT {
+                tree_queries::desired_resources(&request).map(|report| {
+                    render::candidate_desired_resources(out, &report, format).map(|()| 0)
+                })
+            } else {
+                queries::desired_resources(&request)
+                    .map(|report| render::desired_resources(out, &report, format).map(|()| 0))
+            };
+            render_result(report, err)
         }
         args::ResourceCommand::DesiredShow {
             config,
@@ -660,22 +759,40 @@ fn run_resource(
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
-            match queries::desired_resources(&DeclarationRequest { context, root }) {
-                Ok(report) => match report
-                    .resources
-                    .iter()
-                    .find(|resource| resource.resource_id() == &resource_id)
-                {
-                    Some(resource) => {
-                        let facts = report
-                            .orchestration
-                            .iter()
-                            .find(|facts| facts.resource_id() == &resource_id);
-                        render::desired_resource(out, &report.root_profile, resource, facts)
-                            .map(|()| 0)
+            let request = DeclarationRequest { context, root };
+            let report = if SCHEMA_EIGHT {
+                tree_queries::desired_resources(&request)
+                    .map(|report| (report.existing, report.directory_copies))
+            } else {
+                queries::desired_resources(&request).map(|report| (report, Vec::new()))
+            };
+            match report {
+                Ok((report, trees)) => {
+                    let facts = report
+                        .orchestration
+                        .iter()
+                        .find(|facts| facts.resource_id() == &resource_id);
+                    if let Some(tree) = trees.iter().find(|tree| tree.resource_id == resource_id) {
+                        return render::desired_directory_copy(
+                            out,
+                            &report.root_profile,
+                            tree,
+                            facts,
+                        )
+                        .map(|()| 0);
                     }
-                    None => input_error(err, format!("unknown resource ID: {resource_id}")),
-                },
+                    match report
+                        .resources
+                        .iter()
+                        .find(|resource| resource.resource_id() == &resource_id)
+                    {
+                        Some(resource) => {
+                            render::desired_resource(out, &report.root_profile, resource, facts)
+                                .map(|()| 0)
+                        }
+                        None => input_error(err, format!("unknown resource ID: {resource_id}")),
+                    }
+                }
                 Err(error) => render_result(Err(error), err),
             }
         }
@@ -939,11 +1056,18 @@ fn task_state_exit_code(error: &crate::state::task_document::TaskDocumentError) 
 }
 
 fn resolver_exit_code(error: &crate::resolver::ResolverError) -> u8 {
+    use crate::inspection::directory_copy::TreeObservation;
     use crate::resolver::ResolverError;
     match error {
         ResolverError::ReadProfile { .. } | ResolverError::HomeDirectoryIo { .. } => 1,
         ResolverError::ProfileDiscoveryIo { source, .. }
             if source.kind() != io::ErrorKind::NotFound =>
+        {
+            1
+        }
+        ResolverError::DirectoryCopySource { source, .. }
+            if matches!(source.as_ref(), TreeObservation::Unavailable { source, .. }
+                if source.kind() != io::ErrorKind::NotFound) =>
         {
             1
         }
@@ -954,6 +1078,31 @@ fn resolver_exit_code(error: &crate::resolver::ResolverError) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::schema_generation::CURRENT_MANAGED_GENERATION;
+    use crate::schema_generation::current_profile;
+
+    #[test]
+    fn directory_copy_source_io_failure_preserves_inspection_exit_status() {
+        use crate::inspection::directory_copy::TreeObservation;
+        use crate::resolver::ResolverError;
+
+        let fixture = Fixture::new();
+        let path = crate::domain::paths::ResolvedPath::new(fixture.root.join("source")).unwrap();
+        for (kind, expected) in [
+            (io::ErrorKind::PermissionDenied, 1),
+            (io::ErrorKind::NotFound, 2),
+        ] {
+            let error = QueryError::Resolution(ResolverError::DirectoryCopySource {
+                path: path.clone(),
+                source: Box::new(TreeObservation::Unavailable {
+                    path: path.as_path().join("entry"),
+                    source: kind.into(),
+                }),
+            });
+            assert_eq!(query_exit_code(&error), expected);
+        }
+    }
 
     #[test]
     fn task_state_schema_gate_has_distinct_exit_status() {
@@ -978,7 +1127,7 @@ mod tests {
         fs::write(
             fixture.root.join("profiles/base.yaml"),
             format!(
-                "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /usr/bin/false, arguments: [] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /usr/bin/false, arguments: [] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
                 fixture.root.display(),
                 fixture.root.display(),
             ),
@@ -1044,7 +1193,7 @@ mod tests {
         fs::write(
             fixture.root.join("profiles/base.yaml"),
             format!(
-                "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
                 marker.display(),
                 fixture.root.display(),
                 fixture.root.display(),
@@ -1125,7 +1274,7 @@ mod tests {
         fs::write(
             fixture.root.join("profiles/base.yaml"),
             format!(
-                "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n  job:\n    type: task\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', \"touch '{}'\"] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /usr/bin/true, arguments: [] }} }}\n        working_directory: {}\n      persistent: true\n",
                 marker.display(),
                 fixture.root.display(),
                 fixture.root.display(),
@@ -1326,7 +1475,7 @@ mod tests {
             }
             fs::write(root.join("store/source"), "source").unwrap();
             fs::write(root.join("config.yaml"), "schema_version: 2\ndefault_profile: base\nprofile_discovery:\n  paths: [profiles]\nstores:\n  files:\n    type: local\n    properties:\n      path: store\n").unwrap();
-            fs::write(root.join("profiles/base.yaml"), "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n").unwrap();
+            fs::write(root.join("profiles/base.yaml"), current_profile!("\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n")).unwrap();
             Self { root }
         }
         fn machine(&self) -> MachinePaths {
@@ -2301,7 +2450,7 @@ mod tests {
         let fixture = Fixture::new();
         fs::write(
             fixture.root.join("profiles/base.yaml"),
-            r#"schema_version: 7
+            current_profile!(r#"
 id: base
 resources:
   job:
@@ -2314,7 +2463,7 @@ resources:
         run: { process: { executable: /usr/bin/true, arguments: [] } }
         working_directory: ~/
       persistent: true
-"#,
+"#),
         )
         .unwrap();
         let machine = fixture.machine();
@@ -2542,7 +2691,7 @@ resources:
         let fixture = Fixture::new();
         fs::write(
             fixture.root.join("profiles/base.yaml"),
-            r#"schema_version: 7
+            current_profile!(r#"
 id: base
 resources:
   job:
@@ -2555,7 +2704,7 @@ resources:
         run: { process: { executable: /bin/sh, arguments: [-c, "printf effect > effect; printf 'apply-output'"] } }
         working_directory: ~/
       persistent: true
-"#,
+"#),
         )
         .unwrap();
         let machine = fixture.machine();
@@ -2891,3 +3040,6 @@ resources:
         assert!(errors.is_empty());
     }
 }
+
+#[cfg(test)]
+mod migration_candidate_tests;

@@ -5,6 +5,7 @@ use std::fmt;
 
 use crate::domain::desired::ResolvedResource;
 use crate::domain::diagnostic::Diagnostic;
+use crate::domain::directory_copy::{DirectoryCopyAction, KnownDirectoryCopy};
 use crate::domain::directory_link::ResolvedDirectoryLink;
 use crate::domain::file_copy::ResolvedFileCopy;
 use crate::domain::file_link::{LinkTarget, ResolvedFileLink};
@@ -34,6 +35,9 @@ pub(crate) enum ActionKind {
     ReplaceDirectoryLink,
     RelocateDirectoryLink,
     RemoveDirectoryLink,
+    CreateDirectoryCopy,
+    ReplaceDirectoryCopy,
+    RemoveDirectoryCopy,
     RunTask,
     RemoveTask,
     ReleaseTask,
@@ -355,6 +359,51 @@ pub(crate) enum PlannedResourceAction {
     DirectoryLink(PlannedDirectoryLinkAction),
     ReplaceEffect(PlannedEffectHandoff),
     Task(Box<PlannedTaskAction>),
+    DirectoryCopy(Box<PlannedDirectoryCopyAction>),
+}
+
+/// A whole tree occupies one plan and graph position.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PlannedDirectoryCopyAction {
+    Mutation(DirectoryCopyAction),
+    Noop(KnownDirectoryCopy),
+}
+
+impl PlannedDirectoryCopyAction {
+    fn kind(&self) -> ActionKind {
+        match self {
+            Self::Mutation(DirectoryCopyAction::Create { .. }) => ActionKind::CreateDirectoryCopy,
+            Self::Mutation(DirectoryCopyAction::Replace { .. }) => ActionKind::ReplaceDirectoryCopy,
+            Self::Mutation(DirectoryCopyAction::Remove(_)) => ActionKind::RemoveDirectoryCopy,
+            Self::Mutation(DirectoryCopyAction::ForgetMissing(_)) => ActionKind::ForgetMissing,
+            Self::Noop(_) => ActionKind::Noop,
+        }
+    }
+
+    fn effect(&self) -> &KnownDirectoryCopy {
+        match self {
+            Self::Mutation(
+                DirectoryCopyAction::Create { final_effect, .. }
+                | DirectoryCopyAction::Replace { final_effect, .. },
+            ) => final_effect,
+            Self::Mutation(
+                DirectoryCopyAction::Remove(old) | DirectoryCopyAction::ForgetMissing(old),
+            )
+            | Self::Noop(old) => old,
+        }
+    }
+
+    fn reason(&self) -> ActionReason {
+        match self {
+            Self::Mutation(DirectoryCopyAction::Create { .. }) => ActionReason::TargetMissing,
+            Self::Mutation(DirectoryCopyAction::Replace { .. }) => ActionReason::SourceChanged,
+            Self::Mutation(DirectoryCopyAction::Remove(_)) => ActionReason::StaleResource,
+            Self::Mutation(DirectoryCopyAction::ForgetMissing(_)) => {
+                ActionReason::StaleResourceTargetMissing
+            }
+            Self::Noop(_) => ActionReason::AlreadySatisfied,
+        }
+    }
 }
 
 /// A task action selected from prevalidated Desired, Known, and typed Actual facts.
@@ -632,9 +681,10 @@ impl PlannedResourceAction {
     /// Maps this concrete lifecycle action to the one closed graph role.
     pub(crate) fn action_role(&self) -> Option<ActionRole> {
         Some(match self.kind() {
-            ActionKind::CreateLink | ActionKind::CreateCopy | ActionKind::CreateDirectoryLink => {
-                ActionRole::CurrentCreate
-            }
+            ActionKind::CreateLink
+            | ActionKind::CreateCopy
+            | ActionKind::CreateDirectoryLink
+            | ActionKind::CreateDirectoryCopy => ActionRole::CurrentCreate,
             ActionKind::RunTask => {
                 if matches!(self, Self::Task(action) if matches!(action.as_ref(), PlannedTaskAction::Run { previous: None, .. }))
                 {
@@ -648,11 +698,13 @@ impl PlannedResourceAction {
             | ActionKind::ReplaceCopy
             | ActionKind::RelocateCopy
             | ActionKind::ReplaceDirectoryLink
-            | ActionKind::RelocateDirectoryLink => ActionRole::CurrentChange,
+            | ActionKind::RelocateDirectoryLink
+            | ActionKind::ReplaceDirectoryCopy => ActionRole::CurrentChange,
             ActionKind::ReplaceOwnership | ActionKind::ReplaceEffect => ActionRole::CurrentHandoff,
             ActionKind::RemoveLink
             | ActionKind::RemoveCopy
             | ActionKind::RemoveDirectoryLink
+            | ActionKind::RemoveDirectoryCopy
             | ActionKind::RemoveTask
             | ActionKind::ReleaseTask => ActionRole::StaleRemove,
             ActionKind::ForgetMissing => ActionRole::ForgetMissing,
@@ -667,6 +719,7 @@ impl PlannedResourceAction {
             Self::DirectoryLink(action) => action.kind(),
             Self::ReplaceEffect(_) => ActionKind::ReplaceEffect,
             Self::Task(action) => action.kind(),
+            Self::DirectoryCopy(action) => action.kind(),
         }
     }
 
@@ -677,6 +730,7 @@ impl PlannedResourceAction {
             Self::DirectoryLink(action) => action.resource_id(),
             Self::ReplaceEffect(action) => action.resource_id(),
             Self::Task(action) => action.resource_id(),
+            Self::DirectoryCopy(action) => &action.effect().resource_id,
         }
     }
 
@@ -687,6 +741,7 @@ impl PlannedResourceAction {
             Self::FileCopy(action) => action.reason(),
             Self::DirectoryLink(action) => action.reason(),
             Self::ReplaceEffect(action) => action.reason(),
+            Self::DirectoryCopy(action) => action.reason(),
             Self::Task(action) => match action.as_ref() {
                 PlannedTaskAction::Run { .. } => ActionReason::TaskUnsatisfied,
                 PlannedTaskAction::Remove { .. } => ActionReason::StaleResource,
@@ -702,6 +757,7 @@ impl PlannedResourceAction {
             Self::FileCopy(action) => action.touched_targets(),
             Self::DirectoryLink(action) => action.touched_targets(),
             Self::ReplaceEffect(action) => action.touched_targets(),
+            Self::DirectoryCopy(action) => vec![&action.effect().definition.target_path],
             Self::Task(_) => Vec::new(),
         }
     }
@@ -713,7 +769,7 @@ impl PlannedResourceAction {
             Self::FileCopy(action) => action.preconditions(),
             Self::DirectoryLink(action) => action.preconditions(),
             Self::ReplaceEffect(action) => action.preconditions(),
-            Self::Task(_) => Vec::new(),
+            Self::Task(_) | Self::DirectoryCopy(_) => Vec::new(),
         }
     }
 
@@ -724,7 +780,7 @@ impl PlannedResourceAction {
             Self::FileCopy(action) => action.postconditions(),
             Self::DirectoryLink(action) => action.postconditions(),
             Self::ReplaceEffect(action) => action.postconditions(),
-            Self::Task(_) => Vec::new(),
+            Self::Task(_) | Self::DirectoryCopy(_) => Vec::new(),
         }
     }
 
@@ -735,7 +791,7 @@ impl PlannedResourceAction {
             Self::FileCopy(action) => action.known_state_update().map(Into::into),
             Self::DirectoryLink(action) => action.known_state_update(),
             Self::ReplaceEffect(action) => Some(action.known_state_update()),
-            Self::Task(_) => None,
+            Self::Task(_) | Self::DirectoryCopy(_) => None,
         }
     }
 
@@ -745,7 +801,7 @@ impl PlannedResourceAction {
             Self::FileLink(action) => action.replaced_resource_id(),
             Self::FileCopy(_) | Self::ReplaceEffect(_) => None,
             Self::DirectoryLink(action) => action.replaced_resource_id(),
-            Self::Task(_) => None,
+            Self::Task(_) | Self::DirectoryCopy(_) => None,
         }
     }
 }
@@ -1219,7 +1275,8 @@ impl Plan {
                 PlannedResourceAction::FileCopy(_)
                 | PlannedResourceAction::DirectoryLink(_)
                 | PlannedResourceAction::ReplaceEffect(_)
-                | PlannedResourceAction::Task(_) => None,
+                | PlannedResourceAction::Task(_)
+                | PlannedResourceAction::DirectoryCopy(_) => None,
             })
             .collect();
 

@@ -32,6 +32,10 @@ use windows as platform;
 #[cfg(not(any(unix, windows)))]
 compile_error!("Loadout v0.2 supports only Unix and Windows filesystems");
 
+/// Executor-provided proof checked at a retained-parent mutation boundary.
+pub(crate) type MutationCheck =
+    std::sync::Arc<dyn Fn(&ResolvedPath) -> io::Result<()> + Send + Sync>;
+
 /// The no-follow kind of one filesystem entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NoFollowEntryKind {
@@ -75,7 +79,7 @@ pub(crate) fn is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
 }
 
 /// Platform identity of a regular file or directory, separate from its path.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EntryIdentity {
     #[cfg(unix)]
     id: (u64, u64),
@@ -404,3 +408,6 @@ mod tests {
         assert_eq!(fs::read_to_string(target.as_ref()).unwrap(), "unmanaged");
     }
 }
+
+#[allow(dead_code)]
+pub(crate) mod tree;

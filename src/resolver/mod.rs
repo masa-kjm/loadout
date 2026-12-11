@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 
 use crate::declaration::environment_config::EnvironmentConfig;
 use crate::declaration::profile::{
-    FileKind, FileOperation, ParameterValue, ProfileDeclaration, ProfileParseError,
-    ValueOrReference, parse_kind, parse_operation,
+    FileKind, FileOperation, ParameterValue, ProfileDeclaration, ProfileGeneration,
+    ProfileParseError, ValueOrReference, parse_kind, parse_operation,
 };
 use crate::domain::desired::{
     ResolvedDesired, ResolvedDesiredError, ResolvedOrchestration, ResolvedResource,
@@ -32,6 +32,10 @@ use crate::inspection::source::{
     resolve_store_root, verify_directory_source_for_execution, verify_regular_source,
 };
 
+#[allow(dead_code)]
+pub(crate) mod claims;
+#[allow(dead_code)]
+pub(crate) mod directory_copy;
 mod task;
 use task::ResolvedTaskInput;
 pub(crate) use task::{TaskSourceProof, TaskSourceRole};
@@ -84,6 +88,13 @@ impl ResolvedApplyInput {
                     .iter()
                     .filter_map(|resource| resource.target_path().map(ResolvedPath::as_path)),
             )
+    }
+
+    pub(crate) fn extend_task_artifact_exclusions(
+        &mut self,
+        paths: impl IntoIterator<Item = ResolvedPath>,
+    ) {
+        self.task_artifact_exclusions.extend(paths);
     }
 
     fn into_desired(self) -> ResolvedDesired {
@@ -147,7 +158,15 @@ pub(crate) fn discovered_roots(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
 ) -> Result<Vec<ProfileId>, ResolverError> {
-    let profiles = discover_profiles_impl(context, environment, true)?;
+    discovered_roots_for_generation(context, environment, ProfileGeneration::Current)
+}
+
+pub(crate) fn discovered_roots_for_generation(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    generation: ProfileGeneration,
+) -> Result<Vec<ProfileId>, ResolverError> {
+    let profiles = discover_profiles_for_generation(context, environment, true, generation)?;
     resolve_stores(context, environment)?;
     Ok(profiles
         .into_iter()
@@ -279,7 +298,15 @@ pub(crate) fn declared_profiles(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
 ) -> Result<Vec<DeclaredProfile>, ResolverError> {
-    discover_profiles_impl(context, environment, true)?
+    declared_profiles_for_generation(context, environment, ProfileGeneration::Current)
+}
+
+pub(crate) fn declared_profiles_for_generation(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    generation: ProfileGeneration,
+) -> Result<Vec<DeclaredProfile>, ResolverError> {
+    discover_profiles_for_generation(context, environment, true, generation)?
         .into_values()
         .map(|profile| {
             let resources = profile
@@ -371,12 +398,48 @@ pub(crate) fn validate_migration_inventory(
     target_generation: u32,
     default_profile: Option<&str>,
 ) -> Result<(), ResolverError> {
+    validate_migration_inventory_for_generation(
+        context,
+        environment,
+        declarations,
+        target_generation,
+        default_profile,
+        &BTreeSet::new(),
+    )
+}
+
+pub(crate) fn validate_directory_copy_migration_inventory(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    declarations: &BTreeMap<ProfileId, (ProfileDeclaration, PathBuf)>,
+    default_profile: Option<&str>,
+    schema_eight_profiles: &BTreeSet<ProfileId>,
+) -> Result<(), ResolverError> {
+    validate_migration_inventory_for_generation(
+        context,
+        environment,
+        declarations,
+        8,
+        default_profile,
+        schema_eight_profiles,
+    )
+}
+
+fn validate_migration_inventory_for_generation(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    declarations: &BTreeMap<ProfileId, (ProfileDeclaration, PathBuf)>,
+    target_generation: u32,
+    default_profile: Option<&str>,
+    schema_eight_profiles: &BTreeSet<ProfileId>,
+) -> Result<(), ResolverError> {
     let profiles = declarations
         .iter()
         .map(|(id, (declaration, path))| {
             Ok((
                 id.clone(),
                 DiscoveredProfile {
+                    declared_path: path.clone(),
                     declaration: declaration.clone(),
                     file_path: ResolvedPath::new(path.clone())
                         .map_err(ResolverError::InvalidPath)?,
@@ -402,6 +465,52 @@ pub(crate) fn validate_migration_inventory(
         }
         let result = (|| -> Result<Vec<ResolvedInstance>, ResolverError> {
             let instances = compose_instances(root, &profiles)?;
+            if target_generation == 8 {
+                let generation = ProfileGeneration::DirectoryCopyCandidate;
+                let declarations = bind_declarations(
+                    context,
+                    environment,
+                    Some(root.as_str()),
+                    profiles.clone(),
+                    generation,
+                    false,
+                )?;
+                directory_copy::validate_target_claims(&declarations.claim_context(context)?)?;
+                // Bind file Sources and validate Task bindings without observing trees or launching Tasks.
+                let (_, resources, _, _, _, _) = resolve_bound_inputs(
+                    context,
+                    declarations,
+                    generation,
+                    TaskResolution::Migration,
+                )?;
+                let schema_eight_instances = instances
+                    .iter()
+                    .filter(|instance| schema_eight_profiles.contains(&instance.definition))
+                    .map(|instance| instance.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                for resource in resources {
+                    if resource.effect == FileEffect::DirectoryCopy {
+                        let id = resource.resource_id.as_str();
+                        if !id
+                            .match_indices('/')
+                            .any(|(end, _)| schema_eight_instances.contains(&id[..end]))
+                        {
+                            return Err(ResolverError::InvalidMigrationCandidate {
+                                root: root.clone(),
+                                reason: format!(
+                                    "legacy profile bindings resolve {id} to directory copy, which requires a schema-8 declaration or binding"
+                                ),
+                            });
+                        }
+                        crate::domain::directory_copy::DirectoryCopyDefinition::new(
+                            resource.source_path,
+                            resource.target_path,
+                        )
+                        .map_err(ResolverError::InvalidDirectoryCopyDefinition)?;
+                    }
+                }
+                return Ok(instances);
+            }
             resolve_orchestration(&instances, &profiles)?;
             let protected_store_paths = if target_generation >= 6 {
                 let stores = resolve_stores(context, environment)?;
@@ -530,12 +639,20 @@ pub(crate) fn validate_migration_inventory(
                             })?;
                         let resource_id =
                             FullyQualifiedResourceId::in_instance(&instance.name, &local_id);
-                        task::resolve_task(
-                            resource_id,
+                        task::validate_migration_task(
+                            &resource_id,
                             resource.properties(),
                             instance,
                             context,
-                            stores,
+                            &mut |id, resource_id| {
+                                stores
+                                    .get(id)
+                                    .map(|store| store.root.clone())
+                                    .ok_or_else(|| ResolverError::MissingStore {
+                                        resource_id: resource_id.clone(),
+                                        store_id: id.clone(),
+                                    })
+                            },
                         )?;
                     }
                 }
@@ -555,6 +672,7 @@ pub(crate) fn validate_migration_inventory(
                 // This profile needs a phase supplied by an enclosing root.
                 continue;
             }
+            Err(error @ ResolverError::InvalidMigrationCandidate { .. }) => return Err(error),
             Err(error) if target_generation >= 6 => {
                 return Err(ResolverError::InvalidMigrationCandidate {
                     root: root.clone(),
@@ -685,12 +803,34 @@ fn resolve_for_apply_impl(
         checked_instances,
         task_artifact_exclusions,
     ) = resolve_resource_inputs(context, environment, selected_root_profile, allow_tasks)?;
+    build_apply_input(
+        root_profile,
+        resources
+            .into_iter()
+            .map(|resource| resolve_file_resource(resource, FileResolutionMode::Apply)),
+        tasks,
+        orchestration,
+        checked_instances,
+        task_artifact_exclusions,
+    )
+}
+
+fn build_apply_input(
+    root_profile: ProfileId,
+    resources: impl IntoIterator<
+        Item = Result<(ResolvedResource, Option<FileSourceProof>), ResolverError>,
+    >,
+    tasks: Vec<ResolvedTaskInput>,
+    orchestration: ResolvedOrchestration,
+    checked_instances: Vec<String>,
+    task_artifact_exclusions: Vec<ResolvedPath>,
+) -> Result<ResolvedApplyInput, ResolverError> {
     let mut resolved_resources = Vec::new();
     let mut verified_sources = BTreeMap::new();
     let mut verified_directory_sources = BTreeMap::new();
     let mut verified_task_sources = BTreeMap::new();
     for resource in resources {
-        let (resolved, proof) = resolve_file_resource(resource, FileResolutionMode::Apply)?;
+        let (resolved, proof) = resource?;
         match proof {
             Some(FileSourceProof::Regular(source)) => {
                 verified_sources.insert(resolved.resource_id().clone(), source);
@@ -728,10 +868,12 @@ pub(crate) fn resolve_with_tasks(
     resolve_for_apply_impl(context, environment, selected_root_profile, true)
 }
 
-enum FileEffect {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FileEffect {
     Link,
     Copy,
     DirectoryLink,
+    DirectoryCopy,
 }
 
 struct BoundFileResource {
@@ -743,6 +885,7 @@ struct BoundFileResource {
     source_components: SourceRelativePath,
 }
 
+#[derive(Clone, Copy)]
 enum FileResolutionMode {
     Desired,
     Apply,
@@ -800,6 +943,10 @@ fn resolve_file_resource(
                 Some(FileSourceProof::Regular(source)),
             ))
         }
+        FileEffect::DirectoryCopy => Err(ResolverError::UnsupportedFileOperation {
+            resource_id,
+            operation: "directory copy",
+        }),
         FileEffect::DirectoryLink => {
             let source = verify_directory_source_for_execution(&store_root, &source_components)
                 .map_err(source_error)?;
@@ -839,6 +986,195 @@ fn resolve_resource_inputs(
     allow_tasks: bool,
 ) -> Result<ResolvedResourceInputs, ResolverError> {
     let profiles = discover_profiles_impl(context, environment, allow_tasks)?;
+    bind_resource_inputs(
+        context,
+        environment,
+        selected_root_profile,
+        profiles,
+        ProfileGeneration::Current,
+    )
+}
+
+fn bind_resource_inputs(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root_profile: Option<&str>,
+    profiles: BTreeMap<ProfileId, DiscoveredProfile>,
+    generation: ProfileGeneration,
+) -> Result<ResolvedResourceInputs, ResolverError> {
+    let declarations = bind_declarations(
+        context,
+        environment,
+        selected_root_profile,
+        profiles,
+        generation,
+        false,
+    )?;
+    resolve_bound_inputs(context, declarations, generation, TaskResolution::Runtime)
+}
+
+enum TaskResolution {
+    Runtime,
+    Migration,
+}
+
+fn resolve_bound_inputs(
+    context: &ResolverContext,
+    declarations: DeclarationInputs,
+    generation: ProfileGeneration,
+    task_resolution: TaskResolution,
+) -> Result<ResolvedResourceInputs, ResolverError> {
+    let DeclarationInputs {
+        root_profile,
+        resources,
+        tasks,
+        checked_instances,
+        orchestration,
+        stores,
+        protected_paths,
+        ..
+    } = declarations;
+    // Existing file effects and Task artifacts keep exclusions against every configured store.
+    let verify_store_inventory = generation == ProfileGeneration::Current
+        || !tasks.is_empty()
+        || resources
+            .iter()
+            .any(|resource| resource.effect != FileEffect::DirectoryCopy);
+    let referenced = resources
+        .iter()
+        .map(|resource| &resource.store_id)
+        .collect::<BTreeSet<_>>();
+    let physical_stores = stores
+        .iter()
+        .filter(|(id, _)| verify_store_inventory || referenced.contains(id))
+        .map(|(id, path)| {
+            let store = verify_bound_store(id, path)?;
+            Ok((id.clone(), store))
+        })
+        .collect::<Result<BTreeMap<_, _>, ResolverError>>()?;
+    let resources = resources
+        .into_iter()
+        .map(|resource| {
+            let FileDeclarationInput {
+                resource_id,
+                effect,
+                target_path,
+                store_id,
+                source_components,
+            } = resource;
+            protected_paths.ensure_target_allowed(&target_path, &physical_stores)?;
+            let store = &physical_stores[&store_id];
+            let source_path = bind_source_path(&store.root, &source_components)?;
+            if source_path == target_path {
+                return Err(ResolverError::InvalidResolvedFileLink(
+                    ResolvedFileLinkError::SourceEqualsTarget,
+                ));
+            }
+            Ok(BoundFileResource {
+                resource_id,
+                effect,
+                source_path,
+                target_path,
+                store_root: store.root.clone(),
+                source_components,
+            })
+        })
+        .collect::<Result<Vec<_>, ResolverError>>()?;
+    let mut task_store = |id: &StoreId, resource_id: &FullyQualifiedResourceId| {
+        physical_stores
+            .get(id)
+            .map(|store| store.root.clone())
+            .ok_or_else(|| ResolverError::MissingStore {
+                resource_id: resource_id.clone(),
+                store_id: id.clone(),
+            })
+    };
+    let task_resources = match task_resolution {
+        TaskResolution::Runtime => resolve_bound_tasks(context, tasks, task_store)?,
+        TaskResolution::Migration => {
+            for (id, instance, properties) in tasks {
+                task::validate_migration_task(
+                    &id,
+                    &properties,
+                    &instance,
+                    context,
+                    &mut task_store,
+                )?;
+            }
+            Vec::new()
+        }
+    };
+    let task_artifact_exclusions = physical_stores
+        .values()
+        .map(|store| store.root.as_path().clone())
+        .chain(std::iter::once(context.state_directory.clone()))
+        .chain(
+            context
+                .runtime_config_path
+                .as_path()
+                .parent()
+                .and_then(|parent| ResolvedPath::new(parent).ok()),
+        )
+        .collect();
+    Ok((
+        root_profile,
+        resources,
+        task_resources,
+        orchestration,
+        checked_instances,
+        task_artifact_exclusions,
+    ))
+}
+
+struct FileDeclarationInput {
+    resource_id: FullyQualifiedResourceId,
+    effect: FileEffect,
+    target_path: ResolvedPath,
+    store_id: StoreId,
+    source_components: SourceRelativePath,
+}
+
+type BoundTaskDeclaration = (
+    FullyQualifiedResourceId,
+    ResolvedInstance,
+    crate::declaration::task::TaskProperties,
+);
+
+struct DeclarationInputs {
+    root_profile: ProfileId,
+    resources: Vec<FileDeclarationInput>,
+    tasks: Vec<BoundTaskDeclaration>,
+    orchestration: ResolvedOrchestration,
+    checked_instances: Vec<String>,
+    stores: BTreeMap<StoreId, PathBuf>,
+    protected_paths: ProtectedPaths,
+    declared_profiles: Vec<PathBuf>,
+}
+
+fn resolve_bound_tasks(
+    context: &ResolverContext,
+    tasks: Vec<BoundTaskDeclaration>,
+    mut store: impl FnMut(
+        &StoreId,
+        &FullyQualifiedResourceId,
+    ) -> Result<PhysicalStoreRoot, ResolverError>,
+) -> Result<Vec<ResolvedTaskInput>, ResolverError> {
+    tasks
+        .into_iter()
+        .map(|(id, instance, properties)| {
+            task::resolve_task(id, &properties, &instance, context, &mut store)
+        })
+        .collect()
+}
+
+fn bind_declarations(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root_profile: Option<&str>,
+    profiles: BTreeMap<ProfileId, DiscoveredProfile>,
+    generation: ProfileGeneration,
+    recovery: bool,
+) -> Result<DeclarationInputs, ResolverError> {
     let root_profile = select_root_profile(environment, selected_root_profile, &profiles)?;
     let composed_profiles = compose_instances(&root_profile, &profiles)?;
     let checked_instances = composed_profiles
@@ -846,15 +1182,15 @@ fn resolve_resource_inputs(
         .map(|instance| instance.name.to_string())
         .collect();
     let orchestration = resolve_orchestration(&composed_profiles, &profiles)?;
-    let stores = resolve_stores(context, environment)?;
+    let stores = bind_store_paths(context, environment)?;
     let profile_paths = profiles
         .values()
         .map(|profile| profile.file_path.clone())
         .collect::<Vec<_>>();
-    let protected_paths = ProtectedPaths::new(context, profile_paths)?;
+    let protected_paths = ProtectedPaths::bind(context, profile_paths, recovery)?;
 
     let mut resources = Vec::new();
-    let mut task_resources = Vec::new();
+    let mut tasks = Vec::new();
     for instance in composed_profiles {
         let profile = profiles
             .get(&instance.definition)
@@ -897,6 +1233,11 @@ fn resolve_resource_inputs(
                 (FileKind::File, FileOperation::Link) => FileEffect::Link,
                 (FileKind::File, FileOperation::Copy) => FileEffect::Copy,
                 (FileKind::Directory, FileOperation::Link) => FileEffect::DirectoryLink,
+                (FileKind::Directory, FileOperation::Copy)
+                    if generation == ProfileGeneration::DirectoryCopyCandidate =>
+                {
+                    FileEffect::DirectoryCopy
+                }
                 (FileKind::Directory, FileOperation::Copy) => {
                     return Err(ResolverError::InvalidPropertyValue {
                         defining_profile: profile.declaration.id().to_owned(),
@@ -914,40 +1255,35 @@ fn resolve_resource_inputs(
                     source,
                 }
             })?;
-            let store = stores
-                .get(&store_id)
-                .ok_or_else(|| ResolverError::MissingStore {
-                    resource_id: resource_id.clone(),
+            if !stores.contains_key(&store_id) {
+                return Err(ResolverError::MissingStore {
+                    resource_id,
                     store_id,
-                })?;
+                });
+            }
             let source_components = parse_source_path(&resolve_string(
                 properties.source().path(),
                 &instance,
                 profile.declaration.id(),
                 "source.path",
             )?)?;
-            let target_path = bind_target_path(
-                &resolve_string(
-                    properties.target(),
-                    &instance,
-                    profile.declaration.id(),
-                    "target",
-                )?,
-                context,
+            let raw_target = resolve_string(
+                properties.target(),
+                &instance,
+                profile.declaration.id(),
+                "target",
             )?;
-            protected_paths.ensure_target_allowed(&target_path, &stores)?;
-            let source_path = bind_source_path(&store.root, &source_components)?;
-            if source_path == target_path {
-                return Err(ResolverError::InvalidResolvedFileLink(
-                    ResolvedFileLinkError::SourceEqualsTarget,
-                ));
-            }
-            resources.push(BoundFileResource {
+            let target_path = match effect {
+                FileEffect::DirectoryCopy => {
+                    directory_copy::bind_target(&raw_target, &protected_paths)?
+                }
+                _ => bind_target_path(&raw_target, context)?,
+            };
+            resources.push(FileDeclarationInput {
                 resource_id,
                 effect,
-                source_path,
                 target_path,
-                store_root: store.root.clone(),
+                store_id,
                 source_components,
             });
         }
@@ -960,39 +1296,27 @@ fn resolve_resource_inputs(
                 }
             })?;
             let resource_id = FullyQualifiedResourceId::in_instance(&instance.name, &local);
-            task_resources.push(task::resolve_task(
-                resource_id,
-                resource.properties(),
-                &instance,
-                context,
-                &stores,
-            )?);
+            tasks.push((resource_id, instance.clone(), resource.properties().clone()));
         }
     }
-    let task_artifact_exclusions = stores
-        .values()
-        .map(|store| store.root.as_path().clone())
-        .chain(std::iter::once(context.state_directory.clone()))
-        .chain(
-            context
-                .runtime_config_path
-                .as_path()
-                .parent()
-                .and_then(|parent| ResolvedPath::new(parent).ok()),
-        )
-        .collect();
-    Ok((
+    Ok(DeclarationInputs {
         root_profile,
         resources,
-        task_resources,
+        tasks,
         orchestration,
         checked_instances,
-        task_artifact_exclusions,
-    ))
+        stores,
+        protected_paths,
+        declared_profiles: profiles
+            .values()
+            .map(|profile| profile.declared_path.clone())
+            .collect(),
+    })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct DiscoveredProfile {
+    declared_path: PathBuf,
     declaration: ProfileDeclaration,
     file_path: ResolvedPath,
 }
@@ -1008,6 +1332,20 @@ fn discover_profiles_impl(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
     allow_tasks: bool,
+) -> Result<BTreeMap<ProfileId, DiscoveredProfile>, ResolverError> {
+    discover_profiles_for_generation(
+        context,
+        environment,
+        allow_tasks,
+        ProfileGeneration::Current,
+    )
+}
+
+fn discover_profiles_for_generation(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    allow_tasks: bool,
+    generation: ProfileGeneration,
 ) -> Result<BTreeMap<ProfileId, DiscoveredProfile>, ResolverError> {
     #[cfg(test)]
     crate::test_support::assert_desired_dependencies_allowed();
@@ -1075,11 +1413,15 @@ fn discover_profiles_impl(
                     path: profile_path.clone(),
                     source,
                 })?;
-            let declaration = ProfileDeclaration::parse(&yaml).map_err(|source| {
-                ResolverError::InvalidProfileSchema {
-                    path: profile_path.clone(),
-                    source,
+            let declaration = match generation {
+                ProfileGeneration::Current => ProfileDeclaration::parse(&yaml),
+                ProfileGeneration::DirectoryCopyCandidate => {
+                    ProfileDeclaration::parse_generation(&yaml, generation)
                 }
+            }
+            .map_err(|source| ResolverError::InvalidProfileSchema {
+                path: profile_path.clone(),
+                source,
             })?;
             if !allow_tasks && declaration.has_tasks() {
                 return Err(ResolverError::TaskNotEnabled { path: profile_path });
@@ -1100,9 +1442,11 @@ fn discover_profiles_impl(
                     }
                 })?;
             }
+            let declared_path = discovery_path.join(entry.file_name());
             let file_path = ResolvedPath::from_platform_canonicalized(profile_path)
                 .map_err(ResolverError::InvalidPath)?;
             candidates.entry(id).or_default().push(DiscoveredProfile {
+                declared_path,
                 declaration,
                 file_path,
             });
@@ -1860,6 +2204,27 @@ fn resolve_stores(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
 ) -> Result<BTreeMap<StoreId, ResolvedStore>, ResolverError> {
+    bind_store_paths(context, environment)?
+        .into_iter()
+        .map(|(id, path)| {
+            let store = verify_bound_store(&id, &path)?;
+            Ok((id, store))
+        })
+        .collect()
+}
+
+fn verify_bound_store(id: &StoreId, path: &Path) -> Result<ResolvedStore, ResolverError> {
+    let root = resolve_store_root(path).map_err(|source| ResolverError::StoreVerification {
+        store_id: id.clone(),
+        source,
+    })?;
+    Ok(ResolvedStore { root })
+}
+
+fn bind_store_paths(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+) -> Result<BTreeMap<StoreId, PathBuf>, ResolverError> {
     let config_directory = context
         .environment_config_path
         .as_ref()
@@ -1876,13 +2241,7 @@ fn resolve_stores(
             }
         })?;
         let declared_root = bind_configuration_path(store.path(), config_directory, context)?;
-        let root = resolve_store_root(&declared_root).map_err(|source| {
-            ResolverError::StoreVerification {
-                store_id: store_id.clone(),
-                source,
-            }
-        })?;
-        stores.insert(store_id, ResolvedStore { root });
+        stores.insert(store_id, declared_root);
     }
 
     Ok(stores)
@@ -1935,8 +2294,12 @@ fn bind_target_path(
     raw_target: &str,
     context: &ResolverContext,
 ) -> Result<ResolvedPath, ResolverError> {
+    bind_target_below(raw_target, &context.home_directory)
+}
+
+fn bind_target_below(raw_target: &str, home: &ResolvedPath) -> Result<ResolvedPath, ResolverError> {
     let raw_path = if let Some(relative_to_home) = raw_target.strip_prefix("~/") {
-        context.home_directory.as_ref().join(relative_to_home)
+        home.as_ref().join(relative_to_home)
     } else {
         let path = Path::new(raw_target);
         if !path.is_absolute() {
@@ -1964,10 +2327,7 @@ fn bind_target_path(
     }
 
     let target_path = ResolvedPath::new(raw_path).map_err(ResolverError::InvalidPath)?;
-    if !target_path
-        .as_ref()
-        .starts_with(context.home_directory.as_ref())
-    {
+    if !target_path.as_ref().starts_with(home.as_ref()) {
         return Err(ResolverError::TargetOutsideHome { target_path });
     }
     Ok(target_path)
@@ -1976,6 +2336,7 @@ fn bind_target_path(
 struct ProtectedPaths {
     declared_home: ResolvedPath,
     canonical_home: ResolvedPath,
+    home_bound: bool,
     runtime_config_path: ResolvedPath,
     environment_config_path: ResolvedPath,
     runtime_config_directory: ResolvedPath,
@@ -1988,7 +2349,19 @@ impl ProtectedPaths {
         context: &ResolverContext,
         profile_paths: Vec<ResolvedPath>,
     ) -> Result<Self, ResolverError> {
-        let canonical_home = canonical_home_directory(&context.home_directory)?;
+        Self::bind(context, profile_paths, false)
+    }
+
+    fn bind(
+        context: &ResolverContext,
+        profile_paths: Vec<ResolvedPath>,
+        recovery: bool,
+    ) -> Result<Self, ResolverError> {
+        let (canonical_home, home_bound) = match canonical_home_directory(&context.home_directory) {
+            Ok(home) => (home, true),
+            Err(_) if recovery => (context.home_directory.clone(), false),
+            Err(error) => return Err(error),
+        };
         let runtime_config_path = resolve_home_alias(
             &context.home_directory,
             &canonical_home,
@@ -2017,6 +2390,7 @@ impl ProtectedPaths {
         Ok(Self {
             declared_home: context.home_directory.clone(),
             canonical_home,
+            home_bound,
             runtime_config_path,
             environment_config_path,
             runtime_config_directory,
@@ -2091,7 +2465,9 @@ impl ProtectedPaths {
     }
 }
 
-fn canonical_home_directory(home_directory: &ResolvedPath) -> Result<ResolvedPath, ResolverError> {
+pub(crate) fn canonical_home_directory(
+    home_directory: &ResolvedPath,
+) -> Result<ResolvedPath, ResolverError> {
     let canonical_home = fs::canonicalize(home_directory.as_ref()).map_err(|source| {
         ResolverError::HomeDirectoryIo {
             path: home_directory.as_ref().to_path_buf(),
@@ -2112,7 +2488,7 @@ fn canonical_home_directory(home_directory: &ResolvedPath) -> Result<ResolvedPat
     ResolvedPath::from_platform_canonicalized(canonical_home).map_err(ResolverError::InvalidPath)
 }
 
-fn resolve_home_alias(
+pub(crate) fn resolve_home_alias(
     declared_home: &ResolvedPath,
     canonical_home: &ResolvedPath,
     path: &ResolvedPath,
@@ -2256,6 +2632,11 @@ pub(crate) enum ResolverError {
         resource_id: FullyQualifiedResourceId,
         source: SourceVerificationError,
     },
+    InvalidDirectoryCopyDefinition(crate::domain::hashes::CanonicalHashError),
+    DirectoryCopySource {
+        path: ResolvedPath,
+        source: Box<crate::inspection::directory_copy::TreeObservation>,
+    },
     InvalidTargetPath {
         value: String,
     },
@@ -2265,6 +2646,10 @@ pub(crate) enum ResolverError {
     ProtectedTarget {
         target_path: ResolvedPath,
         protected_by: &'static str,
+    },
+    TargetOverlapsProtectedPath {
+        target_path: ResolvedPath,
+        protected_path: ResolvedPath,
     },
     UnsupportedFileOperation {
         resource_id: FullyQualifiedResourceId,
@@ -2480,6 +2865,10 @@ impl fmt::Display for ResolverError {
                 formatter,
                 "resource {resource_id} has invalid source: {source}"
             ),
+            Self::InvalidDirectoryCopyDefinition(error) => error.fmt(formatter),
+            Self::DirectoryCopySource { path, source } => {
+                write!(formatter, "invalid Directory Copy Source {path}: {source}")
+            }
             Self::InvalidTargetPath { value } => write!(formatter, "invalid target path: {value}"),
             Self::TargetOutsideHome { target_path } => {
                 write!(
@@ -2493,6 +2882,13 @@ impl fmt::Display for ResolverError {
             } => write!(
                 formatter,
                 "target {target_path} is protected {protected_by}"
+            ),
+            Self::TargetOverlapsProtectedPath {
+                target_path,
+                protected_path,
+            } => write!(
+                formatter,
+                "Directory Copy Target {target_path} overlaps protected path {protected_path}"
             ),
             Self::UnsupportedFileOperation {
                 resource_id,
@@ -2520,6 +2916,8 @@ impl fmt::Display for ResolverError {
 impl std::error::Error for ResolverError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::InvalidDirectoryCopyDefinition(source) => Some(source),
+            Self::DirectoryCopySource { source, .. } => Some(source.as_ref()),
             Self::InvalidPath(error) => Some(error),
             Self::HomeDirectoryIo { source, .. } => Some(source),
             Self::ProfileDiscoveryIo { source, .. } | Self::ReadProfile { source, .. } => {
@@ -2566,6 +2964,7 @@ impl std::error::Error for ResolverError {
             | Self::InvalidTargetPath { .. }
             | Self::TargetOutsideHome { .. }
             | Self::ProtectedTarget { .. }
+            | Self::TargetOverlapsProtectedPath { .. }
             | Self::UnsupportedFileOperation { .. } => None,
         }
     }
@@ -2573,6 +2972,7 @@ impl std::error::Error for ResolverError {
 
 #[cfg(test)]
 mod tests {
+    use crate::schema_generation::{CURRENT_MANAGED_GENERATION, current_profile};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2682,14 +3082,14 @@ mod tests {
         profiles.insert(
             root.clone(),
             (
-                ProfileDeclaration::parse("schema_version: 7\nid: root\nstages: { early: { after: [] } }\nincludes: [{ id: child, stage: early }]\nresources: {}\n").unwrap(),
+                ProfileDeclaration::parse_schema_seven("schema_version: 7\nid: root\nstages: { early: { after: [] } }\nincludes: [{ id: child, stage: early }]\nresources: {}\n").unwrap(),
                 workspace.path("root.yaml"),
             ),
         );
         profiles.insert(
             child.clone(),
             (
-                ProfileDeclaration::parse("schema_version: 7\nid: child\nresources:\n  item:\n    type: file\n    stage: early\n    properties: { kind: file, source: { store: dotfiles, path: item }, target: ~/.item, operation: link }\n").unwrap(),
+                ProfileDeclaration::parse_schema_seven("schema_version: 7\nid: child\nresources:\n  item:\n    type: file\n    stage: early\n    properties: { kind: file, source: { store: dotfiles, path: item }, target: ~/.item, operation: link }\n").unwrap(),
                 workspace.path("child.yaml"),
             ),
         );
@@ -2720,14 +3120,14 @@ mod tests {
             (
                 root.clone(),
                 (
-                    ProfileDeclaration::parse("schema_version: 7\nid: root\nincludes: [{ id: child }]\nresources: {}\n").unwrap(),
+                    ProfileDeclaration::parse_schema_seven("schema_version: 7\nid: root\nincludes: [{ id: child }]\nresources: {}\n").unwrap(),
                     workspace.path("root.yaml"),
                 ),
             ),
             (
                 child,
                 (
-                    ProfileDeclaration::parse("schema_version: 7\nid: child\nstages: { early: { after: [] } }\nresources: {}\n").unwrap(),
+                    ProfileDeclaration::parse_schema_seven("schema_version: 7\nid: child\nstages: { early: { after: [] } }\nresources: {}\n").unwrap(),
                     workspace.path("child.yaml"),
                 ),
             ),
@@ -2751,21 +3151,21 @@ mod tests {
             (
                 root.clone(),
                 (
-                    ProfileDeclaration::parse("schema_version: 7\nid: root\nstages: { early: { after: [] } }\nincludes: [{ id: branch, stage: early }]\nresources: {}\n").unwrap(),
+                    ProfileDeclaration::parse_schema_seven("schema_version: 7\nid: root\nstages: { early: { after: [] } }\nincludes: [{ id: branch, stage: early }]\nresources: {}\n").unwrap(),
                     workspace.path("root.yaml"),
                 ),
             ),
             (
                 branch.clone(),
                 (
-                    ProfileDeclaration::parse("schema_version: 7\nid: branch\nincludes: [{ id: leaf }]\nresources: {}\n").unwrap(),
+                    ProfileDeclaration::parse_schema_seven("schema_version: 7\nid: branch\nincludes: [{ id: leaf }]\nresources: {}\n").unwrap(),
                     workspace.path("branch.yaml"),
                 ),
             ),
             (
                 leaf,
                 (
-                    ProfileDeclaration::parse("schema_version: 7\nid: leaf\nresources:\n  item:\n    type: file\n    stage: early\n    properties: { kind: file, source: { store: dotfiles, path: item }, target: ~/.item, operation: link }\n").unwrap(),
+                    ProfileDeclaration::parse_schema_seven("schema_version: 7\nid: leaf\nresources:\n  item:\n    type: file\n    stage: early\n    properties: { kind: file, source: { store: dotfiles, path: item }, target: ~/.item, operation: link }\n").unwrap(),
                     workspace.path("leaf.yaml"),
                 ),
             ),
@@ -2790,7 +3190,9 @@ mod tests {
                 .collect::<String>();
             format!("includes:\n{entries}")
         };
-        format!("schema_version: 7\nid: {id}\n{includes}resources:\n{resources}")
+        format!(
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: {id}\n{includes}resources:\n{resources}"
+        )
     }
 
     fn file_resource(resource_id: &str, source: &str, target: &str) -> String {
@@ -2825,6 +3227,7 @@ mod tests {
                 (
                     id,
                     DiscoveredProfile {
+                        declared_path: std::env::temp_dir().join(format!("{name}.yaml")),
                         declaration,
                         file_path: ResolvedPath::new(
                             std::env::temp_dir().join(format!("{name}.yaml")),
@@ -2842,15 +3245,15 @@ mod tests {
     #[test]
     fn schema_six_root_phases_override_nested_subtrees_and_local_fallback() {
         let root = format!(
-            "schema_version: 7\nid: root\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [early] }}\nincludes:\n  - {{ id: child, as: child, stage: early }}\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: root\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [early] }}\nincludes:\n  - {{ id: child, as: child, stage: early }}\nresources:\n{}",
             schema_six_resource("own", Some("late"), &[])
         );
         let child = format!(
-            "schema_version: 7\nid: child\nincludes:\n  - {{ id: leaf, as: leaf, stage: late }}\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: child\nincludes:\n  - {{ id: leaf, as: leaf, stage: late }}\nresources:\n{}",
             schema_six_resource("item", Some("late"), &[])
         );
         let leaf = format!(
-            "schema_version: 7\nid: leaf\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: leaf\nresources:\n{}",
             schema_six_resource("item", Some("late"), &[])
         );
         let result =
@@ -2886,9 +3289,9 @@ mod tests {
     #[test]
     fn schema_six_rejects_child_phases_and_missing_root_phases() {
         let root =
-            "schema_version: 7\nid: root\nincludes: [{ id: child }]\nresources: {}\n".to_owned();
+            current_profile!("\nid: root\nincludes: [{ id: child }]\nresources: {}\n").to_owned();
         let child = format!(
-            "schema_version: 7\nid: child\nstages:\n  early: {{ after: [] }}\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: child\nstages:\n  early: {{ after: [] }}\nresources:\n{}",
             schema_six_resource("item", Some("early"), &[])
         );
         assert!(
@@ -2897,14 +3300,14 @@ mod tests {
         );
         assert!(schema_six_orchestration("child", &[("child", child)]).is_ok());
         let empty_stage_child =
-            "schema_version: 7\nid: child\nstages: {}\nresources: {}\n".to_owned();
+            current_profile!("\nid: child\nstages: {}\nresources: {}\n").to_owned();
         assert!(
             schema_six_orchestration(
                 "root",
                 &[
                     (
                         "root",
-                        "schema_version: 7\nid: root\nincludes: [{ id: child }]\nresources: {}\n"
+                        current_profile!("\nid: root\nincludes: [{ id: child }]\nresources: {}\n")
                             .to_owned()
                     ),
                     ("child", empty_stage_child)
@@ -2913,7 +3316,7 @@ mod tests {
             .is_err()
         );
         let child = format!(
-            "schema_version: 7\nid: child\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: child\nresources:\n{}",
             schema_six_resource("item", Some("early"), &[])
         );
         assert!(
@@ -2925,10 +3328,10 @@ mod tests {
     #[test]
     fn schema_six_repeated_paths_check_membership_and_stable_provenance() {
         let leaf = format!(
-            "schema_version: 7\nid: leaf\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: leaf\nresources:\n{}",
             schema_six_resource("item", Some("early"), &[])
         );
-        let root = "schema_version: 7\nid: root\nstages:\n  early: { after: [] }\n  late: { after: [] }\nincludes:\n  - { id: leaf, as: shared, stage: early }\n  - { id: leaf, as: shared }\nresources: {}\n".to_owned();
+        let root = current_profile!("\nid: root\nstages:\n  early: { after: [] }\n  late: { after: [] }\nincludes:\n  - { id: leaf, as: shared, stage: early }\n  - { id: leaf, as: shared }\nresources: {}\n").to_owned();
         let result =
             schema_six_orchestration("root", &[("root", root), ("leaf", leaf.clone())]).unwrap();
         let item = &result.resources()[0];
@@ -2937,7 +3340,7 @@ mod tests {
             item.stage_source(),
             Some("profile=root; include_path=root/shared; field=includes.stage; resource=item")
         );
-        let conflict = "schema_version: 7\nid: root\nstages:\n  early: { after: [] }\n  late: { after: [] }\nincludes:\n  - { id: leaf, as: shared, stage: early }\n  - { id: leaf, as: shared, stage: late }\nresources: {}\n".to_owned();
+        let conflict = current_profile!("\nid: root\nstages:\n  early: { after: [] }\n  late: { after: [] }\nincludes:\n  - { id: leaf, as: shared, stage: early }\n  - { id: leaf, as: shared, stage: late }\nresources: {}\n").to_owned();
         assert!(matches!(
             schema_six_orchestration("root", &[("root", conflict), ("leaf", leaf)]),
             Err(ResolverError::InvalidOrchestrationRelation {
@@ -2950,10 +3353,13 @@ mod tests {
     #[test]
     fn schema_six_equal_nested_assignment_prefers_lexical_alias_path() {
         let leaf = format!(
-            "schema_version: 7\nid: leaf\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: leaf\nresources:\n{}",
             schema_six_resource("item", Some("early"), &[])
         );
-        let branch = "schema_version: 7\nid: branch\nincludes: [{ id: leaf, as: nested, stage: early }]\nresources: {}\n".to_owned();
+        let branch = current_profile!(
+            "\nid: branch\nincludes: [{ id: leaf, as: nested, stage: early }]\nresources: {}\n"
+        )
+        .to_owned();
         let root = |reverse: bool| {
             let includes = if reverse {
                 "  - { id: branch, as: branch }\n  - { id: branch, as: branch, stage: early }"
@@ -2961,7 +3367,7 @@ mod tests {
                 "  - { id: branch, as: branch, stage: early }\n  - { id: branch, as: branch }"
             };
             format!(
-                "schema_version: 7\nid: root\nstages:\n  early: {{ after: [] }}\nincludes:\n{includes}\nresources: {{}}\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: root\nstages:\n  early: {{ after: [] }}\nincludes:\n{includes}\nresources: {{}}\n"
             )
         };
         for reverse in [false, true] {
@@ -2989,17 +3395,17 @@ mod tests {
     #[test]
     fn schema_six_rejects_invalid_overridden_stage_and_parent_alias_ambiguity() {
         let child = format!(
-            "schema_version: 7\nid: child\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: child\nresources:\n{}",
             schema_six_resource("item", Some("bad/name"), &[])
         );
-        let root = "schema_version: 7\nid: root\nstages:\n  early: { after: [] }\nincludes: [{ id: child, stage: early }]\nresources: {}\n".to_owned();
+        let root = current_profile!("\nid: root\nstages:\n  early: { after: [] }\nincludes: [{ id: child, stage: early }]\nresources: {}\n").to_owned();
         assert!(schema_six_orchestration("root", &[("root", root), ("child", child)]).is_err());
         let child = format!(
-            "schema_version: 7\nid: child\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: child\nresources:\n{}",
             schema_six_resource("item", None, &[])
         );
         let root = format!(
-            "schema_version: 7\nid: root\nincludes:\n  - {{ id: child, as: same }}\n  - {{ id: child, as: same }}\nresource_dependencies:\n  - {{ before: same/item, after: own }}\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: root\nincludes:\n  - {{ id: child, as: same }}\n  - {{ id: child, as: same }}\nresource_dependencies:\n  - {{ before: same/item, after: own }}\nresources:\n{}",
             schema_six_resource("own", None, &[])
         );
         assert!(matches!(
@@ -3014,11 +3420,11 @@ mod tests {
     #[test]
     fn schema_six_parent_dependencies_are_canonical_and_duplicates_reject() {
         let child = format!(
-            "schema_version: 7\nid: child\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: child\nresources:\n{}",
             schema_six_resource("item", None, &[])
         );
         let root = format!(
-            "schema_version: 7\nid: root\nincludes: [{{ id: child, as: one }}]\nresource_dependencies:\n  - {{ before: one/item, after: own }}\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: root\nincludes: [{{ id: child, as: one }}]\nresource_dependencies:\n  - {{ before: one/item, after: own }}\nresources:\n{}",
             schema_six_resource("own", None, &[])
         );
         let result =
@@ -3046,7 +3452,7 @@ mod tests {
                 .is_err()
         );
         let qualified = format!(
-            "schema_version: 7\nid: root\nincludes: [{{ id: child, as: one }}]\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: root\nincludes: [{{ id: child, as: one }}]\nresources:\n{}",
             schema_six_resource("own", None, &["one/item"])
         );
         assert!(
@@ -3062,11 +3468,13 @@ mod tests {
             "stages:\n  a: { after: [b, b] }\n  b: { after: [] }\n",
             "stages:\n  a: { after: [missing] }\n",
         ] {
-            let root = format!("schema_version: 7\nid: root\n{stages}resources: {{}}\n");
+            let root = format!(
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: root\n{stages}resources: {{}}\n"
+            );
             assert!(schema_six_orchestration("root", &[("root", root)]).is_err());
         }
         let child = format!(
-            "schema_version: 7\nid: child\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: child\nresources:\n{}",
             schema_six_resource("item", None, &[])
         );
         for before in [
@@ -3077,7 +3485,7 @@ mod tests {
             "one/item/extra",
         ] {
             let root = format!(
-                "schema_version: 7\nid: root\nincludes: [{{ id: child, as: one }}]\nresource_dependencies: [{{ before: {before}, after: own }}]\nresources:\n{}",
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: root\nincludes: [{{ id: child, as: one }}]\nresource_dependencies: [{{ before: {before}, after: own }}]\nresources:\n{}",
                 schema_six_resource("own", None, &[])
             );
             assert!(
@@ -3091,7 +3499,7 @@ mod tests {
     #[test]
     fn schema_six_permutations_keep_canonical_order_and_sources() {
         let child = format!(
-            "schema_version: 7\nid: child\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: child\nresources:\n{}",
             schema_six_resource("item", None, &[])
         );
         let make_root = |reverse: bool| {
@@ -3106,7 +3514,7 @@ mod tests {
                 "  early: { after: [] }\n  late: { after: [early] }"
             };
             format!(
-                "schema_version: 7\nid: root\nstages:\n{stages}\nincludes:\n{includes}\nresource_dependencies:\n  - {{ before: first/item, after: second/item }}\nresources:\n{}",
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: root\nstages:\n{stages}\nincludes:\n{includes}\nresource_dependencies:\n  - {{ before: first/item, after: second/item }}\nresources:\n{}",
                 schema_six_resource("own", Some("late"), &[])
             )
         };
@@ -3124,14 +3532,14 @@ mod tests {
     #[test]
     fn schema_six_parent_paths_follow_nested_edges_and_reject_sibling_capture() {
         let leaf = format!(
-            "schema_version: 7\nid: leaf\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: leaf\nresources:\n{}",
             schema_six_resource("item", None, &[])
         );
         let branch = format!(
-            "schema_version: 7\nid: branch\nincludes: [{{ id: leaf, as: nested }}]\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: branch\nincludes: [{{ id: leaf, as: nested }}]\nresources:\n{}",
             schema_six_resource("own", None, &[])
         );
-        let root = "schema_version: 7\nid: root\nincludes: [{ id: branch, as: branch }]\nresource_dependencies: [{ before: branch/nested/item, after: branch/own }]\nresources: {}\n".to_owned();
+        let root = current_profile!("\nid: root\nincludes: [{ id: branch, as: branch }]\nresource_dependencies: [{ before: branch/nested/item, after: branch/own }]\nresources: {}\n").to_owned();
         let resolved = schema_six_orchestration(
             "root",
             &[
@@ -3154,10 +3562,10 @@ mod tests {
             ["root/branch/nested/item"]
         );
         let sibling = format!(
-            "schema_version: 7\nid: branch\nincludes: [{{ id: leaf, as: nested }}]\nresource_dependencies: [{{ before: root/other/item, after: own }}]\nresources:\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: branch\nincludes: [{{ id: leaf, as: nested }}]\nresource_dependencies: [{{ before: root/other/item, after: own }}]\nresources:\n{}",
             schema_six_resource("own", None, &[])
         );
-        let root = "schema_version: 7\nid: root\nincludes: [{ id: branch, as: branch }, { id: leaf, as: other }]\nresources: {}\n".to_owned();
+        let root = current_profile!("\nid: root\nincludes: [{ id: branch, as: branch }, { id: leaf, as: other }]\nresources: {}\n").to_owned();
         assert!(
             schema_six_orchestration(
                 "root",
@@ -3166,12 +3574,12 @@ mod tests {
             .is_err()
         );
         let same_instance = format!(
-            "schema_version: 7\nid: root\nresource_dependencies: [{{ before: first, after: second }}]\nresources:\n{}{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: root\nresource_dependencies: [{{ before: first, after: second }}]\nresources:\n{}{}",
             schema_six_resource("first", None, &[]),
             schema_six_resource("second", None, &[])
         );
         assert!(schema_six_orchestration("root", &[("root", same_instance)]).is_err());
-        let root_alias = "schema_version: 7\nid: root\nincludes: [{ id: leaf, as: root }]\nresource_dependencies: [{ before: root/item, after: own }]\nresources:\n  own:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: file }\n      target: ~/.own\n      operation: link\n".to_owned();
+        let root_alias = current_profile!("\nid: root\nincludes: [{ id: leaf, as: root }]\nresource_dependencies: [{ before: root/item, after: own }]\nresources:\n  own:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: file }\n      target: ~/.own\n      operation: link\n").to_owned();
         assert!(schema_six_orchestration("root", &[("root", root_alias), ("leaf", leaf)]).is_err());
     }
 
@@ -3182,11 +3590,11 @@ mod tests {
         workspace.write("store/root", "root");
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  config:\n    type: file\n    stage: prepare\n    properties:\n      kind: file\n      source: { store: dotfiles, path: base }\n      target: ~/.base\n      operation: link\n",
+            current_profile!("\nid: base\nresources:\n  config:\n    type: file\n    stage: prepare\n    properties:\n      kind: file\n      source: { store: dotfiles, path: base }\n      target: ~/.base\n      operation: link\n"),
         );
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 7\nid: root\nincludes:\n  - { id: base, as: first }\nstages:\n  prepare: { after: [] }\n  deploy: { after: [prepare] }\nresource_dependencies: [{ before: first/config, after: managed }]\nresources:\n  managed:\n    type: file\n    stage: deploy\n    properties:\n      kind: file\n      source: { store: dotfiles, path: root }\n      target: ~/.root\n      operation: link\n",
+            current_profile!("\nid: root\nincludes:\n  - { id: base, as: first }\nstages:\n  prepare: { after: [] }\n  deploy: { after: [prepare] }\nresource_dependencies: [{ before: first/config, after: managed }]\nresources:\n  managed:\n    type: file\n    stage: deploy\n    properties:\n      kind: file\n      source: { store: dotfiles, path: root }\n      target: ~/.root\n      operation: link\n"),
         );
 
         let resolved = resolve(
@@ -3232,15 +3640,17 @@ mod tests {
         workspace.write("store/root", "root");
         workspace.write(
             "profiles/theme.yaml",
-            "schema_version: 7\nid: theme\nresources:\n  config:\n    type: file\n    stage: prepare\n    properties:\n      kind: file\n      source: { store: dotfiles, path: theme }\n      target: ~/.theme\n      operation: link\n",
+            current_profile!("\nid: theme\nresources:\n  config:\n    type: file\n    stage: prepare\n    properties:\n      kind: file\n      source: { store: dotfiles, path: theme }\n      target: ~/.theme\n      operation: link\n"),
         );
         workspace.write(
             "profiles/editor.yaml",
-            "schema_version: 7\nid: editor\nincludes:\n  - { id: theme, as: theme }\nresources: {}\n",
+            current_profile!(
+                "\nid: editor\nincludes:\n  - { id: theme, as: theme }\nresources: {}\n"
+            ),
         );
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 7\nid: root\nincludes:\n  - { id: editor, as: editor }\nstages:\n  prepare: { after: [] }\n  deploy: { after: [prepare] }\nresource_dependencies: [{ before: editor/theme/config, after: managed }]\nresources:\n  managed:\n    type: file\n    stage: deploy\n    properties:\n      kind: file\n      source: { store: dotfiles, path: root }\n      target: ~/.root\n      operation: link\n",
+            current_profile!("\nid: root\nincludes:\n  - { id: editor, as: editor }\nstages:\n  prepare: { after: [] }\n  deploy: { after: [prepare] }\nresource_dependencies: [{ before: editor/theme/config, after: managed }]\nresources:\n  managed:\n    type: file\n    stage: deploy\n    properties:\n      kind: file\n      source: { store: dotfiles, path: root }\n      target: ~/.root\n      operation: link\n"),
         );
 
         let resolved = resolve(
@@ -3283,7 +3693,7 @@ mod tests {
         let workspace = TestWorkspace::new();
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 7\nid: root\nstages:\n  local: { after: [] }\nresources:\n  managed:\n    type: file\n    stage: root/local\n    properties:\n      kind: file\n      source: { store: dotfiles, path: missing }\n      target: ~/.root\n      operation: link\n",
+            current_profile!("\nid: root\nstages:\n  local: { after: [] }\nresources:\n  managed:\n    type: file\n    stage: root/local\n    properties:\n      kind: file\n      source: { store: dotfiles, path: missing }\n      target: ~/.root\n      operation: link\n"),
         );
 
         let error = resolve(
@@ -3308,7 +3718,7 @@ mod tests {
         let workspace = TestWorkspace::new();
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 7\nid: root\nstages:\n  first: { after: [missing] }\nresources: {}\n",
+            current_profile!("\nid: root\nstages:\n  first: { after: [missing] }\nresources: {}\n"),
         );
 
         let error = resolve(
@@ -3406,15 +3816,15 @@ mod tests {
         workspace.write("store/git/config", "content");
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nparameters: { target: string }\nresources:\n  git:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: git/config }\n      target: { parameter: target }\n      operation: link\n",
+            current_profile!("\nid: base\nparameters: { target: string }\nresources:\n  git:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: git/config }\n      target: { parameter: target }\n      operation: link\n"),
         );
         workspace.write(
             "profiles/parent.yaml",
-            "schema_version: 7\nid: parent\nparameters: { target: string }\nincludes:\n  - id: base\n    as: named-base\n    with: { target: { parameter: target } }\nresources: {}\n",
+            current_profile!("\nid: parent\nparameters: { target: string }\nincludes:\n  - id: base\n    as: named-base\n    with: { target: { parameter: target } }\nresources: {}\n"),
         );
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 7\nid: workstation\nincludes:\n  - id: parent\n    as: named-parent\n    with: { target: ~/.gitconfig }\nresources: {}\n",
+            current_profile!("\nid: workstation\nincludes:\n  - id: parent\n    as: named-parent\n    with: { target: ~/.gitconfig }\nresources: {}\n"),
         );
         let resolved = resolve(
             &workspace.context(),
@@ -3438,11 +3848,11 @@ mod tests {
         workspace.write("store/git/work", "content");
         workspace.write(
             "profiles/reusable.yaml",
-            "schema_version: 7\nid: reusable\nparameters: { source-path: string, target: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: { parameter: source-path } }\n      target: { parameter: target }\n      operation: link\n",
+            current_profile!("\nid: reusable\nparameters: { source-path: string, target: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: { parameter: source-path } }\n      target: { parameter: target }\n      operation: link\n"),
         );
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 7\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\nresources: {}\n",
+            current_profile!("\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\nresources: {}\n"),
         );
         let environment = environment(Some("workstation"), &["../profiles"], "../store");
         let resolved = resolve(&workspace.context(), &environment, None).unwrap();
@@ -3457,7 +3867,7 @@ mod tests {
 
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 7\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\n  - id: reusable\n    as: second\n    with: { source-path: git/work, target: ~/.gitconfig-second }\nresources: {}\n",
+            current_profile!("\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\n  - id: reusable\n    as: second\n    with: { source-path: git/work, target: ~/.gitconfig-second }\nresources: {}\n"),
         );
         let resolved = resolve(&workspace.context(), &environment, None).unwrap();
         assert_eq!(resolved.resources().len(), 2);
@@ -3468,7 +3878,7 @@ mod tests {
 
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 7\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig-second }\nresources: {}\n",
+            current_profile!("\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig }\n  - id: reusable\n    with: { source-path: git/work, target: ~/.gitconfig-second }\nresources: {}\n"),
         );
         assert!(matches!(
             resolve(&workspace.context(), &environment, None),
@@ -3477,7 +3887,7 @@ mod tests {
 
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 7\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: ../outside, target: ~/.gitconfig }\nresources: {}\n",
+            current_profile!("\nid: workstation\nincludes:\n  - id: reusable\n    with: { source-path: ../outside, target: ~/.gitconfig }\nresources: {}\n"),
         );
         assert!(matches!(
             resolve(&workspace.context(), &environment, None),
@@ -3490,7 +3900,7 @@ mod tests {
         let workspace = TestWorkspace::new();
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nparameters: { kind: string, operation: string, target: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: kind }\n      source: { store: dotfiles, path: config }\n      target: { parameter: target }\n      operation: { parameter: operation }\n",
+            current_profile!("\nid: base\nparameters: { kind: string, operation: string, target: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: kind }\n      source: { store: dotfiles, path: config }\n      target: { parameter: target }\n      operation: { parameter: operation }\n"),
         );
 
         let profiles = declared_profiles(
@@ -3527,7 +3937,7 @@ mod tests {
         workspace.write("store/git/config", "content");
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nparameters: { target: string }\nresources: {}\n",
+            current_profile!("\nid: base\nparameters: { target: string }\nresources: {}\n"),
         );
         let base_environment = environment(Some("base"), &["../profiles"], "../store");
         assert!(matches!(
@@ -3537,7 +3947,7 @@ mod tests {
 
         workspace.write(
             "profiles/workstation.yaml",
-            "schema_version: 7\nid: workstation\nincludes:\n  - id: base\n    as: shared\n    with: { target: ~/.one }\n  - id: base\n    as: shared\n    with: { target: ~/.two }\nresources: {}\n",
+            current_profile!("\nid: workstation\nincludes:\n  - id: base\n    as: shared\n    with: { target: ~/.one }\n  - id: base\n    as: shared\n    with: { target: ~/.two }\nresources: {}\n"),
         );
         let environment = environment(Some("workstation"), &["../profiles"], "../store");
         assert!(matches!(
@@ -3551,11 +3961,11 @@ mod tests {
         let workspace = TestWorkspace::new();
         workspace.write(
             "profiles/reusable.yaml",
-            "schema_version: 7\nid: reusable\nparameters: { target: string }\nresources: {}\n",
+            current_profile!("\nid: reusable\nparameters: { target: string }\nresources: {}\n"),
         );
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 7\nid: root\nresources: {}\n",
+            current_profile!("\nid: root\nresources: {}\n"),
         );
         let roots = discovered_roots(
             &workspace.context(),
@@ -3567,6 +3977,280 @@ mod tests {
             roots.iter().map(ProfileId::as_str).collect::<Vec<_>>(),
             ["root"]
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "run during native APFS conformance")]
+    fn directory_copy_candidate_composes_and_fingerprints_only_the_source() {
+        let workspace = TestWorkspace::new();
+        workspace.write("store/tree/settings", "before");
+        workspace.create_dir("store/tree/empty");
+        // A regular file cannot serve as a Target parent and still permits Source-only validation.
+        workspace.write("home/not-directory", "keep");
+        let context = workspace.context();
+        let environment = environment(Some("root"), &["../profiles"], "../store");
+        workspace.write(
+            "profiles/part.yaml",
+            r#"
+schema_version: 8
+id: part
+parameters: { kind: string, operation: string, source: string, target: string }
+resources:
+  config:
+    type: file
+    properties:
+      kind: { parameter: kind }
+      operation: { parameter: operation }
+      source: { store: dotfiles, path: { parameter: source } }
+      target: { parameter: target }
+"#,
+        );
+        let profile = r#"
+schema_version: 8
+id: root
+stages: { first: { after: [] }, second: { after: [first] } }
+includes:
+  - id: part
+    as: nested
+    stage: second
+    with: { kind: directory, operation: copy, source: tree, target: ~/not-directory/child }
+resources:
+  before:
+    type: file
+    stage: first
+    properties: { kind: file, operation: link, source: { store: dotfiles, path: missing }, target: ~/elsewhere }
+resource_dependencies: [{ before: before, after: nested/config }]
+"#;
+        workspace.write("profiles/root.yaml", profile);
+
+        let _forbid_target = crate::test_support::forbid_target_inspection();
+        if CURRENT_MANAGED_GENERATION == 7 {
+            assert!(matches!(
+                resolve(&context, &environment, None),
+                Err(ResolverError::InvalidProfileSchema {
+                    source: ProfileParseError::UnsupportedSchema {
+                        actual: 8,
+                        expected: 7
+                    },
+                    ..
+                })
+            ));
+        }
+        let candidate = directory_copy::resolve_candidate(&context, &environment, None).unwrap();
+        let copy = &candidate.directory_copies[0];
+        assert_eq!(copy.resource_id.as_str(), "root/nested/config");
+        let canonical_home = ResolvedPath::from_platform_canonicalized(
+            fs::canonicalize(workspace.path("home")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            copy.definition.target_path.as_path(),
+            canonical_home.as_path().join("not-directory").join("child")
+        );
+        assert_eq!(copy.source_tree.entries().len(), 3);
+        assert_eq!(candidate.store_roots.len(), 1);
+        assert_ne!(
+            candidate.existing.desired().orchestration(),
+            &ResolvedOrchestration::default()
+        );
+        let definition =
+            crate::domain::hashes::directory_copy_definition_hash(&copy.definition).unwrap();
+        let desired = candidate.desired_hash().unwrap();
+        let existing_definition =
+            crate::domain::hashes::desired_hash(candidate.existing.desired()).unwrap();
+
+        workspace.write("store/tree/settings", "different");
+        workspace.write(
+            "profiles/root.yaml",
+            &profile.replace("stage: second", "stage: first").replace(
+                "resource_dependencies: [{ before: before, after: nested/config }]",
+                "",
+            ),
+        );
+        let modified = directory_copy::resolve_candidate(&context, &environment, None).unwrap();
+        let new = &modified.directory_copies[0];
+        assert_ne!(
+            copy.source_tree.fingerprint(),
+            new.source_tree.fingerprint()
+        );
+        assert_ne!(
+            candidate.existing.desired().orchestration(),
+            modified.existing.desired().orchestration()
+        );
+        assert_eq!(
+            crate::domain::hashes::directory_copy_definition_hash(&new.definition).unwrap(),
+            definition
+        );
+        assert_eq!(modified.desired_hash().unwrap(), desired);
+        assert_eq!(
+            crate::domain::hashes::desired_hash(modified.existing.desired()).unwrap(),
+            existing_definition
+        );
+
+        workspace.write(
+            "profiles/root.yaml",
+            &profile.replace("~/not-directory/child", "~/"),
+        );
+        assert!(matches!(
+            directory_copy::resolve_candidate(&context, &environment, None),
+            Err(ResolverError::InvalidTargetPath { .. })
+        ));
+
+        workspace.write(
+            "profiles/root.yaml",
+            &profile.replace("~/not-directory/child", r#""~/has\0nul""#),
+        );
+        assert!(matches!(
+            directory_copy::resolve_candidate(&context, &environment, None),
+            Err(ResolverError::InvalidDirectoryCopyDefinition(_) | ResolverError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn directory_copy_candidate_rejects_missing_target_overlap_before_source_resolution() {
+        let workspace = TestWorkspace::new();
+        let context = workspace.context();
+        let environment = environment(Some("base"), &["../profiles"], "../missing-store");
+        let profile = |tree: &str, file: &str| {
+            format!(
+                r#"
+schema_version: 8
+id: base
+resources:
+  file:
+    type: file
+    properties: {{ kind: file, operation: link, source: {{ store: dotfiles, path: file }}, target: {file} }}
+  tree:
+    type: file
+    properties: {{ kind: directory, operation: copy, source: {{ store: dotfiles, path: tree }}, target: {tree} }}
+"#
+            )
+        };
+
+        let _forbid_target = crate::test_support::forbid_target_inspection();
+        for (tree, file) in [
+            ("~/target", "~/target/child"),
+            ("~/target/child", "~/target"),
+        ] {
+            workspace.write("profiles/base.yaml", &profile(tree, file));
+            let result = directory_copy::resolve_candidate(&context, &environment, None);
+            assert!(matches!(
+                result,
+                Err(ResolverError::InvalidDesired(ResolvedDesiredError::OverlappingTargets {
+                    first_resource_id, second_resource_id, ..
+                })) if first_resource_id.as_str() == "base/tree" && second_resource_id.as_str() == "base/file"
+            ));
+        }
+        workspace.write("profiles/base.yaml", &profile("~/target", "~/target"));
+        assert!(matches!(
+            directory_copy::resolve_candidate(&context, &environment, None),
+            Err(ResolverError::InvalidDesired(
+                ResolvedDesiredError::DuplicateTarget { .. }
+            ))
+        ));
+        workspace.write("profiles/base.yaml", &profile("~/target", "~/target-other"));
+        assert!(matches!(
+            directory_copy::resolve_candidate(&context, &environment, None),
+            Err(ResolverError::StoreVerification { .. })
+        ));
+    }
+
+    #[test]
+    fn directory_copy_candidate_rejects_lexical_overlap_with_protected_paths() {
+        let workspace = TestWorkspace::new();
+        workspace.write(
+            "home/profile-area/profiles/unselected.yaml",
+            "schema_version: 8\nid: unselected\nresources: {}\n",
+        );
+        let context = ResolverContext::new(
+            workspace.path("home"),
+            workspace.path("home/runtime-area/runtime/loadout.yaml"),
+            workspace.path("home/config-area/config.yaml"),
+            workspace.path("home/target/state"),
+        )
+        .unwrap();
+        let home = canonical_home_directory(&context.home_directory).unwrap();
+        let environment = environment(
+            Some("base"),
+            &["~/profiles", "~/profile-area/profiles"],
+            "~/store-area/store",
+        );
+        let write_profile = |target| {
+            workspace.write("home/profiles/base.yaml", &format!(
+            r#"
+schema_version: 8
+id: base
+resources:
+  tree:
+    type: file
+    properties: {{ kind: directory, operation: copy, source: {{ store: dotfiles, path: tree }}, target: {target} }}
+"#
+        ))
+        };
+
+        let _forbid_target = crate::test_support::forbid_target_inspection();
+        for (target, protected) in [
+            ("target", "target/state"),
+            ("target/state", "target/state"),
+            ("target/state/child", "target/state"),
+            ("runtime-area", "runtime-area/runtime"),
+            ("config-area", "config-area/config.yaml"),
+            ("config-area/config.yaml", "config-area/config.yaml"),
+            ("profile-area", "profile-area/profiles/unselected.yaml"),
+            ("store-area", "store-area/store"),
+        ] {
+            write_profile(format!("~/{target}"));
+            assert!(
+                matches!(
+                    directory_copy::resolve_candidate(&context, &environment, None),
+                    Err(ResolverError::TargetOverlapsProtectedPath { target_path, protected_path })
+                        if target_path.as_path() == home.as_path().join(target)
+                            && protected_path.as_path() == home.as_path().join(protected)
+                ),
+                "expected {target} to overlap {protected}"
+            );
+        }
+
+        write_profile("~/target-other".to_owned());
+        assert!(matches!(
+            directory_copy::resolve_candidate(&context, &environment, None),
+            Err(ResolverError::StoreVerification { .. })
+        ));
+    }
+
+    #[test]
+    fn directory_copy_candidate_requires_closed_properties_and_schema_eight() {
+        let yaml = r#"
+schema_version: 8
+id: root
+resources:
+  config:
+    type: file
+    properties:
+      kind: directory
+      operation: copy
+      source: { store: dotfiles, path: tree }
+      target: ~/child
+"#;
+        let candidate = ProfileGeneration::DirectoryCopyCandidate;
+        assert!(ProfileDeclaration::parse_generation(yaml, candidate).is_ok());
+        for invalid in [
+            yaml.replace("schema_version: 8", "schema_version: 7"),
+            yaml.replace("schema_version: 8", "schema_version: '8'"),
+            yaml.replace("      target: ~/child", ""),
+            yaml.replace("store: dotfiles, ", ""),
+            yaml.replace(", path: tree", ""),
+            yaml.replace(
+                "      target: ~/child",
+                "      target: ~/child\n      unrecognized: true",
+            ),
+        ] {
+            assert!(
+                ProfileDeclaration::parse_generation(&invalid, candidate).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
@@ -3601,7 +4285,7 @@ mod tests {
         let environment = environment_without_stores("root", &["../profiles"]);
         workspace.write(
             "profiles/child.yaml",
-            "schema_version: 7\nid: child\nparameters: { text: string, count: integer, enabled: boolean, values: list }\nresources: {}\n",
+            current_profile!("\nid: child\nparameters: { text: string, count: integer, enabled: boolean, values: list }\nresources: {}\n"),
         );
 
         for (name, include, expected) in [
@@ -3629,7 +4313,7 @@ mod tests {
             workspace.write(
                 "profiles/root.yaml",
                 &format!(
-                    "schema_version: 7\nid: root\nincludes:\n  - {include}\nresources: {{}}\n"
+                    "schema_version: {CURRENT_MANAGED_GENERATION}\nid: root\nincludes:\n  - {include}\nresources: {{}}\n"
                 ),
             );
             let _no_targets = crate::test_support::forbid_target_inspection();
@@ -3697,11 +4381,11 @@ mod tests {
         let environment = environment_without_stores("root", &["../profiles"]);
         workspace.write(
             "profiles/child.yaml",
-            "schema_version: 7\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: missing }\n      source: { store: dotfiles, path: config }\n      target: { parameter: value }\n      operation: link\n",
+            current_profile!("\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: missing }\n      source: { store: dotfiles, path: config }\n      target: { parameter: value }\n      operation: link\n"),
         );
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 7\nid: root\nincludes:\n  - id: child\n    as: child\n    with: { value: ~/.config }\nresources: {}\n",
+            current_profile!("\nid: root\nincludes:\n  - id: child\n    as: child\n    with: { value: ~/.config }\nresources: {}\n"),
         );
         let _no_targets = crate::test_support::forbid_target_inspection();
         let _no_mutation = crate::test_support::forbid_mutation();
@@ -3714,7 +4398,7 @@ mod tests {
 
         workspace.write(
             "profiles/child.yaml",
-            "schema_version: 7\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: value }\n      source: { store: dotfiles, path: config }\n      target: ~/.config\n      operation: link\n",
+            current_profile!("\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: { parameter: value }\n      source: { store: dotfiles, path: config }\n      target: ~/.config\n      operation: link\n"),
         );
         let error = resolve(&context, &environment, None).unwrap_err();
         assert!(matches!(
@@ -3725,7 +4409,7 @@ mod tests {
 
         workspace.write(
             "profiles/child.yaml",
-            "schema_version: 7\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: [file]\n      source: { store: dotfiles, path: config }\n      target: ~/.config\n      operation: link\n",
+            current_profile!("\nid: child\nparameters: { value: string }\nresources:\n  config:\n    type: file\n    properties:\n      kind: [file]\n      source: { store: dotfiles, path: config }\n      target: ~/.config\n      operation: link\n"),
         );
         let error = resolve(&context, &environment, None).unwrap_err();
         assert!(matches!(
@@ -3741,11 +4425,11 @@ mod tests {
         workspace.write("store/config", "content");
         workspace.write(
             "profiles/child.yaml",
-            "schema_version: 7\nid: child\nparameters: { target: string, values: list }\nresources:\n  config:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: config }\n      target: { parameter: target }\n      operation: link\n",
+            current_profile!("\nid: child\nparameters: { target: string, values: list }\nresources:\n  config:\n    type: file\n    properties:\n      kind: file\n      source: { store: dotfiles, path: config }\n      target: { parameter: target }\n      operation: link\n"),
         );
         workspace.write(
             "profiles/root.yaml",
-            "schema_version: 7\nid: root\nincludes:\n  - id: child\n    as: first\n    with: { target: ~/.first, values: [one, 2, true] }\n  - id: child\n    as: first\n    with: { values: [one, 2, true], target: ~/.first }\n  - id: child\n    as: second\n    with: { target: ~/.second, values: [one, 2, true] }\nresources: {}\n",
+            current_profile!("\nid: root\nincludes:\n  - id: child\n    as: first\n    with: { target: ~/.first, values: [one, 2, true] }\n  - id: child\n    as: first\n    with: { values: [one, 2, true], target: ~/.first }\n  - id: child\n    as: second\n    with: { target: ~/.second, values: [one, 2, true] }\nresources: {}\n"),
         );
 
         let resolved = resolve(

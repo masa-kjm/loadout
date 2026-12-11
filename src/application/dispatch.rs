@@ -91,6 +91,28 @@ fn source<'a>(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_guarded(
+    link_executor: &FileLinkExecutor,
+    copy_executor: &FileCopyExecutor,
+    directory_executor: &DirectoryLinkExecutor,
+    resource_action: &PlannedResourceAction,
+    recorded: &RecordedAction,
+    resolved: &ResolvedApplyInput,
+    progress: &mut dyn FnMut(CopyExecutionProgress) -> io::Result<()>,
+    guard: crate::executor::MutationGuard,
+) -> Result<(), ResourceExecutionError> {
+    execute(
+        &link_executor.clone().with_mutation_guard(guard.clone()),
+        &copy_executor.clone().with_mutation_guard(guard.clone()),
+        &directory_executor.clone().with_mutation_guard(guard),
+        resource_action,
+        recorded,
+        resolved,
+        progress,
+    )
+}
+
 pub(super) fn preflight(
     link_executor: &FileLinkExecutor,
     copy_executor: &FileCopyExecutor,
@@ -99,7 +121,7 @@ pub(super) fn preflight(
     resolved: &ResolvedApplyInput,
 ) -> Result<(), ApplyError> {
     match resource_action {
-        PlannedResourceAction::Task(_) => {
+        PlannedResourceAction::Task(_) | PlannedResourceAction::DirectoryCopy(_) => {
             Err(ApplyError::CopyPreflight(CopyPreflightError::WrongAction))
         }
         PlannedResourceAction::FileCopy(_) | PlannedResourceAction::ReplaceEffect(_) => {
@@ -162,7 +184,10 @@ pub(super) fn preflight(
             | ActionKind::CreateDirectoryLink
             | ActionKind::ReplaceDirectoryLink
             | ActionKind::RelocateDirectoryLink
-            | ActionKind::RemoveDirectoryLink => {
+            | ActionKind::RemoveDirectoryLink
+            | ActionKind::CreateDirectoryCopy
+            | ActionKind::ReplaceDirectoryCopy
+            | ActionKind::RemoveDirectoryCopy => {
                 Err(ApplyError::CopyPreflight(CopyPreflightError::WrongAction))
             }
             ActionKind::RunTask | ActionKind::RemoveTask | ActionKind::ReleaseTask => {
@@ -182,7 +207,9 @@ pub(super) fn execute(
     progress: &mut dyn FnMut(CopyExecutionProgress) -> io::Result<()>,
 ) -> Result<(), ResourceExecutionError> {
     match resource_action {
-        PlannedResourceAction::Task(_) => Err(ResourceExecutionError::InvalidEffectHandoff),
+        PlannedResourceAction::Task(_) | PlannedResourceAction::DirectoryCopy(_) => {
+            Err(ResourceExecutionError::InvalidEffectHandoff)
+        }
         PlannedResourceAction::DirectoryLink(action) => directory_executor
             .execute(
                 action,

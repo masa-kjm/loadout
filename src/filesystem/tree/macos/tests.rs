@@ -116,6 +116,25 @@ fn raw_sync(file: &File, full: bool) -> io::Result<()> {
 
 #[test]
 #[ignore = "requires the native APFS evidence job"]
+fn native_directory_copy_apfs_anchor_rejects_intermediate_symlinks() {
+    let fixture = Fixture::new();
+    let real = fixture.path("real/child");
+    fs::create_dir_all(real.as_path()).unwrap();
+    symlink(
+        fixture.path("real").as_path(),
+        fixture.path("alias").as_path(),
+    )
+    .unwrap();
+
+    TreeHandle::open_anchor(real.as_path()).unwrap();
+    assert!(matches!(
+        TreeHandle::open_anchor(fixture.path("alias/child").as_path()),
+        Err(EntryError::Unsafe(UnsafeTreeEntry::LinkOrReparsePoint))
+    ));
+}
+
+#[test]
+#[ignore = "requires the native APFS evidence job"]
 fn native_directory_copy_apfs_capability_rejection_is_write_free() {
     let fixture = Fixture::new();
     let executor = TreeExecutor::new(&fixture.0, &fixture.0);

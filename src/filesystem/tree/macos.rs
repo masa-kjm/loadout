@@ -33,14 +33,11 @@ pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
 }
 
 pub(super) fn open_anchor(path: &Path) -> Result<File, EntryError> {
+    // Darwin rejects combining NOFOLLOW_ANY with NOFOLLOW.
     openat(
         CWD,
         path,
-        OFlags::RDONLY
-            | OFlags::DIRECTORY
-            | OFlags::NOFOLLOW
-            | OFlags::CLOEXEC
-            | OFlags::from_bits_retain(libc::O_NOFOLLOW_ANY as _),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY,
         Mode::empty(),
     )
     .map(File::from)

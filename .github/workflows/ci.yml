@@ -141,7 +141,19 @@ jobs:
         run: |
           set -euo pipefail
           export TMPDIR="$RUNNER_TEMP"
-          unshare --user --map-root-user --mount --propagation private cargo test --locked --lib native_directory_copy -- --ignored --nocapture 2>&1 | tee directory-copy-linux-mount.log
+          test_binary="$(cargo test --locked --lib --no-run --message-format=json | python -c '
+          import json
+          import sys
+
+          artifacts = (json.loads(line) for line in sys.stdin)
+          executable, = (
+              event["executable"] for event in artifacts
+              if event["reason"] == "compiler-artifact" and event.get("executable")
+          )
+          print(executable)
+          ')"
+          printf 'Command: sudo --preserve-env=TMPDIR unshare --mount --propagation private %q native_directory_copy --ignored --nocapture\n' "$test_binary" | tee directory-copy-linux-mount.log
+          sudo --preserve-env=TMPDIR unshare --mount --propagation private "$test_binary" native_directory_copy --ignored --nocapture 2>&1 | tee -a directory-copy-linux-mount.log
           grep -q '^test result: ok\. 3 passed; 0 failed;' directory-copy-linux-mount.log
 
       - name: Native Directory Copy filesystem evidence (macOS)
@@ -187,7 +199,7 @@ jobs:
             echo "sequential_copy_cli_outcome=${{ steps.sequential_copy_cli.outcome }}"
             echo "directory_copy_cli_command=cargo test --locked --test cli_directory_copy -- --include-ignored --nocapture"
             echo "directory_copy_cli_outcome=${{ steps.directory_copy_cli_unix.outcome }}"
-            echo "directory_copy_linux_mount_command=unshare --user --map-root-user --mount --propagation private cargo test --locked --lib native_directory_copy -- --ignored --nocapture"
+            echo 'directory_copy_linux_mount_command=sudo --preserve-env=TMPDIR unshare --mount --propagation private $test_binary native_directory_copy --ignored --nocapture'
             echo "directory_copy_linux_mount_outcome=${{ steps.directory_copy_linux_mount.outcome }}"
             echo "copy_capability_matrix_command=python .github/scripts/run-copy-capability-matrix.py"
             echo "copy_capability_matrix_outcome=${{ steps.copy_capability_matrix.outcome }}"

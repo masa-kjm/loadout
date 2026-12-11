@@ -451,6 +451,73 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
 }
 
 #[cfg(windows)]
+fn inherited_acl_principals(path: &Path) -> (bool, bool) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{addr_of, null_mut};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, GetFileSecurityW,
+        GetSecurityDescriptorDacl, INHERITED_ACE, IsWellKnownSid, WinInteractiveSid, WinNetworkSid,
+    };
+
+    // ACCESS_ALLOWED_ACE_TYPE from winnt.h.
+    const ACCESS_ALLOWED: u8 = 0;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut length = 0;
+    // SAFETY: A zero-length buffer requests the descriptor size without storing a descriptor.
+    unsafe {
+        GetFileSecurityW(
+            path.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            0,
+            &mut length,
+        )
+    };
+    assert!(length > 0, "{}", std::io::Error::last_os_error());
+    let mut storage = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+
+    let descriptor = storage.as_mut_ptr().cast();
+    let mut dacl = null_mut();
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut interactive = false;
+    let mut network = false;
+    // SAFETY: The descriptor buffer is aligned and writable. The returned ACL, ACE, and SID
+    // pointers refer to the validated descriptor and are used only while its buffer is live.
+    unsafe {
+        assert_ne!(
+            GetFileSecurityW(
+                path.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                descriptor,
+                length,
+                &mut length
+            ),
+            0,
+            "{}",
+            std::io::Error::last_os_error(),
+        );
+        assert_ne!(
+            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted),
+            0
+        );
+        assert!(present != 0 && !dacl.is_null());
+        for index in 0..u32::from((*dacl).AceCount) {
+            let mut ace = null_mut();
+            assert_ne!(GetAce(dacl, index, &mut ace), 0);
+            let header = &*ace.cast::<ACE_HEADER>();
+            if header.AceType == ACCESS_ALLOWED && u32::from(header.AceFlags) & INHERITED_ACE != 0 {
+                let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
+                let sid = addr_of!((*allowed).SidStart).cast_mut().cast();
+                interactive |= IsWellKnownSid(sid, WinInteractiveSid) != 0;
+                network |= IsWellKnownSid(sid, WinNetworkSid) != 0;
+            }
+        }
+    }
+    (interactive, network)
+}
+
+#[cfg(windows)]
 #[test]
 #[ignore = "requires the schema-8 cutover binary before public enablement"]
 fn directory_copy_cutover_uses_destination_security_inheritance() {
@@ -467,37 +534,14 @@ fn directory_copy_cutover_uses_destination_security_inheritance() {
     }
     fixture.write("store/tree/permission-marker", "disposable ACL fixture\n");
 
-    let inherited_principals = |path: &str| {
-        let mut command = Command::new("powershell.exe");
-        command
-            .env("LOADOUT_TEST_ACL_PATH", fixture.path(path))
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "$ErrorActionPreference = 'Stop'; (Get-Acl -LiteralPath $env:LOADOUT_TEST_ACL_PATH).GetAccessRules($false, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }",
-            ]);
-        String::from_utf8(expect(child::run(command, &fixture.root), 0, &[]).stdout).unwrap()
-    };
-    let source = inherited_principals("store/tree/permission-marker");
-    assert!(
-        source.lines().any(|sid| sid == SOURCE_PRINCIPAL),
-        "{source}"
-    );
-    assert!(
-        !source.lines().any(|sid| sid == DESTINATION_PRINCIPAL),
-        "{source}"
-    );
+    let marker = fixture.path("store/tree/permission-marker");
+    assert_eq!(inherited_acl_principals(&marker), (true, false));
     fixture.apply("create_directory_copy base/tree", 1);
     for path in [TARGET, "home/target/empty", "home/target/permission-marker"] {
-        let inherited = inherited_principals(path);
-        assert!(
-            inherited.lines().any(|sid| sid == DESTINATION_PRINCIPAL),
-            "{path}: {inherited}"
-        );
-        assert!(
-            !inherited.lines().any(|sid| sid == SOURCE_PRINCIPAL),
-            "{path}: {inherited}"
+        assert_eq!(
+            inherited_acl_principals(&fixture.path(path)),
+            (false, true),
+            "{path}"
         );
     }
 }

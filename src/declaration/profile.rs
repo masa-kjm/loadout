@@ -29,18 +29,19 @@ pub(crate) struct ProfileDeclaration {
 
 #[derive(Debug)]
 pub(crate) enum ProfileParseError {
-    UnsupportedSchema { actual: u32 },
+    UnsupportedSchema { actual: u32, expected: u32 },
     Yaml(serde_yaml::Error),
 }
 
 impl std::fmt::Display for ProfileParseError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::UnsupportedSchema { actual } => write!(
-                formatter,
-                "unsupported schema_version {actual}; expected {}",
-                crate::schema_generation::CURRENT_MANAGED_GENERATION
-            ),
+            Self::UnsupportedSchema { actual, expected } => {
+                write!(
+                    formatter,
+                    "unsupported schema_version {actual}; expected {expected}"
+                )
+            }
             Self::Yaml(error) => error.fmt(formatter),
         }
     }
@@ -90,18 +91,6 @@ impl ProfileGeneration {
             Self::DirectoryCopyCandidate => 8,
         }
     }
-
-    fn unsupported(self, actual: u32) -> ProfileParseError {
-        match self {
-            Self::Current => ProfileParseError::UnsupportedSchema { actual },
-            Self::DirectoryCopyCandidate => {
-                ProfileParseError::Yaml(serde_yaml::Error::custom(format!(
-                    "unsupported schema_version {actual}; expected {}",
-                    self.version()
-                )))
-            }
-        }
-    }
 }
 
 impl ProfileDeclaration {
@@ -113,22 +102,14 @@ impl ProfileDeclaration {
         yaml: &str,
         generation: ProfileGeneration,
     ) -> Result<Self, ProfileParseError> {
-        Self::parse_expected(yaml, generation.version(), |actual| {
-            generation.unsupported(actual)
-        })
+        Self::parse_expected(yaml, generation.version())
     }
 
     pub(crate) fn parse_schema_seven(yaml: &str) -> Result<Self, ProfileParseError> {
-        Self::parse_expected(yaml, 7, |actual| ProfileParseError::UnsupportedSchema {
-            actual,
-        })
+        Self::parse_expected(yaml, 7)
     }
 
-    fn parse_expected(
-        yaml: &str,
-        expected: u32,
-        unsupported: impl Fn(u32) -> ProfileParseError,
-    ) -> Result<Self, ProfileParseError> {
+    fn parse_expected(yaml: &str, expected: u32) -> Result<Self, ProfileParseError> {
         let mut value: Value = serde_yaml::from_str(yaml)?;
         if let Some(actual) = value
             .get("schema_version")
@@ -136,7 +117,7 @@ impl ProfileDeclaration {
             .and_then(|version| u32::try_from(version).ok())
             && actual != expected
         {
-            return Err(unsupported(actual));
+            return Err(ProfileParseError::UnsupportedSchema { actual, expected });
         }
         let mut task_resources = BTreeMap::new();
         if let Some(resources) = value
@@ -174,7 +155,10 @@ impl ProfileDeclaration {
         }
         let mut profile: Self = serde_yaml::from_value(value)?;
         if profile.schema_version != expected {
-            return Err(unsupported(profile.schema_version));
+            return Err(ProfileParseError::UnsupportedSchema {
+                actual: profile.schema_version,
+                expected,
+            });
         }
         profile.task_resources = task_resources;
         Ok(profile)

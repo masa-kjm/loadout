@@ -2246,6 +2246,102 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn replacement_guard_rechecks_competing_and_protected_paths_before_rename() {
+        use crate::domain::path_claims::ProtectedClaim;
+        use crate::executor::MutationGuard;
+        use crate::test_support::{ExecutionBoundary, on_execution_boundary};
+        use std::os::unix::fs::symlink;
+
+        for change_protected in [false, true] {
+            let workspace = TestWorkspace::new();
+            workspace.write("store/git/old", "old");
+            workspace.write("store/git/config", "new");
+            let source = workspace.verified_source();
+            let old = ResolvedPath::new(workspace.path("store/git/old")).unwrap();
+            let target = ResolvedPath::new(workspace.path("home/.gitconfig")).unwrap();
+            let temporary = ResolvedPath::new(workspace.path("home/.loadout-temp")).unwrap();
+            let resource = FullyQualifiedResourceId::parse("base/git-config").unwrap();
+            symlink(old.as_path(), target.as_path()).unwrap();
+            let action = PlannedAction::replace_link(
+                ResolvedFileLink::new(resource.clone(), source.path().clone(), target.clone())
+                    .unwrap(),
+                KnownFileLink::from_resolved(
+                    &ResolvedFileLink::new(resource, old.clone(), target.clone()).unwrap(),
+                ),
+            )
+            .unwrap();
+            let recorded = RecordedAction::replace_link(&action, temporary.clone()).unwrap();
+            let mut claims = workspace.competing_tree_claims(&recorded);
+            let protected = workspace.path("protected");
+            fs::create_dir(&protected).unwrap();
+            claims.protected.insert(ProtectedClaim {
+                declared: protected.clone(),
+                lexical: Some(ResolvedPath::new(&protected).unwrap()),
+                directory: true,
+                store: true,
+            });
+            let guard = MutationGuard::for_action(&claims, &recorded);
+            guard.check(&target).unwrap();
+            guard.check(&temporary).unwrap();
+            let executor = workspace.executor().with_mutation_guard(guard);
+            executor.preflight_replace(&action, &source).unwrap();
+            let (rebound, referent) = if change_protected {
+                (protected.clone(), workspace.path("home"))
+            } else {
+                (workspace.path("home/other"), workspace.path("moved"))
+            };
+            let moved = workspace.path("moved");
+            let original = rebound.clone();
+            let preserved = moved.clone();
+            let _hook = on_execution_boundary(
+                ExecutionBoundary::BeforeReplacementRenameRecheck,
+                move || {
+                    fs::rename(&original, &preserved)?;
+                    symlink(&referent, &original)
+                },
+            );
+
+            let error = executor
+                .execute_replace(&action, &recorded, &source)
+                .unwrap_err();
+            let diagnosis = error.to_string();
+            assert!(
+                diagnosis.contains("Directory Copy disjointness"),
+                "{diagnosis}"
+            );
+            let blocked_path = if change_protected {
+                &protected
+            } else {
+                &workspace.path("home/other/tree")
+            };
+            assert!(
+                diagnosis.contains(blocked_path.to_str().unwrap()),
+                "{diagnosis}"
+            );
+            assert_eq!(fs::read_link(target.as_path()).unwrap(), old.as_path());
+            assert_eq!(
+                fs::read_link(temporary.as_path()).unwrap(),
+                source.path().as_path()
+            );
+
+            fs::remove_file(&rebound).unwrap();
+            fs::rename(&moved, &rebound).unwrap();
+            executor
+                .cleanup_recorded_replacement_temporary(&recorded)
+                .unwrap();
+            executor
+                .execute_replace(&action, &recorded, &source)
+                .unwrap();
+            assert_eq!(
+                fs::read_link(target.as_path()).unwrap(),
+                source.path().as_path()
+            );
+            assert!(fs::symlink_metadata(temporary.as_path()).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn recovery_cleanup_rechecks_competing_tree_before_unlink() {
         use crate::executor::MutationGuard;
         use std::os::unix::fs::symlink;

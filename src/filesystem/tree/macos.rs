@@ -59,6 +59,8 @@ pub(super) fn open_child(parent: &File, name: &OsStr) -> Result<File, EntryError
     if before.st_dev as u64 != parent_mount.native_id {
         return Err(EntryError::Unsafe(UnsafeTreeEntry::MountBoundary));
     }
+    #[cfg(test)]
+    tests::before_child_open();
     let file = File::from(
         openat(
             parent,
@@ -159,3 +161,6 @@ pub(super) fn require_primary_payload(file: &File) -> Result<(), EntryError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

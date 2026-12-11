@@ -447,6 +447,7 @@ pub(in crate::application) fn recover_tree(
     action_id: &str,
     home: &Path,
     claims: Option<&ClaimContext>,
+    report_temporary_cleanup: impl FnOnce(),
 ) -> Result<TreeRecovery, TreeActionError> {
     let action = recorded(locked, action_id)?;
     let canonical = std::fs::canonicalize(home)
@@ -467,6 +468,9 @@ pub(in crate::application) fn recover_tree(
             "unable to establish the declared home's physical association",
         ),
     };
+    if decision.temporary_cleaned {
+        report_temporary_cleanup();
+    }
     locked.record_directory_copy_progress(
         action_id,
         match decision.status {

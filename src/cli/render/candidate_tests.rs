@@ -709,7 +709,7 @@ resources:
 
     apply_directory_copy_candidate(
         &request,
-        |_| true,
+        |_, _| true,
         &mut |_| {},
         &mut |_| {},
         &mut |message| panic!("{message}"),

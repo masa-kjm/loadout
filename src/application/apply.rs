@@ -116,8 +116,8 @@ pub(crate) fn apply_request(
 #[allow(dead_code)]
 pub(crate) fn apply_directory_copy_candidate(
     request: &super::queries::DeclarationRequest,
-    confirm: impl FnOnce(&Plan) -> bool,
-    report_recovery: &mut dyn FnMut(&str),
+    confirm: impl FnOnce(&Plan, &[crate::domain::desired::ResolvedResourceOrchestration]) -> bool,
+    report_recovery: &mut dyn FnMut(&super::task_backend::MixedRecoveryReport),
     report_cleanup_issue: &mut dyn FnMut(&crate::inspection::path_claims::ClaimIssue),
     report_tree_issue: &mut dyn FnMut(&str),
 ) -> Result<CandidateFileApply, CandidateFileApplyError> {
@@ -135,10 +135,6 @@ pub(crate) fn apply_directory_copy_candidate(
             ),
         ));
     }
-    let recovering = locked
-        .document()
-        .operation()
-        .map(|operation| operation.id().to_owned());
     let prepared = task_backend::prepare_candidate_mixed_recovery(request, locked, false)
         .map_err(CandidateFileApplyError::Input)?;
     let approvals = ApprovalSet::new(&[]);
@@ -146,15 +142,12 @@ pub(crate) fn apply_directory_copy_candidate(
         request,
         prepared,
         &approvals,
+        report_recovery,
         &mut |_, _, _| {},
         report_cleanup_issue,
         report_tree_issue,
     )
     .map_err(CandidateFileApplyError::Preparation)?;
-    if let Some(id) = recovering {
-        report_recovery(&id);
-    }
-
     let candidate = directory_copy::resolve_fresh_candidate(request, false)
         .map_err(CandidateFileApplyError::Input)?;
     let known = locked
@@ -182,6 +175,7 @@ pub(crate) fn apply_directory_copy_candidate(
         })
         .map_err(CandidateFileApplyError::Input)?;
     let plan = candidate_plan.plan.clone();
+    let resources = candidate.existing.desired().orchestration().resources();
     let outcome = if plan.is_executable() {
         Some(
             task_backend::execute_candidate_mixed_plan(
@@ -190,7 +184,7 @@ pub(crate) fn apply_directory_copy_candidate(
                 &candidate,
                 candidate_plan,
                 approvals,
-                || confirm(&plan),
+                || confirm(&plan, resources),
                 &mut |_, _, _| {},
                 |_, _| {},
                 report_tree_issue,
@@ -200,13 +194,18 @@ pub(crate) fn apply_directory_copy_candidate(
     } else {
         None
     };
-    Ok(CandidateFileApply { plan, outcome })
+    Ok(CandidateFileApply {
+        plan,
+        resources: resources.to_vec(),
+        outcome,
+    })
 }
 
 #[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct CandidateFileApply {
     pub(crate) plan: Plan,
+    pub(crate) resources: Vec<crate::domain::desired::ResolvedResourceOrchestration>,
     /// A blocked plan has no execution outcome.
     pub(crate) outcome: Option<super::task_backend::MixedApplyOutcome>,
 }
@@ -1644,7 +1643,7 @@ fn reconcile_active_operation_with_report(
 }
 
 /// Prepares and reconciles existing file effects while the caller holds the schema-8 state lock.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn reconcile_candidate_file_operation(
     request: &super::queries::DeclarationRequest,
     locked: &mut LockedStateRepository,
@@ -1652,7 +1651,7 @@ pub(super) fn reconcile_candidate_file_operation(
     recorded_trees: Vec<super::directory_copy::RecordedTreePaths<'_>>,
     affected_action: &mut Option<ApplyAction>,
     effects: Option<&mut Vec<RecoveryEffect>>,
-) -> Result<bool, ApplyFailureCause> {
+) -> Result<bool, Box<ApplyFailureCause>> {
     let snapshot = super::directory_copy::RecoverySnapshot {
         known: locked.state().known(),
         known_trees,
@@ -1665,7 +1664,7 @@ pub(super) fn reconcile_candidate_file_operation(
         recorded_trees,
     };
     let prepared = super::directory_copy::prepare_recovery(request, snapshot, false)
-        .map_err(ApplyFailureCause::Input)?;
+        .map_err(|error| Box::new(ApplyFailureCause::Input(error)))?;
     let home = request.context.home_directory().as_path();
     reconcile_active_operation_with_action_and_cleanup(
         locked,
@@ -1675,11 +1674,11 @@ pub(super) fn reconcile_candidate_file_operation(
         super::directory_copy::RecoveryCleanup::Guarded(prepared.claims.as_ref()),
         || FileLinkExecutor::new(home).ok(),
     )
-    .map_err(ApplyFailureCause::Lifecycle)
+    .map_err(|error| Box::new(ApplyFailureCause::Lifecycle(error)))
 }
 
 /// Resolves Sources and builds a new plan only after the locked recovery pass closes.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn plan_candidate_file_apply(
     request: &super::queries::DeclarationRequest,
     locked: &LockedStateRepository,
@@ -1689,13 +1688,15 @@ pub(super) fn plan_candidate_file_apply(
         crate::resolver::directory_copy::DirectoryCopyCandidate,
         super::directory_copy::CandidatePlan,
     ),
-    ApplyFailureCause,
+    Box<ApplyFailureCause>,
 > {
     if locked.state().active_operation().is_some() {
-        return Err(ApplyFailureCause::Lifecycle(ApplyError::RecoveryRequired));
+        return Err(Box::new(ApplyFailureCause::Lifecycle(
+            ApplyError::RecoveryRequired,
+        )));
     }
     let candidate = super::directory_copy::resolve_fresh_candidate(request, false)
-        .map_err(ApplyFailureCause::Input)?;
+        .map_err(|error| Box::new(ApplyFailureCause::Input(error)))?;
     let known = locked.state().known();
     let plan = super::directory_copy::plan_candidate(&candidate, known, known_trees, &[], || {
         let (actual, directory_actual) = super::directory_copy::observe_existing_files(
@@ -1709,7 +1710,7 @@ pub(super) fn plan_candidate_file_apply(
             crate::domain::task::TaskActualState::default(),
         ))
     })
-    .map_err(ApplyFailureCause::Input)?;
+    .map_err(|error| Box::new(ApplyFailureCause::Input(error)))?;
     Ok((candidate, plan))
 }
 

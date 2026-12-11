@@ -1,0 +1,873 @@
+//! Directory Copy acceptance through the compiled Loadout command.
+
+use serde_json::Value;
+#[cfg(any(target_os = "linux", windows))]
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[allow(dead_code)]
+#[path = "support/child.rs"]
+mod child;
+
+const CONFIG: &str = "../portable/config.yaml";
+#[cfg(any(target_os = "linux", windows))]
+const TARGET: &str = "home/target";
+#[cfg(any(target_os = "linux", windows))]
+const SOURCE: &str = "store/tree";
+const PROFILE: &str = "portable/profiles/base.yaml";
+const STATE: &str = "state/loadout/state.json";
+
+struct Fixture {
+    root: PathBuf,
+    binary: PathBuf,
+}
+
+fn cargo_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_loadout"))
+}
+
+fn cutover_binary() -> PathBuf {
+    std::env::var_os("LOADOUT_DIRECTORY_COPY_CUTOVER_BIN").map_or_else(cargo_binary, |path| {
+        let path = PathBuf::from(path);
+        assert!(path.is_absolute(), "candidate binary path must be absolute");
+        path
+    })
+}
+
+impl Fixture {
+    fn new(binary: PathBuf) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "loadout-directory-copy-cli-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        #[cfg(windows)]
+        let root = {
+            let path = root.to_str().unwrap();
+            match path.strip_prefix(r"\\?\UNC\") {
+                Some(unc) => PathBuf::from(format!(r"\\{unc}")),
+                None => PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path)),
+            }
+        };
+        let fixture = Self { root, binary };
+        for path in ["home", "cwd", "config", "state", "store/tree/empty"] {
+            fs::create_dir_all(fixture.path(path)).unwrap();
+        }
+        fixture.write("store/tree/data", "original primary bytes\n");
+        fixture.write("store/tree/deleted", "will be removed from Source\n");
+        fixture.configure_store(true);
+        fixture.literal(8);
+        fixture
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.root.join(path).components().collect()
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        let path = self.path(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn configure_store(&self, configured: bool) {
+        let stores = if configured {
+            "{ files: { type: local, properties: { path: ../store } } }"
+        } else {
+            "{}"
+        };
+        self.write(
+            "portable/config.yaml",
+            &format!("schema_version: 2\ndefault_profile: base\nprofile_discovery: {{ paths: [profiles] }}\nstores: {stores}\n"),
+        );
+    }
+
+    fn literal(&self, generation: u32) {
+        self.write(
+            PROFILE,
+            &format!("schema_version: {generation}\nid: base\nresources:\n  tree:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: files, path: tree }}, target: ~/target }}\n"),
+        );
+    }
+
+    fn run(&self, arguments: &[&str], configured: bool) -> Output {
+        child::run(self.command(arguments, configured), &self.root)
+    }
+
+    fn command(&self, arguments: &[&str], configured: bool) -> Command {
+        let mut command = Command::new(&self.binary);
+        command
+            .current_dir(self.path("cwd"))
+            .env("HOME", self.path("home"))
+            .env("USERPROFILE", self.path("home"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_STATE_HOME", self.path("state"))
+            .env("APPDATA", self.path("config"))
+            .env("LOCALAPPDATA", self.path("state"))
+            .args(arguments);
+        if configured {
+            command.args(["--config", CONFIG]);
+        }
+        command
+    }
+
+    fn read_only(&self, arguments: &[&str], configured: bool) -> Output {
+        let before = self.snapshot("");
+        let output = self.run(arguments, configured);
+        assert_eq!(self.snapshot(""), before, "read-only command {arguments:?}");
+        output
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn apply(&self, kind: &str, committed: u8) {
+        expect(
+            self.run(&["apply", "--yes", "--verbose"], true),
+            0,
+            &[
+                kind,
+                &format!("apply completed: {committed} committed actions"),
+            ],
+        );
+    }
+
+    fn snapshot(&self, path: &str) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn visit(path: &Path, entries: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            if fs::metadata(path).unwrap().is_dir() {
+                entries.insert(path.to_owned(), None);
+                for entry in fs::read_dir(path).unwrap() {
+                    visit(&entry.unwrap().path(), entries);
+                }
+            } else {
+                entries.insert(path.to_owned(), Some(fs::read(path).unwrap()));
+            }
+        }
+        let mut entries = BTreeMap::new();
+        visit(&self.path(path), &mut entries);
+        entries
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn state(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.path(STATE)).unwrap()).unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn target_is_absent(&self) {
+        assert_eq!(
+            fs::symlink_metadata(self.path(TARGET)).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    fn assert_no_temporary(&self, target_present: bool) {
+        let entries = fs::read_dir(self.path("home"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), usize::from(target_present));
+        if target_present {
+            assert_eq!(entries[0], "target");
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+fn expect(output: Output, code: i32, fragments: &[&str]) -> Output {
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(code), "{text}");
+    for fragment in fragments {
+        assert!(text.contains(fragment), "missing {fragment:?}: {text}");
+    }
+    output
+}
+
+fn report(output: Output, code: i32) -> Value {
+    serde_json::from_slice(&expect(output, code, &[]).stdout).unwrap()
+}
+
+#[test]
+fn directory_copy_schema_gate_matches_the_public_report_generation() {
+    let fixture = Fixture::new(cargo_binary());
+    let diff = report(fixture.read_only(&["diff", "--format", "json"], false), 0);
+    fixture.literal(7);
+    match diff["format_version"].as_u64() {
+        Some(1) => {
+            expect(fixture.read_only(&["validate"], true), 2, &["directory"]);
+            fixture.literal(8);
+            expect(
+                fixture.read_only(&["validate"], true),
+                2,
+                &["unsupported schema_version 8; expected 7"],
+            );
+        }
+        Some(2) => {
+            expect(
+                fixture.read_only(&["validate"], true),
+                2,
+                &["unsupported schema_version 7; expected 8"],
+            );
+            fixture.literal(8);
+            expect(
+                fixture.read_only(&["validate"], true),
+                0,
+                &["valid profile: base"],
+            );
+        }
+        version => panic!("unexpected public report generation: {version:?}"),
+    }
+}
+
+#[test]
+#[ignore = "requires the schema-8 cutover binary before public enablement"]
+fn directory_copy_cutover_preserves_legacy_migration_diagnostics() {
+    let fixture = Fixture::new(cutover_binary());
+    for schema in [6, 7] {
+        fixture.literal(schema);
+        expect(
+            fixture.read_only(&["validate"], true),
+            2,
+            &[
+                &format!("unsupported schema_version {schema}; expected 8"),
+                "loadout migrate --config",
+            ],
+        );
+    }
+    fixture.write(
+        STATE,
+        r#"{"schema_version":7,"resources":{},"active_operation":null,"manual_resolutions":[]}"#,
+    );
+    expect(
+        fixture.read_only(&["diff", "--format", "json"], false),
+        2,
+        &[
+            "unsupported task state schema 7",
+            "loadout migrate --config",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "requires the schema-8 cutover binary before public enablement"]
+fn directory_copy_cutover_accepts_a_composed_and_bound_declaration() {
+    let fixture = Fixture::new(cutover_binary());
+    expect(
+        fixture.read_only(&["validate"], true),
+        0,
+        &["valid profile: base"],
+    );
+    fixture.write(
+        PROFILE,
+        "schema_version: 8\nid: base\nincludes: [{ id: template, as: bound, with: { kind: directory, operation: copy } }]\nresources: {}\n",
+    );
+    fixture.write(
+        "portable/profiles/template.yaml",
+        "schema_version: 8\nid: template\nparameters: { kind: string, operation: string }\nresources:\n  tree:\n    type: file\n    properties: { kind: { parameter: kind }, operation: { parameter: operation }, source: { store: files, path: tree }, target: ~/target }\n",
+    );
+    expect(
+        fixture.read_only(&["validate"], true),
+        0,
+        &["valid profile: base"],
+    );
+    let desired = report(
+        fixture.read_only(&["resource", "list", "--format", "json"], true),
+        0,
+    );
+    assert_eq!(desired["format_version"], 2);
+    assert_eq!(desired["resources"][0]["resource_id"], "base/bound/tree");
+    assert_eq!(desired["resources"][0]["kind"], "directory_copy");
+    assert!(desired["resources"][0].get("entries").is_none());
+    for arguments in [
+        ["config", "list", "--format", "json"],
+        ["profile", "list", "--format", "json"],
+    ] {
+        let report = report(fixture.read_only(&arguments, true), 0);
+        assert_eq!(report["format_version"], 2, "{arguments:?}");
+    }
+    let known = report(
+        fixture.read_only(&["resource", "list", "--known", "--format", "json"], false),
+        0,
+    );
+    assert_eq!(known["format_version"], 2);
+    assert!(known["resources"].as_array().unwrap().is_empty());
+    expect(
+        fixture.read_only(&["resource", "show", "base/bound/tree"], true),
+        0,
+        &["base/bound/tree", "directory copy"],
+    );
+    expect(fixture.run(&["init"], false), 0, &["initialized"]);
+    assert!(
+        fs::read_to_string(fixture.path("cwd/.loadout/profiles/base.yaml"))
+            .unwrap()
+            .starts_with("schema_version: 8\n")
+    );
+    expect(
+        fixture.read_only(&["validate", "--config", ".loadout/config.yaml"], false),
+        0,
+        &["valid profile: base"],
+    );
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "requires the schema-8 cutover binary before public enablement"]
+fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, SystemTime};
+
+    let fixture = Fixture::new(cutover_binary());
+    let source = fixture.path(SOURCE);
+    let target = fixture.path(TARGET);
+    let profile = fs::read_to_string(fixture.path(PROFILE)).unwrap().replace(
+        "resources:\n  tree:\n",
+        "stages: { deploy: { after: [] } }\nresources:\n  tree:\n    stage: deploy\n",
+    );
+    fixture.write(PROFILE, &profile);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(source.join("data"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let initial_source = fixture.snapshot(SOURCE);
+    let plan = report(fixture.read_only(&["plan", "--format", "json"], true), 0);
+    assert_eq!(plan["format_version"], 2);
+    assert_eq!(plan["actions"][0]["kind"], "create_directory_copy");
+    assert_eq!(plan["actions"][0]["reason"], "target_missing");
+    expect(
+        fixture.read_only(&["apply", "--dry-run", "--yes"], true),
+        0,
+        &[
+            "create_directory_copy base/tree",
+            "effective phase: stage/base/deploy",
+        ],
+    );
+    fixture.target_is_absent();
+    assert!(!fixture.path(STATE).exists());
+    fixture.assert_no_temporary(false);
+
+    expect(
+        fixture.run(&["apply", "--yes"], true),
+        0,
+        &[
+            "create_directory_copy base/tree",
+            "effective phase: stage/base/deploy",
+            "apply completed: 1 committed actions",
+        ],
+    );
+    assert_eq!(
+        fs::read(target.join("data")).unwrap(),
+        b"original primary bytes\n"
+    );
+    assert!(target.join("empty").is_dir());
+    fixture.assert_no_temporary(true);
+    assert_eq!(fixture.snapshot(SOURCE), initial_source);
+    let before = fixture.state();
+    assert_eq!(before["schema_version"], 8);
+    assert_eq!(
+        before["resources"]["base/tree"]["effect"]["kind"],
+        "directory_copy"
+    );
+    assert!(before["active_operation"].is_null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&target), 0o700);
+        assert_eq!(mode(&target.join("empty")), 0o700);
+        assert_eq!(mode(&target.join("data")), 0o600);
+        assert_eq!(mode(&source.join("data")), 0o755);
+        fs::set_permissions(target.join("data"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let earlier = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    for path in [source.join("data"), target.join("data")] {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(earlier))
+            .unwrap();
+    }
+    fixture.apply("noop base/tree", 0);
+    assert_eq!(fixture.state(), before);
+    let equal = report(fixture.read_only(&["status", "--format", "json"], true), 0);
+    assert_eq!(equal["resources"][0]["source_changes"], json!([]));
+    assert_eq!(equal["resources"][0]["target_changes"], json!([]));
+
+    fixture.write("store/tree/data", "modified primary bytes\n");
+    fs::remove_file(source.join("deleted")).unwrap();
+    fs::create_dir(source.join("added-empty")).unwrap();
+    let changed = report(fixture.read_only(&["status", "--format", "json"], true), 0);
+    assert_eq!(changed["format_version"], 2);
+    assert_eq!(
+        changed["resources"][0]["source_changes"],
+        json!([
+            { "path": ["added-empty"], "change": "added" },
+            { "path": ["data"], "change": "changed" },
+            { "path": ["deleted"], "change": "removed" }
+        ])
+    );
+    assert_eq!(changed["resources"][0]["target_changes"], json!([]));
+    let final_source = fixture.snapshot(SOURCE);
+    fixture.apply("replace_directory_copy base/tree", 1);
+    assert_eq!(
+        fs::read(target.join("data")).unwrap(),
+        b"modified primary bytes\n"
+    );
+    assert!(!target.join("deleted").exists());
+    assert!(target.join("added-empty").is_dir());
+    fixture.assert_no_temporary(true);
+    assert_eq!(fixture.snapshot(SOURCE), final_source);
+    let replaced = fixture.state();
+    assert_ne!(
+        replaced["resources"]["base/tree"]["effect"]["content_fingerprint"],
+        before["resources"]["base/tree"]["effect"]["content_fingerprint"]
+    );
+    assert!(replaced["active_operation"].is_null());
+
+    fs::rename(&target, fixture.path("operator-moved")).unwrap();
+    fixture.apply("create_directory_copy base/tree", 1);
+    assert_eq!(fixture.state(), replaced);
+    fixture.assert_no_temporary(true);
+    assert_eq!(
+        fs::read(fixture.path("operator-moved/data")).unwrap(),
+        b"modified primary bytes\n"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires the schema-8 cutover binary before public enablement"]
+fn directory_copy_cutover_uses_destination_security_inheritance() {
+    const SOURCE_PRINCIPAL: &str = "S-1-5-4";
+    const DESTINATION_PRINCIPAL: &str = "S-1-5-2";
+
+    let fixture = Fixture::new(cutover_binary());
+    for (path, principal) in [(SOURCE, SOURCE_PRINCIPAL), ("home", DESTINATION_PRINCIPAL)] {
+        let mut command = Command::new("icacls.exe");
+        command
+            .arg(fixture.path(path))
+            .args(["/grant", &format!("*{principal}:(OI)(CI)(RX)")]);
+        expect(child::run(command, &fixture.root), 0, &[]);
+    }
+    fixture.write("store/tree/permission-marker", "disposable ACL fixture\n");
+
+    let inherited_principals = |path: &str| {
+        let mut command = Command::new("powershell.exe");
+        command
+            .env("LOADOUT_TEST_ACL_PATH", fixture.path(path))
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; (Get-Acl -LiteralPath $env:LOADOUT_TEST_ACL_PATH).GetAccessRules($false, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }",
+            ]);
+        String::from_utf8(expect(child::run(command, &fixture.root), 0, &[]).stdout).unwrap()
+    };
+    let source = inherited_principals("store/tree/permission-marker");
+    assert!(
+        source.lines().any(|sid| sid == SOURCE_PRINCIPAL),
+        "{source}"
+    );
+    assert!(
+        !source.lines().any(|sid| sid == DESTINATION_PRINCIPAL),
+        "{source}"
+    );
+    fixture.apply("create_directory_copy base/tree", 1);
+    for path in [TARGET, "home/target/empty", "home/target/permission-marker"] {
+        let inherited = inherited_principals(path);
+        assert!(
+            inherited.lines().any(|sid| sid == DESTINATION_PRINCIPAL),
+            "{path}: {inherited}"
+        );
+        assert!(
+            !inherited.lines().any(|sid| sid == SOURCE_PRINCIPAL),
+            "{path}: {inherited}"
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "requires the schema-8 cutover binary before public enablement"]
+fn directory_copy_cutover_withdraws_and_forgets_without_the_old_store() {
+    for missing in [false, true] {
+        let fixture = Fixture::new(cutover_binary());
+        fixture.apply("create_directory_copy base/tree", 1);
+        fixture.write(PROFILE, "schema_version: 8\nid: base\nresources: {}\n");
+        fixture.configure_store(false);
+        fs::rename(fixture.path("store"), fixture.path("operator-held-store")).unwrap();
+        assert!(!fixture.path(SOURCE).exists());
+        if missing {
+            fs::rename(fixture.path(TARGET), fixture.path("operator-held-target")).unwrap();
+            fixture.target_is_absent();
+        }
+        let mut expected = fixture.snapshot("");
+        expected.retain(|path, _| {
+            !path.starts_with(fixture.path(TARGET)) && *path != fixture.path(STATE)
+        });
+
+        let kind = if missing {
+            "forget_missing base/tree"
+        } else {
+            "remove_directory_copy base/tree"
+        };
+        expect(fixture.read_only(&["apply", "--dry-run"], true), 0, &[kind]);
+        fixture.apply(kind, 1);
+        let state = fixture.state();
+        assert_eq!(state["resources"], json!({}));
+        assert!(state["active_operation"].is_null());
+        fixture.target_is_absent();
+        fixture.assert_no_temporary(false);
+        let mut actual = fixture.snapshot("");
+        actual.remove(&fixture.path(STATE));
+        assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "requires the schema-8 cutover binary before public enablement"]
+fn directory_copy_cutover_blocks_stale_actions_when_the_protected_store_is_unprovable() {
+    for missing in [false, true] {
+        let fixture = Fixture::new(cutover_binary());
+        fixture.apply("create_directory_copy base/tree", 1);
+        fixture.write(PROFILE, "schema_version: 8\nid: base\nresources: {}\n");
+        fs::rename(fixture.path("store"), fixture.path("operator-held-store")).unwrap();
+        if missing {
+            fs::rename(fixture.path(TARGET), fixture.path("operator-held-target")).unwrap();
+        }
+        let before = fixture.snapshot("");
+        let state = fixture.state();
+        assert_eq!(
+            state["resources"]["base/tree"]["effect"]["kind"],
+            "directory_copy"
+        );
+        let reason = "cannot establish disjointness";
+        expect(
+            fixture.read_only(&["apply", "--dry-run"], true),
+            2,
+            &[reason],
+        );
+        expect(fixture.run(&["apply", "--yes"], true), 2, &[reason]);
+        assert_eq!(fixture.snapshot(""), before);
+        assert_eq!(fixture.state(), state);
+        assert!(state["active_operation"].is_null());
+        fixture.assert_no_temporary(!missing);
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "requires the schema-8 cutover binary before public enablement"]
+fn directory_copy_cutover_blocks_unmanaged_and_drifted_trees() {
+    let fixture = Fixture::new(cutover_binary());
+    fs::rename(fixture.path(SOURCE), fixture.path(TARGET)).unwrap();
+    fs::create_dir_all(fixture.path("store/tree/empty")).unwrap();
+    fixture.write("store/tree/data", "original primary bytes\n");
+    fixture.write("store/tree/deleted", "will be removed from Source\n");
+    let unmanaged = fixture.snapshot(TARGET);
+    expect(
+        fixture.read_only(&["apply", "--dry-run"], true),
+        2,
+        &["matching unmanaged tree"],
+    );
+    expect(
+        fixture.run(&["apply", "--yes"], true),
+        2,
+        &["matching unmanaged tree"],
+    );
+    assert_eq!(fixture.snapshot(TARGET), unmanaged);
+    assert!(!fixture.path(STATE).exists());
+    fixture.assert_no_temporary(true);
+
+    fs::rename(fixture.path(TARGET), fixture.path("unmanaged-original")).unwrap();
+    fixture.apply("create_directory_copy base/tree", 1);
+    fixture.write("store/tree/data", "changed source\n");
+    fixture.write("home/target/local", "user-owned drift\n");
+    let mut command = fixture.command(&["diff", "--format", "json"], false);
+    command.env_remove("APPDATA").env_remove("XDG_CONFIG_HOME");
+    let before_diff = fixture.snapshot("");
+    let diff = report(child::run(command, &fixture.root), 0);
+    assert_eq!(fixture.snapshot(""), before_diff);
+    assert_eq!(diff["format_version"], 2);
+    assert_eq!(
+        diff["resources"][0]["target_changes"],
+        json!([
+            { "path": ["local"], "change": "added" }
+        ])
+    );
+    let before = fixture.snapshot("");
+    expect(
+        fixture.run(&["apply", "--yes"], true),
+        2,
+        &["unexpected tree"],
+    );
+    assert_eq!(fixture.snapshot(""), before);
+    fixture.write(PROFILE, "schema_version: 8\nid: base\nresources: {}\n");
+    let stale = fixture.snapshot("");
+    expect(
+        fixture.run(&["apply", "--yes"], true),
+        2,
+        &["unexpected tree"],
+    );
+    assert_eq!(fixture.snapshot(""), stale);
+    assert!(fixture.state()["active_operation"].is_null());
+    fixture.assert_no_temporary(true);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "requires the schema-8 cutover binary before public enablement"]
+fn directory_copy_cutover_preserves_file_copy_apply() {
+    let file = Fixture::new(cutover_binary());
+    file.write(
+        PROFILE,
+        "schema_version: 8\nid: base\nresources:\n  file:\n    type: file\n    properties: { kind: file, operation: copy, source: { store: files, path: tree/data }, target: ~/target }\n",
+    );
+    file.apply("create_copy base/file", 1);
+    assert_eq!(
+        fs::read(file.path(TARGET)).unwrap(),
+        b"original primary bytes\n"
+    );
+    assert_eq!(file.state()["schema_version"], 8);
+    assert_eq!(
+        file.state()["resources"]["base/file"]["effect"]["kind"],
+        "file_copy"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the schema-8 cutover binary before public enablement"]
+fn directory_copy_cutover_preserves_task_only_apply() {
+    let task = Fixture::new(cutover_binary());
+    task.write(
+        PROFILE,
+        "schema_version: 8\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/sh, arguments: [-c, 'test -f effect'] } }\n        working_directory: ~/\n      apply:\n        run: { process: { executable: /bin/sh, arguments: [-c, 'touch effect'] } }\n        working_directory: ~/\n      persistent: true\n",
+    );
+    expect(
+        task.run(&["apply", "--allow-observe", "--yes"], true),
+        0,
+        &["run_task base/job", "apply completed: 1 committed actions"],
+    );
+    assert!(task.path("home/effect").is_file());
+    assert_eq!(task.state()["schema_version"], 8);
+    assert_eq!(
+        task.state()["resources"]["base/job"]["effect"]["kind"],
+        "task"
+    );
+    assert!(task.state()["active_operation"].is_null());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the schema-8 cutover binary before public enablement"]
+fn directory_copy_cutover_reloads_migrated_and_mixed_task_audits() {
+    let mut fixture = Fixture::new(cargo_binary());
+    let task = |name: &str, dependencies: &str| {
+        format!(
+            "  {name}:\n    type: task\n{dependencies}    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch {name}-observed; test -f {name}-effect'] }} }}\n        working_directory: ~/\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch {name}-effect; exit 3'] }} }}\n        working_directory: ~/\n      persistent: true\n"
+        )
+    };
+    let apply = |fixture: &Fixture| {
+        expect(
+            fixture.run(&["apply", "--yes", "--allow-observe"], true),
+            1,
+            &["uncertain"],
+        );
+        fixture.state()
+    };
+    let resolve = |fixture: &Fixture, active: &Value, action_id: &str| {
+        expect(
+            fixture.run(
+                &[
+                    "resolve",
+                    active["id"].as_str().unwrap(),
+                    action_id,
+                    "--as",
+                    "forget-known",
+                    "--yes",
+                    "--allow-observe",
+                ],
+                false,
+            ),
+            0,
+            &[],
+        );
+        let closed = fixture.state();
+        assert!(closed["active_operation"].is_null());
+        closed
+    };
+    fixture.write(
+        PROFILE,
+        &format!(
+            "schema_version: 7\nid: base\nresources:\n{}",
+            task("legacy", "")
+        ),
+    );
+    let legacy = apply(&fixture);
+    assert_eq!(legacy["schema_version"], 7);
+    let active = &legacy["active_operation"];
+    let legacy_id = action_id(active, "base/legacy");
+    let legacy = resolve(&fixture, active, legacy_id);
+    assert_eq!(legacy["manual_resolutions"].as_array().unwrap().len(), 1);
+
+    fixture.binary = cutover_binary();
+    expect(fixture.run(&["migrate", "--yes"], true), 0, &[]);
+    let mut migrated = legacy;
+    migrated["schema_version"] = json!(8);
+    assert_eq!(fixture.state(), migrated);
+
+    fixture.literal(8);
+    let tree = fs::read_to_string(fixture.path(PROFILE)).unwrap();
+    fixture.write(
+        PROFILE,
+        &format!(
+            "{tree}{}{}",
+            task("job", "    depends_on: [tree]\n"),
+            task("tail", "    depends_on: [job]\n"),
+        ),
+    );
+    expect(
+        fixture.read_only(&["apply", "--dry-run"], true),
+        2,
+        &["observation"],
+    );
+    expect(fixture.run(&["apply", "--yes"], true), 2, &["observation"]);
+    assert_eq!(fixture.state(), migrated);
+    fixture.target_is_absent();
+    assert!(!fixture.path("home/job-observed").exists());
+
+    let mixed = apply(&fixture);
+    assert!(fixture.path("home/target/data").is_file());
+    assert!(fixture.path("home/job-effect").is_file());
+    assert!(!fixture.path("home/tail-effect").exists());
+    let active = &mixed["active_operation"];
+    assert_eq!(active["schema_version"], 8);
+    let tree_id = action_id(active, "base/tree");
+    let job_id = action_id(active, "base/job");
+    let tail_id = action_id(active, "base/tail");
+    assert_eq!(active["actions"][tree_id]["status"], "succeeded");
+    assert_eq!(active["actions"][job_id]["status"], "uncertain");
+    assert_eq!(active["actions"][tail_id]["status"], "skipped");
+    let closed = resolve(&fixture, active, job_id);
+    assert_eq!(closed["resources"], mixed["resources"]);
+    assert_eq!(
+        closed["applied_lifecycle_topology"],
+        mixed["applied_lifecycle_topology"]
+    );
+    let audits = closed["manual_resolutions"].as_array().unwrap();
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0], migrated["manual_resolutions"][0]);
+    let context = &audits[1]["resolution_context"];
+    assert_eq!(context["operation_schema_version"], 8);
+    assert_eq!(context["operation_before"], *active);
+    assert_eq!(
+        context["operation_after"]["actions"][tail_id]["status"],
+        "skipped"
+    );
+
+    let state_directory = fixture.path("state/loadout");
+    let legacy_artifact = audits[0]["resolution_context"]["operation_before"]["actions"][legacy_id]
+        ["artifact"]["path"]
+        .as_str()
+        .unwrap();
+    let legacy_artifact = state_directory.join(legacy_artifact);
+    if legacy_artifact.is_dir() {
+        fs::rename(&legacy_artifact, fixture.path("operator-held-artifact")).unwrap();
+    }
+    fs::rename(fixture.path(SOURCE), fixture.path("operator-held-source")).unwrap();
+    fs::rename(fixture.path(TARGET), fixture.path("operator-held-target")).unwrap();
+    let known = report(
+        fixture.read_only(&["resource", "list", "--known", "--format", "json"], false),
+        0,
+    );
+    assert_eq!(known["resources"][0]["resource_id"], "base/tree");
+    let diff = report(fixture.read_only(&["diff", "--format", "json"], false), 0);
+    assert_eq!(diff["format_version"], 2);
+    assert_eq!(
+        diff["resources"][0]["observations"][0]["result"]["status"],
+        "missing"
+    );
+    fs::rename(fixture.path("operator-held-source"), fixture.path(SOURCE)).unwrap();
+    fs::rename(fixture.path("operator-held-target"), fixture.path(TARGET)).unwrap();
+    for marker in ["home/job-observed", "home/tail-observed"] {
+        fs::remove_file(fixture.path(marker)).unwrap();
+    }
+    for field in [
+        "precondition",
+        "publication_verified",
+        "skip_reasons",
+        "schema_version",
+    ] {
+        let mut tampered = closed.clone();
+        let before =
+            &mut tampered["manual_resolutions"][1]["resolution_context"]["operation_before"];
+        match field {
+            "precondition" => before["actions"][tree_id][field] = json!({}),
+            "publication_verified" => before["actions"][tree_id][field] = json!(false),
+            "skip_reasons" => before[field] = json!({}),
+            _ => before[field] = json!(7),
+        }
+        fs::write(fixture.path(STATE), serde_json::to_vec(&tampered).unwrap()).unwrap();
+        let unchanged = fixture.snapshot("");
+        expect(
+            fixture.run(&["apply", "--allow-observe", "--yes"], true),
+            1,
+            &[],
+        );
+        assert_eq!(fixture.snapshot(""), unchanged, "tamper case {field}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn action_id<'a>(operation: &'a Value, resource: &str) -> &'a str {
+    operation["actions"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find_map(|(id, action)| (action["resource_id"] == resource).then_some(id.as_str()))
+        .unwrap()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the schema-8 cutover binary before public enablement"]
+fn directory_copy_cutover_blocks_unverified_apfs_mutation_in_preflight() {
+    let fixture = Fixture::new(cutover_binary());
+    expect(
+        fixture.read_only(&["validate"], true),
+        0,
+        &["valid profile: base"],
+    );
+    expect(
+        fixture.read_only(&["apply", "--dry-run"], true),
+        0,
+        &["create_directory_copy base/tree"],
+    );
+    let before = fixture.snapshot("home");
+    expect(
+        fixture.run(&["apply", "--yes"], true),
+        2,
+        &["native conformance"],
+    );
+    assert_eq!(fixture.snapshot("home"), before);
+    assert!(!fixture.path(STATE).exists());
+    fixture.assert_no_temporary(false);
+}

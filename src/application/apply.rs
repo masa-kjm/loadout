@@ -2317,6 +2317,7 @@ pub(super) fn condition_holds(
 
 #[cfg(test)]
 mod tests {
+    use crate::schema_generation::{CURRENT_MANAGED_GENERATION, current_profile};
     #[cfg(windows)]
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -2421,7 +2422,7 @@ mod tests {
         );
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n",
+            current_profile!("\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n"),
         );
         let request = super::super::queries::DeclarationRequest {
             context: ResolverContext::new(
@@ -2627,7 +2628,7 @@ mod tests {
         );
         let profile = |source| {
             format!(
-                "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: {source}\n      target: ~/.config/nvim\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: {source}\n      target: ~/.config/nvim\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile("old"));
@@ -2871,7 +2872,7 @@ mod tests {
 
         fn request(&self, resources: &[(&str, &str)]) -> super::super::queries::DeclarationRequest {
             self.write("config/environment.yaml", "schema_version: 2\ndefault_profile: base\nprofile_discovery:\n  paths: [../profiles]\nstores:\n  dotfiles:\n    type: local\n    properties:\n      path: ../store\n");
-            let mut profile = String::from("schema_version: 7\nid: base\nresources:");
+            let mut profile = String::from(current_profile!("\nid: base\nresources:"));
             if resources.is_empty() {
                 profile.push_str(" {}\n");
             } else {
@@ -2998,7 +2999,7 @@ mod tests {
             self.write("config/environment.yaml", "schema_version: 1\n");
             self.write(
                 "profiles/workstation.yaml",
-                "schema_version: 7\nid: workstation\nresources:\n  git-config:\n    type: file\n    properties:\n      kind: file\n      source:\n        store: dotfiles\n        path: git/config\n      target: ~/.gitconfig\n      operation: link\n",
+                current_profile!("\nid: workstation\nresources:\n  git-config:\n    type: file\n    properties:\n      kind: file\n      source:\n        store: dotfiles\n        path: git/config\n      target: ~/.gitconfig\n      operation: link\n"),
             );
             let context = ResolverContext::new(
                 self.path("home"),
@@ -3376,14 +3377,14 @@ mod tests {
         let request = workspace.request(&[]);
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [first] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    depends_on: [first]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n",
+            current_profile!("\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [first] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    depends_on: [first]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n"),
         );
         apply_request(&request, |_| true).unwrap();
         let before = workspace.target_and_state_snapshot();
 
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n",
+            current_profile!("\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n"),
         );
         let report = apply_request(&request, |_| true).unwrap();
 
@@ -3404,7 +3405,7 @@ mod tests {
                 ""
             };
             format!(
-                "schema_version: 7\nid: base\nstages:\n  early: {{ after: [] }}\n  empty: {{ after: [early] }}\n  late: {{ after: [empty] }}\nresources:\n{early}  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.late\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages:\n  early: {{ after: [] }}\n  empty: {{ after: [early] }}\n  late: {{ after: [empty] }}\nresources:\n{early}  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.late\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile(true));
@@ -3457,7 +3458,7 @@ mod tests {
         let request = workspace.request(&[]);
         let profile = |late_after: &str, late_source: &str| {
             format!(
-                "schema_version: 7\nid: base\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [{late_after}] }}\nresources:\n  early-item:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.early\n  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: {late_source} }}\n      target: ~/.late\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [{late_after}] }}\nresources:\n  early-item:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.early\n  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: {late_source} }}\n      target: ~/.late\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile("", "git/config"));
@@ -3506,7 +3507,7 @@ mod tests {
                 )
             };
             format!(
-                "schema_version: 7\nid: base\nstages:\n  shared: {{ after: [] }}\nresources:\n{}{}",
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages:\n  shared: {{ after: [] }}\nresources:\n{}{}",
                 if include_new {
                     resource("a-new", "~/.new")
                 } else {
@@ -3553,7 +3554,7 @@ mod tests {
         let request = workspace.request(&[]);
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nstages:\n  early: { after: [] }\n  empty: { after: [early] }\n  late: { after: [empty] }\nresources:\n  early-item:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.early\n  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.late\n",
+            current_profile!("\nid: base\nstages:\n  early: { after: [] }\n  empty: { after: [early] }\n  late: { after: [empty] }\nresources:\n  early-item:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.early\n  late-item:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.late\n"),
         );
         let failure = apply_request_with_hooks(
             &request,
@@ -3592,7 +3593,7 @@ mod tests {
         let request = workspace.request(&[]);
         let profile = |a_after: &str, b_after: &str| {
             format!(
-                "schema_version: 7\nid: base\nstages:\n  a: {{ after: [{a_after}] }}\n  b: {{ after: [{b_after}] }}\nresources:\n  a-item:\n    type: file\n    stage: a\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.a\n  b-item:\n    type: file\n    stage: b\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.b\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages:\n  a: {{ after: [{a_after}] }}\n  b: {{ after: [{b_after}] }}\nresources:\n  a-item:\n    type: file\n    stage: a\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.a\n  b-item:\n    type: file\n    stage: b\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.b\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile("", "a"));
@@ -3636,7 +3637,7 @@ mod tests {
                 ""
             };
             format!(
-                "schema_version: 7\nid: base\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [{late_after}] }}\nresources:\n{new_member}  z-early:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: {early_source} }}\n      target: ~/.early\n  z-late:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.late\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages:\n  early: {{ after: [] }}\n  late: {{ after: [{late_after}] }}\nresources:\n{new_member}  z-early:\n    type: file\n    stage: early\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: {early_source} }}\n      target: ~/.early\n  z-late:\n    type: file\n    stage: late\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: dotfiles, path: git/config }}\n      target: ~/.late\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile("early", "git/config", false));
@@ -3717,7 +3718,7 @@ mod tests {
         let request = workspace.request(&[]);
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [first] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    depends_on: [first]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n",
+            current_profile!("\nid: base\nstages:\n  first: { after: [] }\n  second: { after: [first] }\nresources:\n  first:\n    type: file\n    stage: first\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.first\n  second:\n    type: file\n    stage: second\n    depends_on: [first]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.second\n"),
         );
         let mut observed = Vec::new();
         let failure = apply_request_with_hooks(
@@ -3769,7 +3770,7 @@ mod tests {
         let request = workspace.request(&[]);
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nstages:\n  staged: { after: [] }\nresources:\n  staged:\n    type: file\n    stage: staged\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.staged\n  unstaged:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.unstaged\n",
+            current_profile!("\nid: base\nstages:\n  staged: { after: [] }\nresources:\n  staged:\n    type: file\n    stage: staged\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.staged\n  unstaged:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.unstaged\n"),
         );
         apply_request(&request, |_| true).unwrap();
 
@@ -3789,12 +3790,12 @@ mod tests {
         let request = workspace.request(&[]);
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  predecessor:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.predecessor\n",
+            current_profile!("\nid: base\nresources:\n  predecessor:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.predecessor\n"),
         );
         apply_request(&request, |_| true).unwrap();
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  predecessor:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.predecessor\n  successor:\n    type: file\n    depends_on: [predecessor]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.successor\n",
+            current_profile!("\nid: base\nresources:\n  predecessor:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.predecessor\n  successor:\n    type: file\n    depends_on: [predecessor]\n    properties:\n      kind: file\n      operation: link\n      source: { store: dotfiles, path: git/config }\n      target: ~/.successor\n"),
         );
         let mut action_count = None;
         let report = apply_request_with_hooks(
@@ -4658,7 +4659,7 @@ mod tests {
         let request = workspace.request(&[("a", "a")]);
         workspace.write(
             "profiles/other.yaml",
-            "schema_version: 7\nid: other\nincludes: [{id: missing}]\nresources: {}\n",
+            current_profile!("\nid: other\nincludes: [{id: missing}]\nresources: {}\n"),
         );
         let before = workspace.snapshot();
         let _read_only = crate::test_support::forbid_mutation();
@@ -6172,7 +6173,7 @@ mod tests {
         );
         let profile = |source: &str| {
             format!(
-                "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: {source}\n      target: ~/.config/nvim\n"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: {source}\n      target: ~/.config/nvim\n"
             )
         };
         workspace.write("profiles/base.yaml", &profile("old"));
@@ -6255,7 +6256,7 @@ mod tests {
         );
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n",
+            current_profile!("\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n"),
         );
         let request = super::super::queries::DeclarationRequest {
             context: ResolverContext::new(
@@ -6270,7 +6271,7 @@ mod tests {
         apply_request(&request, |_| true).unwrap();
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources: {}\n",
+            current_profile!("\nid: base\nresources: {}\n"),
         );
 
         let target = workspace.path("home/.config/nvim");
@@ -6314,7 +6315,7 @@ mod tests {
         );
         workspace.write(
             "profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n",
+            current_profile!("\nid: base\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source:\n        store: dotfiles\n        path: nvim\n      target: ~/.config/nvim\n"),
         );
         let request = super::super::queries::DeclarationRequest {
             context: ResolverContext::new(

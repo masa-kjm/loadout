@@ -87,15 +87,21 @@ fn document(render: impl FnOnce(&mut Vec<u8>)) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-fn assert_version_only(v1: Value, v2: Value) {
-    assert_eq!(v1["format_version"], 1);
-    let mut expected = v1;
+const FORMAT_VERSION: u32 = if crate::schema_generation::CURRENT_MANAGED_GENERATION == 8 {
+    2
+} else {
+    1
+};
+
+fn assert_version_only(current: Value, v2: Value) {
+    assert_eq!(current["format_version"], FORMAT_VERSION);
+    let mut expected = current;
     expected["format_version"] = json!(2);
     assert_eq!(v2, expected);
 }
 
 #[test]
-fn candidate_report_envelopes_preserve_v1_without_directory_copies() {
+fn version_two_preserves_report_fields_without_directory_copies() {
     let profiles = ProfileListReport { profiles: vec![] };
     let config = ConfigurationReport {
         configuration_path: path("config.yaml"),
@@ -176,7 +182,7 @@ fn candidate_report_envelopes_preserve_v1_without_directory_copies() {
             )
             .unwrap();
         })["format_version"],
-        1
+        FORMAT_VERSION
     );
 }
 

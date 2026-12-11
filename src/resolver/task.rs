@@ -436,6 +436,7 @@ fn invalid(resource_id: &FullyQualifiedResourceId, reason: impl Into<String>) ->
 
 #[cfg(test)]
 mod tests {
+    use crate::schema_generation::{CURRENT_MANAGED_GENERATION, current_profile};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -499,23 +500,21 @@ mod tests {
         "  job:\n    type: task\n    stage: deploy\n    depends_on: [item]\n    properties:\n      observe:\n        run: { process: { executable: /bin/check, arguments: [status] } }\n        working_directory: ~/work\n      apply:\n        run: { process: { executable: /bin/install, arguments: [install] } }\n        working_directory: ~/work\n      persistent: true\n"
     }
 
-    const PARAMETER_ROOT: &str = "\
-schema_version: 7
+    const PARAMETER_ROOT: &str = current_profile!("
 id: base
 includes:
   - id: forward
     as: outer
     with: { observation: 'space and \"quotes\"', installation: 'apply value', deletion: 'remove value', effect: example:key, empty: '' }
 resources: {}
-";
+");
 
     fn parameter_fixture(script: bool) -> (Fixture, String) {
         let fixture = Fixture::new();
         fixture.write_profile(PARAMETER_ROOT);
         fs::write(
             fixture.root.join("profiles/forward.yaml"),
-            "\
-schema_version: 7
+            current_profile!("
 id: forward
 parameters: { observation: string, installation: string, deletion: string, effect: string, empty: string }
 includes:
@@ -523,7 +522,7 @@ includes:
     as: inner
     with: { observation: { parameter: observation }, installation: { parameter: installation }, deletion: { parameter: deletion }, effect: { parameter: effect }, empty: { parameter: empty } }
 resources: {}
-",
+"),
         )
         .unwrap();
         let execution = |parameter, data| {
@@ -544,7 +543,7 @@ resources: {}
         let remove = execution("deletion", ", { managed_data: token }");
         let tool = format!(
             "\
-schema_version: 7
+schema_version: {CURRENT_MANAGED_GENERATION}
 id: tool
 parameters: {{ observation: string, installation: string, deletion: string, effect: string, empty: string }}
 resources:
@@ -844,7 +843,7 @@ resources:
     #[test]
     fn tasks_join_identity_phase_and_dependency_without_a_target() {
         let fixture = Fixture::new();
-        fixture.write_profile(&format!("schema_version: 7\nid: base\nstages: {{ build: {{ after: [] }}, deploy: {{ after: [build] }} }}\nresources:\n  item:\n    type: file\n    stage: build\n    properties: {{ kind: file, operation: link, source: {{ store: scripts, path: file }}, target: ~/target }}\n{}", process_task()));
+        fixture.write_profile(&format!("schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages: {{ build: {{ after: [] }}, deploy: {{ after: [build] }} }}\nresources:\n  item:\n    type: file\n    stage: build\n    properties: {{ kind: file, operation: link, source: {{ store: scripts, path: file }}, target: ~/target }}\n{}", process_task()));
         let context = fixture.context();
         let environment = fixture.environment();
         assert!(matches!(
@@ -885,7 +884,9 @@ resources:
     #[test]
     fn script_sources_pin_relative_names_and_bytes_and_reject_links() {
         let fixture = Fixture::new();
-        let profile = "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { script: { source: { store: scripts, path: scripts/setup.sh }, helpers: [{ store: scripts, path: scripts/helper.sh }, { store: scripts, path: scripts/helper.sh }], interpreter: { executable: /bin/sh, arguments: [] }, arguments: [] } }\n        working_directory: ~/work\n      apply:\n        run: { process: { executable: /bin/install, arguments: [] } }\n        working_directory: ~/work\n      persistent: true\n";
+        let profile = current_profile!(
+            "\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { script: { source: { store: scripts, path: scripts/setup.sh }, helpers: [{ store: scripts, path: scripts/helper.sh }, { store: scripts, path: scripts/helper.sh }], interpreter: { executable: /bin/sh, arguments: [] }, arguments: [] } }\n        working_directory: ~/work\n      apply:\n        run: { process: { executable: /bin/install, arguments: [] } }\n        working_directory: ~/work\n      persistent: true\n"
+        );
         fixture.write_profile(profile);
         let resolved =
             resolve_with_tasks(&fixture.context(), &fixture.environment(), None).unwrap();
@@ -944,7 +945,9 @@ resources:
     #[test]
     fn helper_matching_script_source_is_retained_in_definition_hash() {
         let fixture = Fixture::new();
-        let profile = "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { script: { source: { store: scripts, path: scripts/setup.sh }, helpers: [], interpreter: { executable: /bin/sh, arguments: [] }, arguments: [] } }\n        working_directory: ~/work\n      apply:\n        run: { process: { executable: /bin/install, arguments: [] } }\n        working_directory: ~/work\n      persistent: true\n";
+        let profile = current_profile!(
+            "\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { script: { source: { store: scripts, path: scripts/setup.sh }, helpers: [], interpreter: { executable: /bin/sh, arguments: [] }, arguments: [] } }\n        working_directory: ~/work\n      apply:\n        run: { process: { executable: /bin/install, arguments: [] } }\n        working_directory: ~/work\n      persistent: true\n"
+        );
         fixture.write_profile(profile);
         let without = resolve_with_tasks(&fixture.context(), &fixture.environment(), None).unwrap();
         let without_task = without
@@ -986,10 +989,10 @@ resources:
     fn named_task_instance_retains_its_stage_and_local_dependency() {
         let fixture = Fixture::new();
         fixture.write_profile(
-            "schema_version: 7\nid: base\nincludes: [{ id: child, as: named }]\nstages: { deploy: { after: [] } }\nresources: {}\n",
+            current_profile!("\nid: base\nincludes: [{ id: child, as: named }]\nstages: { deploy: { after: [] } }\nresources: {}\n"),
         );
         fs::write(fixture.root.join("profiles/child.yaml"), format!(
-            "schema_version: 7\nid: child\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: scripts, path: file }}, target: ~/target }}\n{}",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: child\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: scripts, path: file }}, target: ~/target }}\n{}",
             process_task()
         )).unwrap();
         let resolved =

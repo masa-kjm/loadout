@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.11.0
+
+- Added schema 8 Directory Copy resources for managed directory trees. Existing schema 7 profiles and state migrate with `loadout migrate --config <path>`.
+- Added schema 8 JSON v2 reports.
+- Directory Copy supports Linux/ext4 and Windows/NTFS. macOS/APFS is not supported in this release. Hosted macOS CI verified Directory Copy on disposable APFS images mounted with `nodev`, while the ordinary APFS Data volume rejected it before writes. Other APFS volume types and mount configurations are unverified.
+
 ## v0.10.4
 
 - Fixed Windows PowerShell execution for bundled task scripts by using a verified ordinary drive path when available. This lets PowerShell run local scripts whose extended drive paths it would otherwise treat as remote.

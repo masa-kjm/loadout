@@ -659,7 +659,7 @@ mod tests {
             parse_strings(&["migrate", "--config", "config.yaml", "--yes"]).unwrap(),
             Command::Migrate(MigrationCommand {
                 config: OsString::from("config.yaml"),
-                target_schema: 7,
+                target_schema: crate::schema_generation::CURRENT_MANAGED_GENERATION,
                 yes: true,
             })
         );
@@ -813,6 +813,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_command_shapes() {
+        let future_schema = (crate::schema_generation::CURRENT_MANAGED_GENERATION + 1).to_string();
         for args in [
             vec![],
             vec!["unknown"],
@@ -835,7 +836,13 @@ mod tests {
             vec!["migrate", "state", "--config", "config.yaml"],
             vec!["migrate", "profiles", "--config", "config.yaml"],
             vec!["migrate", "--config", "config.yaml", "--to-schema", "3"],
-            vec!["migrate", "--config", "config.yaml", "--to-schema", "8"],
+            vec![
+                "migrate",
+                "--config",
+                "config.yaml",
+                "--to-schema",
+                &future_schema,
+            ],
         ] {
             assert!(parse_strings(&args).is_err(), "{args:?} must reject");
         }

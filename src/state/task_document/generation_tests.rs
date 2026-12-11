@@ -182,7 +182,8 @@ fn legacy_phase_skip_audit_replays_unchanged_in_both_state_generations() {
     legacy["manual_resolutions"][0]["resolution_context"]["operation_after"]["skip_reasons"]["root/b"] =
         json!({"kind": "global_abort", "initiating_action_id": "root/a"});
     let reopened =
-        TaskStateDocument::decode(&serde_json::to_vec(&legacy).unwrap(), &directory.0).unwrap();
+        TaskStateDocument::decode_schema_seven(&serde_json::to_vec(&legacy).unwrap(), &directory.0)
+            .unwrap();
     assert_eq!(serde_json::to_value(reopened).unwrap(), legacy);
     assert_eq!(generated, legacy);
 
@@ -348,7 +349,7 @@ fn candidate_active_operation_requires_an_integer_version_even_without_directory
         .unwrap();
     let bytes = locked.document().snapshot_bytes().unwrap();
     assert!(matches!(
-        TaskStateDocument::decode(&bytes, &directory.0),
+        TaskStateDocument::decode_schema_seven(&bytes, &directory.0),
         Err(TaskDocumentError::UnsupportedSchema { actual: 8 })
     ));
     let wire = serde_json::from_slice::<Value>(&bytes).unwrap();

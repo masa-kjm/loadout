@@ -484,9 +484,10 @@ pub(crate) fn parse_operation(value: &str) -> Option<FileOperation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema_generation::current_profile;
     #[test]
     fn strict_schema_four_parameters_and_references_parse() {
-        let profile = ProfileDeclaration::parse("schema_version: 7\nid: base\nparameters: { name: string, count: integer, enabled: boolean, values: list }\nincludes: [{ id: child, as: child, with: { name: { parameter: name } } }]\nresources: {}\n").unwrap();
+        let profile = ProfileDeclaration::parse(current_profile!("\nid: base\nparameters: { name: string, count: integer, enabled: boolean, values: list }\nincludes: [{ id: child, as: child, with: { name: { parameter: name } } }]\nresources: {}\n")).unwrap();
         assert_eq!(profile.parameters().len(), 4);
         assert!(matches!(
             profile.includes()[0].bindings()["name"],
@@ -496,8 +497,12 @@ mod tests {
     #[test]
     fn rejects_invalid_reference_and_recursive_list() {
         for yaml in [
-            "schema_version: 7\nid: base\nresources: { x: { type: file, properties: { kind: { parameter: x, extra: y }, source: { store: s, path: p }, target: /x, operation: link } } }\n",
-            "schema_version: 7\nid: base\nresources: {}\nincludes: [{ id: x, with: { p: [a, [b]] } }]\n",
+            current_profile!(
+                "\nid: base\nresources: { x: { type: file, properties: { kind: { parameter: x, extra: y }, source: { store: s, path: p }, target: /x, operation: link } } }\n"
+            ),
+            current_profile!(
+                "\nid: base\nresources: {}\nincludes: [{ id: x, with: { p: [a, [b]] } }]\n"
+            ),
         ] {
             assert!(ProfileDeclaration::parse(yaml).is_err());
         }
@@ -566,11 +571,13 @@ mod tests {
         for (name, yaml) in [
             (
                 "unknown parameter type",
-                "schema_version: 7\nid: base\nparameters: { value: path }\nresources: {}\n",
+                current_profile!("\nid: base\nparameters: { value: path }\nresources: {}\n"),
             ),
             (
                 "null property",
-                "schema_version: 7\nid: base\nresources: { x: { type: file, properties: { kind: null, source: { store: s, path: p }, target: /x, operation: link } } }\n",
+                current_profile!(
+                    "\nid: base\nresources: { x: { type: file, properties: { kind: null, source: { store: s, path: p }, target: /x, operation: link } } }\n"
+                ),
             ),
         ] {
             assert!(
@@ -583,17 +590,19 @@ mod tests {
     #[test]
     fn schema_six_orchestration_fields_are_closed_and_required() {
         let valid = ProfileDeclaration::parse(
-            "schema_version: 7\nid: root\nstages: {}\nincludes: [{ id: child, stage: early }]\nresource_dependencies: [{ before: x, after: child/y }]\nresources: {}\n",
+            current_profile!("\nid: root\nstages: {}\nincludes: [{ id: child, stage: early }]\nresource_dependencies: [{ before: x, after: child/y }]\nresources: {}\n"),
         ).unwrap();
         assert!(valid.declares_stages());
         assert_eq!(valid.includes()[0].stage(), Some("early"));
         assert_eq!(valid.resource_dependencies()[0].after(), "child/y");
         for invalid in [
             "schema_version: 5\nid: root\nresources: {}\n",
-            "schema_version: 7\nid: root\nstages: null\nresources: {}\n",
-            "schema_version: 7\nid: root\nincludes: [{ id: child, stage: null }]\nresources: {}\n",
-            "schema_version: 7\nid: root\nresource_dependencies: [{ before: a }]\nresources: {}\n",
-            "schema_version: 7\nid: root\nresource_dependencies: [{ before: a, after: b, extra: c }]\nresources: {}\n",
+            current_profile!("\nid: root\nstages: null\nresources: {}\n"),
+            current_profile!("\nid: root\nincludes: [{ id: child, stage: null }]\nresources: {}\n"),
+            current_profile!("\nid: root\nresource_dependencies: [{ before: a }]\nresources: {}\n"),
+            current_profile!(
+                "\nid: root\nresource_dependencies: [{ before: a, after: b, extra: c }]\nresources: {}\n"
+            ),
         ] {
             assert!(ProfileDeclaration::parse(invalid).is_err(), "{invalid}");
         }
@@ -601,7 +610,7 @@ mod tests {
 
     #[test]
     fn mixed_file_and_task_resources_preserve_identity_and_orchestration() {
-        let profile = ProfileDeclaration::parse("schema_version: 7\nid: base\nresources:\n  file:\n    type: file\n    stage: early\n    properties: { kind: file, source: { store: files, path: source }, target: /target, operation: link }\n  job:\n    type: task\n    stage: late\n    depends_on: [file]\n    properties:\n      observe: { run: { process: { executable: /bin/check, arguments: [] } }, working_directory: /work }\n      apply: { run: { process: { executable: /bin/run, arguments: [] } }, working_directory: /work }\n      persistent: true\n").unwrap();
+        let profile = ProfileDeclaration::parse(current_profile!("\nid: base\nresources:\n  file:\n    type: file\n    stage: early\n    properties: { kind: file, source: { store: files, path: source }, target: /target, operation: link }\n  job:\n    type: task\n    stage: late\n    depends_on: [file]\n    properties:\n      observe: { run: { process: { executable: /bin/check, arguments: [] } }, working_directory: /work }\n      apply: { run: { process: { executable: /bin/run, arguments: [] } }, working_directory: /work }\n      persistent: true\n")).unwrap();
         assert_eq!(profile.resources().len(), 1);
         assert_eq!(profile.task_resources().len(), 1);
         assert_eq!(

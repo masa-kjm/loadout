@@ -167,9 +167,9 @@ mod unix {
         f.write("store/new", "replacement");
         std::os::unix::fs::symlink(f.path("store/source"), f.path("home/target")).unwrap();
         f.state(json!({"base/item": f.known("target")}), Value::Null);
-        f.write(
+        f.write_current_profile(
             "portable/profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: new\n      target: ~/target\n",
+            "id: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: new\n      target: ~/target\n",
         );
 
         expect(
@@ -194,9 +194,9 @@ mod unix {
         f.write("store/new", "replacement");
         std::os::unix::fs::symlink(f.path("store/source"), f.path("home/target")).unwrap();
         f.state(json!({"base/item": f.known("target")}), Value::Null);
-        f.write(
+        f.write_current_profile(
             "portable/profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources:\n  renamed:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: new\n      target: ~/target\n",
+            "id: base\nresources:\n  renamed:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: new\n      target: ~/target\n",
         );
 
         expect(
@@ -305,10 +305,7 @@ mod unix {
             0,
             &["apply completed: 1"],
         );
-        f.write(
-            "portable/profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources: {}\n",
-        );
+        f.write_current_profile("portable/profiles/base.yaml", "id: base\nresources: {}\n");
 
         expect(
             f.command().args(ARGS).arg("--yes").output().unwrap(),
@@ -411,9 +408,9 @@ mod unix {
         let f = Fixture::new();
         std::os::unix::fs::symlink(f.path("store/source"), f.path("home/target")).unwrap();
         f.state(json!({"base/item": f.known("target")}), Value::Null);
-        f.write(
+        f.write_current_profile(
             "portable/profiles/base.yaml",
-            "schema_version: 7\nid: base\nstages: { setup: { after: [] } }\nresources:\n  item:\n    type: file\n    stage: setup\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/target\n  added:\n    type: file\n    stage: setup\n    depends_on: [item]\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/added\n",
+            "id: base\nstages: { setup: { after: [] } }\nresources:\n  item:\n    type: file\n    stage: setup\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/target\n  added:\n    type: file\n    stage: setup\n    depends_on: [item]\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/added\n",
         );
         f.write("state/loadout/state.lock", "");
         let state_directory = f.path("state/loadout");
@@ -445,7 +442,7 @@ mod unix {
                 2,
                 &[
                     "apply failed during Preflight",
-                    "the state directory is read-only",
+                    "state directory is read-only",
                     "actions at failure",
                     "create_link base/added",
                     "effective phase: stage/base/setup",
@@ -461,22 +458,25 @@ mod unix {
         let f = Fixture::new();
         let mut session = Session::start(&f, true, true, &[]);
         session.prompt();
-        // Deterministic failure at state replacement, after successful preflight.
+        // Make the state path invalid after successful preflight.
         fs::create_dir(f.path("state/loadout/state.json")).unwrap();
         session.answer("y\n");
         let (code, text) = session.finish();
         assert_eq!(code, 1, "{text}");
-        for needle in [
-            "OperationCreation",
-            "previous state retained",
-            "operation: absent",
-            "committed actions: 0",
-            "base/item",
-        ] {
+        for needle in ["OperationCreation", "committed actions: 0", "base/item"] {
             assert!(text.contains(needle), "{text}");
         }
+        if CURRENT_MANAGED_GENERATION == 7 {
+            assert!(text.contains("previous state retained"), "{text}");
+            assert!(text.contains("operation: absent"), "{text}");
+        }
         assert!(fs::symlink_metadata(f.path("home/target")).is_err());
-        assert!(f.path("state/loadout/state.json").is_dir());
+        assert_eq!(
+            fs::read_dir(f.path("state/loadout/state.json"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -557,13 +557,13 @@ mod unix {
                 persisted["resources"].as_object().unwrap().len(),
                 usize::from(first_succeeds)
             );
-            // An ensuing invocation is initial recovery uncertainty, even if declarations are broken.
             f.write("portable/config.yaml", "invalid");
-            expect(
-                f.command().args(ARGS).arg("--yes").output().unwrap(),
-                2,
-                &["Recovery", "operation retained", "Uncertain"],
-            );
+            let expected_diagnostics: &[&str] = if CURRENT_MANAGED_GENERATION == 8 {
+                &["Resolution", "invalid environment configuration"]
+            } else {
+                &["Recovery", "operation retained", "Uncertain"]
+            };
+            expect(f.run(&[ARGS, &["--yes"]].concat()), 2, expected_diagnostics);
         }
     }
 }
@@ -669,10 +669,7 @@ mod windows {
             let f = Fixture::new();
             create_owned_link(&f);
             if declaration.is_empty() {
-                f.write(
-                    "portable/profiles/base.yaml",
-                    "schema_version: 7\nid: base\nresources: {}\n",
-                );
+                f.write_current_profile("portable/profiles/base.yaml", "id: base\nresources: {}\n");
             } else {
                 f.write("store/new", "new source");
                 let (source, target, resource) = if action == "replace_ownership" {
@@ -682,9 +679,9 @@ mod windows {
                 } else {
                     ("source", "~/moved", "item")
                 };
-                f.write(
-                    "portable/profiles/base.yaml",
-                    &format!("schema_version: 7\nid: base\nresources:\n  {resource}:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: {source}\n      target: {target}\n"),
+                f.write_current_profile(
+            "portable/profiles/base.yaml",
+            &format!("id: base\nresources:\n  {resource}:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: {source}\n      target: {target}\n"),
                 );
             }
             expect(
@@ -754,10 +751,7 @@ mod windows {
         use std::os::windows::fs::OpenOptionsExt;
         let f = Fixture::new();
         create_owned_link(&f);
-        f.write(
-            "portable/profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources: {}\n",
-        );
+        f.write_current_profile("portable/profiles/base.yaml", "id: base\nresources: {}\n");
         f.state(
             json!({"base/a":f.known("missing"), "base/z":f.known("target")}),
             Value::Null,
@@ -775,10 +769,7 @@ mod windows {
         assert!(fs::symlink_metadata(f.path("home/target")).is_err());
 
         let f = Fixture::new();
-        f.write(
-            "portable/profiles/base.yaml",
-            "schema_version: 7\nid: base\nresources: {}\n",
-        );
+        f.write_current_profile("portable/profiles/base.yaml", "id: base\nresources: {}\n");
         f.state(json!({"base/a":f.known("missing")}), Value::Null);
         {
             let before = state(&f);

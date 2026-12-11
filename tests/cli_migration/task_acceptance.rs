@@ -68,7 +68,7 @@ fn task_process(fixture: &Fixture) -> PathBuf {
 fn profile(fixture: &Fixture, resources: Value) {
     fs::write(
         fixture.root.join("portable/profiles/base.yaml"),
-        serde_yaml::to_string(&json!({"schema_version": 7, "id": "base", "resources": resources}))
+        serde_yaml::to_string(&json!({"schema_version": CURRENT_MANAGED_GENERATION, "id": "base", "resources": resources}))
             .unwrap(),
     )
     .unwrap();
@@ -167,7 +167,7 @@ fn configuration_commands_accept_task_profiles_without_running_them() {
 #[test]
 fn mixed_resource_lists_report_task_and_file_facts_without_observation() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     fs::create_dir(fixture.root.join("store")).unwrap();
     fs::write(fixture.root.join("store/source"), b"source bytes").unwrap();
     fs::write(
@@ -219,7 +219,7 @@ fn mixed_resource_lists_report_task_and_file_facts_without_observation() {
         assert_eq!(output.status.code(), Some(0), "{}", text(&output));
         assert!(output.stderr.is_empty());
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["format_version"], 1);
+        assert_eq!(report["format_version"], FORMAT_VERSION);
         assert_eq!(report["view"], view);
         let resources = report["resources"].as_array().unwrap();
         assert_eq!(resources.len(), 2);
@@ -257,7 +257,7 @@ fn mixed_resource_lists_report_task_and_file_facts_without_observation() {
 #[test]
 fn native_task_process_bounds_output_and_publishes_verified_known() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let observe: (&str, &[&str]) = (
         "printf '%s%s' observe- prefix; printf '%065536d' 0; test -f effect",
         &[
@@ -322,7 +322,7 @@ fn native_task_process_bounds_output_and_publishes_verified_known() {
     assert_eq!(denied_dry_run.stderr, denied_text.stderr);
     assert_eq!(fixture.snapshot(), before);
     let report: Value = serde_json::from_slice(&denied.stdout).unwrap();
-    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["format_version"], FORMAT_VERSION);
     assert_eq!(report["executable"], false);
     assert_eq!(
         report["diagnostics"],
@@ -472,7 +472,7 @@ fn native_task_process_bounds_output_and_publishes_verified_known() {
         1
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["format_version"], FORMAT_VERSION);
     assert_eq!(report["executable"], true);
     assert_eq!(
         report["actions"],
@@ -527,13 +527,13 @@ fn native_task_process_bounds_output_and_publishes_verified_known() {
 #[test]
 fn plan_and_dry_run_show_task_ordering_under_verbose_actions() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let unsatisfied: (&str, &[&str]) = ("exit 1", &["exit", "1"]);
     let satisfied: (&str, &[&str]) = ("exit 0", &["exit", "0"]);
     fs::write(
         fixture.root.join("portable/profiles/child.yaml"),
         serde_yaml::to_string(&json!({
-            "schema_version": 7,
+            "schema_version": CURRENT_MANAGED_GENERATION,
             "id": "child",
             "resources": {"job": task(&fixture, unsatisfied, satisfied)}
         }))
@@ -543,7 +543,7 @@ fn plan_and_dry_run_show_task_ordering_under_verbose_actions() {
     fs::write(
         fixture.root.join("portable/profiles/base.yaml"),
         serde_yaml::to_string(&json!({
-            "schema_version": 7,
+            "schema_version": CURRENT_MANAGED_GENERATION,
             "id": "base",
             "stages": {"setup": {"after": []}},
             "includes": [{"id": "child", "stage": "setup"}],
@@ -603,7 +603,7 @@ fn plan_and_dry_run_show_task_ordering_under_verbose_actions() {
 #[test]
 fn missing_known_task_artifact_leaves_stdout_empty_and_preserves_observation_diagnostics() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     profile(
         &fixture,
         json!({"old": task(
@@ -682,7 +682,7 @@ fn missing_known_task_artifact_leaves_stdout_empty_and_preserves_observation_dia
 #[test]
 fn native_task_timeout_retains_durable_operation_and_resolve_needs_confirmation() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let observe: (&str, &[&str]) = ("exit 1", &["exit", "1"]);
     let apply: (&str, &[&str]) = (
         "printf %s \"$$\" > pid; printf started > launched; printf '%s%s' timeout- prefix; sleep 5; printf late > late",
@@ -797,7 +797,7 @@ fn native_task_timeout_retains_durable_operation_and_resolve_needs_confirmation(
 #[test]
 fn recovery_requires_permission_and_precedes_fresh_plan_confirmation() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let observe: (&str, &[&str]) = ("exit 1", &["exit", "1"]);
     let apply: (&str, &[&str]) = ("exit 3", &["exit", "3"]);
     profile(&fixture, json!({"old": task(&fixture, observe, apply)}));
@@ -880,7 +880,7 @@ fn interactive_observe_choices_write_only_the_explicit_runtime_grant() {
 
     for inspection in ["plan", "status", "diff"] {
         let fixture = Fixture::new();
-        fixture.state(7);
+        fixture.state(CURRENT_MANAGED_GENERATION);
         let runtime = fixture.root.join(runtime_path);
         fs::create_dir_all(runtime.parent().unwrap()).unwrap();
         fs::write(&runtime, initial_runtime).unwrap();
@@ -983,7 +983,7 @@ fn interactive_observe_choices_write_only_the_explicit_runtime_grant() {
                 if format == "json" {
                     assert!(stdout.ends_with('\n'), "{case}: {stdout}");
                     let report: Value = serde_json::from_str(stdout).unwrap();
-                    assert_eq!(report["format_version"], 1, "{case}");
+                    assert_eq!(report["format_version"], FORMAT_VERSION, "{case}");
                     let observations: Vec<&Value> = if inspection == "plan" {
                         assert_eq!(report["executable"], permitted, "{case}");
                         report["task_observations"]
@@ -1057,7 +1057,7 @@ fn interactive_observe_choices_write_only_the_explicit_runtime_grant() {
             assert!(!stderr.contains(PROMPT), "{stderr}");
             if format == "json" {
                 let report: Value = serde_json::from_slice(&using_saved.stdout).unwrap();
-                assert_eq!(report["format_version"], 1);
+                assert_eq!(report["format_version"], FORMAT_VERSION);
             }
             for id in tasks {
                 let marker = fixture.root.join(format!("home/runtime-at-launch-{id}"));
@@ -1081,7 +1081,7 @@ fn interactive_observe_choices_write_only_the_explicit_runtime_grant() {
             );
             if format == "json" {
                 let report: Value = serde_json::from_slice(&denied.stdout).unwrap();
-                assert_eq!(report["format_version"], 1);
+                assert_eq!(report["format_version"], FORMAT_VERSION);
             }
             assert_eq!(fixture.snapshot(), revoked);
             fs::write(&runtime, initial_runtime).unwrap();
@@ -1093,7 +1093,7 @@ fn interactive_observe_choices_write_only_the_explicit_runtime_grant() {
 #[test]
 fn native_observe_timeout_reports_partial_status_without_loadout_writes() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let slow: (&str, &[&str]) = (
         "printf started > observe-started; sleep 5",
         &["write", "observe-started", "started", "sleep", "5"],
@@ -1143,7 +1143,7 @@ fn blocked_post_observation_output_cannot_prevent_committing_a_verified_task() {
     use std::time::{Duration, Instant};
 
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     profile(
         &fixture,
         json!({"job": task(
@@ -1243,7 +1243,7 @@ fn blocked_post_observation_output_cannot_prevent_committing_a_verified_task() {
 #[test]
 fn inspection_summarizes_only_healthy_task_rows() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let apply: (&str, &[&str]) = ("printf x > effect", &["write", "effect", "x", "exit", "0"]);
     let old = task(&fixture, ("test -f effect", &["exists", "effect"]), apply);
     profile(&fixture, json!({"job": old}));
@@ -1285,7 +1285,7 @@ fn inspection_summarizes_only_healthy_task_rows() {
             0,
         );
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["format_version"], 1);
+        assert_eq!(report["format_version"], FORMAT_VERSION);
         assert!(report["active_operation"].is_null());
         let resources = report["resources"].as_array().unwrap();
         assert_eq!(resources.len(), 1);
@@ -1412,7 +1412,7 @@ fn inspection_summarizes_only_healthy_task_rows() {
         );
         let output = run_status("json");
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["format_version"], 1);
+        assert_eq!(report["format_version"], FORMAT_VERSION);
         assert_eq!(report["resources"][0]["relationship"], relationship);
         assert_eq!(
             report["resources"][0]["observations"],
@@ -1429,7 +1429,7 @@ fn inspection_summarizes_only_healthy_task_rows() {
 #[test]
 fn status_keeps_matching_task_when_only_desired_observation_conflicts() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     fs::create_dir(fixture.root.join("scripts")).unwrap();
     fs::write(
         fixture.root.join("scripts/check.sh"),
@@ -1479,7 +1479,7 @@ test -f effect
         1,
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["format_version"], FORMAT_VERSION);
     let rows = report["resources"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
@@ -1504,7 +1504,7 @@ test -f effect
 #[test]
 fn powershell_script_task_runs_from_disposable_and_durable_bundles() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let store = fixture.root.join("scripts");
     fs::create_dir(&store).unwrap();
     fs::write(
@@ -1648,7 +1648,7 @@ exit 0
 #[test]
 fn status_keeps_results_when_a_later_known_task_artifact_disappears() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let old = task(
         &fixture,
         ("test -f effect", &["exists", "effect"]),
@@ -1687,7 +1687,7 @@ fn status_keeps_results_when_a_later_known_task_artifact_disappears() {
         1,
     );
     let report: Value = serde_json::from_slice(&partial.stdout).unwrap();
-    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["format_version"], FORMAT_VERSION);
     assert_eq!(report["diagnostics"], json!([]));
     let rows = report["resources"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
@@ -1739,7 +1739,7 @@ fn status_keeps_results_when_a_later_known_task_artifact_disappears() {
 #[test]
 fn diff_keeps_results_and_unfinished_operation_when_a_known_task_artifact_disappears() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let old = task(
         &fixture,
         ("test -f old-effect", &["exists", "old-effect"]),
@@ -1795,7 +1795,7 @@ fn diff_keeps_results_and_unfinished_operation_when_a_known_task_artifact_disapp
         2,
     );
     let report: Value = serde_json::from_slice(&unavailable.stdout).unwrap();
-    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["format_version"], FORMAT_VERSION);
     assert!(report["profile_id"].is_null());
     assert_eq!(report["resources"], json!([]));
     assert_eq!(report["diagnostics"][0]["kind"], "desired_unavailable");
@@ -1837,7 +1837,7 @@ fn diff_keeps_results_and_unfinished_operation_when_a_known_task_artifact_disapp
         1,
     );
     let report: Value = serde_json::from_slice(&partial.stdout).unwrap();
-    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["format_version"], FORMAT_VERSION);
     assert_eq!(
         report["active_operation"],
         json!({"operation_id": "interrupted-release", "actions": [{
@@ -1868,7 +1868,7 @@ fn diff_keeps_results_and_unfinished_operation_when_a_known_task_artifact_disapp
 #[test]
 fn status_attributes_truncation_to_the_matching_observation_source() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let apply: (&str, &[&str]) = ("printf x > effect", &["write", "effect", "x", "exit", "0"]);
     let old: (&str, &[&str]) = (
         "printf '%065537d' 0 >&2; test -f effect",
@@ -1907,7 +1907,7 @@ fn status_attributes_truncation_to_the_matching_observation_source() {
 }
 
 fn running_release_operation(old: &Value) -> Value {
-    json!({
+    current_operation(json!({
         "id": "interrupted-release",
         "desired_hash": format!("sha256:{}", "0".repeat(64)),
         "actions": {"base/old": {
@@ -1926,13 +1926,13 @@ fn running_release_operation(old: &Value) -> Value {
             "direct_edges": [], "barriers": [], "schedule": ["base/old"],
             "stale_topology_snapshot": {"current":[],"historical":[]}
         }
-    })
+    }))
 }
 
 #[test]
 fn running_release_requires_its_own_old_observe_approval_before_recovery() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let old = task(
         &fixture,
         (
@@ -2026,7 +2026,7 @@ fn earlier_task_cannot_redirect_a_later_tasks_preflight_executable() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let home = fixture.root.join("home");
     for (name, contents) in [
         ("original", "#!/bin/sh\nprintf original > second-effect\n"),
@@ -2073,7 +2073,7 @@ fn earlier_task_cannot_redirect_a_later_tasks_preflight_executable() {
 #[test]
 fn durable_removal_recovers_without_approval_for_the_known_it_eliminates() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let observe: (&str, &[&str]) = (
         "printf x >> observed; test -f effect",
         &["append", "observed", "x", "exists", "effect"],
@@ -2102,7 +2102,7 @@ fn durable_removal_recovers_without_approval_for_the_known_it_eliminates() {
     .unwrap();
     let delta = empty_task_topology_delta();
     // Model the interruption between durable remove verification and its Known commit.
-    state["active_operation"] = json!({
+    state["active_operation"] = current_operation(json!({
         "id": "verified-removal",
         "desired_hash": format!("sha256:{}", "0".repeat(64)),
         "actions": {"base/job": {
@@ -2123,7 +2123,7 @@ fn durable_removal_recovers_without_approval_for_the_known_it_eliminates() {
             "direct_edges": [], "barriers": [], "schedule": ["base/job"],
             "stale_topology_snapshot": {"current":[],"historical":[]}
         }
-    });
+    }));
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
     let home = fixture.root.join("home");
     fs::remove_file(home.join("effect")).unwrap();
@@ -2165,7 +2165,7 @@ fn durable_removal_recovers_without_approval_for_the_known_it_eliminates() {
 fn windows_batch_files_cannot_be_launched_directly_by_any_task_role() {
     for (extension, role) in [("BAT", "observe"), ("CmD", "apply"), ("bat", "remove")] {
         let fixture = Fixture::new();
-        fixture.state(7);
+        fixture.state(CURRENT_MANAGED_GENERATION);
         let marker = fixture.root.join("home/batch-launched");
         let batch = fixture.root.join(format!("child.{extension}"));
         fs::write(
@@ -2217,7 +2217,7 @@ fn windows_batch_files_cannot_be_launched_directly_by_any_task_role() {
 fn approval_before_recovery_covers_the_known_produced_by_a_durable_run() {
     for repeated in [false, true] {
         let fixture = Fixture::new();
-        fixture.state(7);
+        fixture.state(CURRENT_MANAGED_GENERATION);
         let observe: (&str, &[&str]) = (
             "printf x >> observed; test -f effect",
             &["append", "observed", "x", "exists", "effect"],
@@ -2272,7 +2272,7 @@ fn approval_before_recovery_covers_the_known_produced_by_a_durable_run() {
             document["resources"] = json!({});
         }
         // Restore the durable boundary before the run's Known update was published.
-        document["active_operation"] = json!({
+        document["active_operation"] = current_operation(json!({
             "id":"verified-run","desired_hash":format!("sha256:{}", "0".repeat(64)),
             "actions":{"base/job": action},
             "schedule":["base/job"],"skip_reasons":{},
@@ -2284,7 +2284,7 @@ fn approval_before_recovery_covers_the_known_produced_by_a_durable_run() {
                 "direct_edges":[],"barriers":[],"schedule":["base/job"],
                 "stale_topology_snapshot":{"current":[],"historical":[]}
             }
-        });
+        }));
         fs::write(&state_path, serde_json::to_vec(&document).unwrap()).unwrap();
 
         let home = fixture.root.join("home");
@@ -2331,7 +2331,7 @@ fn approval_before_recovery_covers_the_known_produced_by_a_durable_run() {
 #[test]
 fn mixed_apply_rechecks_satisfied_directory_link_sources_after_task_observations() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let source = fixture.root.join("store/source");
     fs::create_dir_all(&source).unwrap();
     fs::write(
@@ -2374,7 +2374,7 @@ fn mixed_apply_rechecks_satisfied_directory_link_sources_after_task_observations
 #[test]
 fn a_changed_task_definition_blocks_before_approving_or_launching_either_observe() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let old: (&str, &[&str]) = (
         "printf x >> old-observed; test -f effect",
         &["append", "old-observed", "x", "exists", "effect"],
@@ -2410,7 +2410,7 @@ fn a_changed_task_definition_blocks_before_approving_or_launching_either_observe
 #[test]
 fn running_release_approves_old_and_readded_observes_before_recovery() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let old = task(
         &fixture,
         (
@@ -2483,7 +2483,7 @@ fn running_release_approves_old_and_readded_observes_before_recovery() {
 #[test]
 fn concurrent_cli_rejects_a_visible_runtime_candidate_while_publication_is_marked() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let observe: (&str, &[&str]) = (
         "printf x >> observed; test -f effect",
         &["append", "observed", "x", "exists", "effect"],
@@ -2522,7 +2522,7 @@ fn concurrent_cli_rejects_a_visible_runtime_candidate_while_publication_is_marke
     ).unwrap();
     fs::write(
         fixture.root.join("alternate/profiles/base.yaml"),
-        "schema_version: 7\nid: base\nresources: {}\n",
+        current_profile("id: base\nresources: {}\n"),
     )
     .unwrap();
 
@@ -2556,7 +2556,7 @@ fn validate_reads_runtime_through_a_search_only_directory() {
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = Fixture::new();
-    fixture.profile("base", 7);
+    fixture.profile("base", CURRENT_MANAGED_GENERATION);
     let output = fixture.run(&["config", "use", CONFIG, "--yes"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     let parent = fixture.root.join("runtime-config/loadout");

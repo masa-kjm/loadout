@@ -1,5 +1,9 @@
 #[path = "support/child.rs"]
 mod child;
+#[path = "../src/schema_generation.rs"]
+mod schema_generation;
+
+use schema_generation::CURRENT_MANAGED_GENERATION;
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,6 +12,12 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
+};
+
+const FORMAT_VERSION: u32 = if CURRENT_MANAGED_GENERATION == 8 {
+    2
+} else {
+    1
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -105,11 +115,24 @@ impl Fixture {
             ),
             5 => "{\"schema_version\":5,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
             6 => "{\"schema_version\":6,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
-            7 => "{\"schema_version\":7,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null,\"manual_resolutions\":[]}".to_owned(),
+            7 | 8 => format!(
+                "{{\"schema_version\":{generation},\"resources\":{{}},\"applied_lifecycle_topology\":{{\"current\":[],\"historical\":[]}},\"active_operation\":null,\"manual_resolutions\":[]}}"
+            ),
             _ => panic!("unsupported fixture generation"),
         };
         fs::write(self.root.join("state/loadout/state.json"), value).unwrap();
     }
+}
+
+fn current_profile(body: &str) -> String {
+    format!("schema_version: {CURRENT_MANAGED_GENERATION}\n{body}")
+}
+
+fn current_operation(mut operation: serde_json::Value) -> serde_json::Value {
+    if CURRENT_MANAGED_GENERATION == 8 {
+        operation["schema_version"] = serde_json::json!(CURRENT_MANAGED_GENERATION);
+    }
+    operation
 }
 
 fn snapshot_into(root: &Path, path: &Path, snapshot: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -157,18 +180,16 @@ fn presentation_lists_full_write_set_and_noninteractive_decline_changes_nothing(
     assert_eq!(output.status.code(), Some(2), "{report}");
     assert!(report.contains("migration: state and profiles"), "{report}");
     assert!(report.contains("documents: 4"), "{report}");
-    assert!(
-        report.contains("route: 3 -> 4 -> 5 -> 6 -> 7; write: yes"),
-        "{report}"
-    );
-    assert!(
-        report.contains("route: 4 -> 5 -> 6 -> 7; write: yes"),
-        "{report}"
-    );
-    assert!(
-        report.contains("route: 5 -> 6 -> 7; write: yes"),
-        "{report}"
-    );
+    for start in [3, 4, 5] {
+        let route = (start..=CURRENT_MANAGED_GENERATION)
+            .map(|version| version.to_string())
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        assert!(
+            report.contains(&format!("route: {route}; write: yes")),
+            "{report}"
+        );
+    }
     assert!(report.contains("write set: 4 document(s)"), "{report}");
     assert!(
         report.contains("normal commands after migration: available"),
@@ -193,13 +214,15 @@ fn one_confirmed_command_migrates_state_and_profiles_to_default_generation() {
     let report = text(&output);
     assert_eq!(output.status.code(), Some(0), "{report}");
     assert!(
-        report.contains("migration completed: schema 7; published 3 document(s)"),
+        report.contains(&format!(
+            "migration completed: schema {CURRENT_MANAGED_GENERATION}; published 3 document(s)"
+        )),
         "{report}"
     );
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture.root.join("state/loadout/state.json")).unwrap())
             .unwrap();
-    assert_eq!(state["schema_version"], 7);
+    assert_eq!(state["schema_version"], CURRENT_MANAGED_GENERATION);
     assert_eq!(state["manual_resolutions"], serde_json::json!([]));
     for name in ["base", "middle"] {
         assert!(
@@ -210,7 +233,7 @@ fn one_confirmed_command_migrates_state_and_profiles_to_default_generation() {
                     .join(format!("{name}.yaml"))
             )
             .unwrap()
-            .contains("schema_version: 7")
+            .contains(&format!("schema_version: {CURRENT_MANAGED_GENERATION}"))
         );
     }
     assert_eq!(
@@ -241,7 +264,9 @@ fn target_four_warns_then_target_five_completes() {
     assert_eq!(output.status.code(), Some(0), "{report}");
     assert!(
         report
-            .matches("schema-7-only readers cannot read older documents")
+            .matches(&format!(
+                "schema-{CURRENT_MANAGED_GENERATION}-only readers cannot read older documents"
+            ))
             .count()
             >= 2,
         "{report}"
@@ -288,7 +313,7 @@ fn absent_state_stays_absent_and_mixed_profiles_resume() {
                     .join(format!("{name}.yaml"))
             )
             .unwrap()
-            .contains("schema_version: 7")
+            .contains(&format!("schema_version: {CURRENT_MANAGED_GENERATION}"))
         );
     }
 }
@@ -297,6 +322,7 @@ fn absent_state_stays_absent_and_mixed_profiles_resume() {
 fn old_subcommands_and_unsupported_targets_are_input_errors_without_writes() {
     let fixture = Fixture::new();
     let before = fixture.snapshot();
+    let future_generation = (CURRENT_MANAGED_GENERATION + 1).to_string();
     for args in [
         vec![
             "migrate",
@@ -325,7 +351,7 @@ fn old_subcommands_and_unsupported_targets_are_input_errors_without_writes() {
             "--config",
             "../portable/config.yaml",
             "--to-schema",
-            "8",
+            &future_generation,
             "--yes",
         ],
     ] {
@@ -559,9 +585,9 @@ fn dual_use_stage_profile_rejects_before_any_document_publication() {
 
 #[cfg(unix)]
 #[test]
-fn schema_seven_task_cli_requires_observation_permission_and_resolves_uncertainty() {
+fn task_cli_requires_observation_permission_and_resolves_uncertainty() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let work = fixture.root.join("home");
     let store = fixture.root.join("store");
     fs::create_dir(&store).unwrap();
@@ -577,7 +603,7 @@ fn schema_seven_task_cli_requires_observation_permission_and_resolves_uncertaint
     fs::write(
         &profile,
         format!(
-            "schema_version: 7\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: files, path: source }}\n      target: ~/linked-target\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'test -f effect'] }} }}\n        working_directory: {0}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'test -L linked-target || exit 4; touch effect; echo captured-marker; exit 3'] }} }}\n        working_directory: {0}\n      persistent: true\n",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {{ store: files, path: source }}\n      target: ~/linked-target\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'test -f effect'] }} }}\n        working_directory: {0}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'test -L linked-target || exit 4; touch effect; echo captured-marker; exit 3'] }} }}\n        working_directory: {0}\n      persistent: true\n",
             work.display(),
         ),
     ).unwrap();
@@ -740,7 +766,7 @@ fn schema_seven_task_cli_requires_observation_permission_and_resolves_uncertaint
 }
 
 #[test]
-fn schema_seven_task_profile_passes_current_generation_migration_validation() {
+fn schema_seven_task_profile_passes_schema_seven_migration_validation() {
     let fixture = Fixture::new();
     fixture.state(7);
     fs::write(
@@ -796,10 +822,10 @@ fn schema_five_and_seven_task_inventory_migrates_without_task_execution() {
 }
 
 #[test]
-fn schema_seven_task_state_rejects_before_recovery_or_new_operation() {
+fn task_state_rejects_before_recovery_or_new_operation() {
     let fixture = Fixture::new();
-    fixture.state(7);
-    fixture.profile("base", 7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
+    fixture.profile("base", CURRENT_MANAGED_GENERATION);
     let state_path = fixture.root.join("state/loadout/state.json");
     let mut state: serde_json::Value =
         serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
@@ -827,7 +853,7 @@ fn schema_seven_task_state_rejects_before_recovery_or_new_operation() {
 #[test]
 fn six_to_seven_keeps_file_known_and_nonempty_topology_without_target_mutation() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     fs::create_dir(fixture.root.join("store")).unwrap();
     fs::write(fixture.root.join("store/source"), "source").unwrap();
     fs::write(
@@ -840,7 +866,7 @@ fn six_to_seven_keeps_file_known_and_nonempty_topology_without_target_mutation()
     .unwrap();
     fs::write(
         fixture.root.join("portable/profiles/base.yaml"),
-        "schema_version: 7\nid: base\nstages: { build: { after: [] } }\nresources:\n  item:\n    stage: build\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: files, path: source }\n      target: ~/linked-target\n",
+        current_profile("id: base\nstages: { build: { after: [] } }\nresources:\n  item:\n    stage: build\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: { store: files, path: source }\n      target: ~/linked-target\n"),
     )
     .unwrap();
     let setup = fixture.run(&["apply", "--config", "../portable/config.yaml", "--yes"]);
@@ -863,7 +889,7 @@ fn six_to_seven_keeps_file_known_and_nonempty_topology_without_target_mutation()
     fs::write(
         &profile_path,
         fs::read_to_string(&profile_path).unwrap().replacen(
-            "schema_version: 7",
+            &format!("schema_version: {CURRENT_MANAGED_GENERATION}"),
             "schema_version: 6",
             1,
         ),
@@ -872,7 +898,14 @@ fn six_to_seven_keeps_file_known_and_nonempty_topology_without_target_mutation()
     let target_before = fs::read_link(fixture.root.join("home/linked-target")).unwrap();
     let store_before = fs::read(fixture.root.join("store/source")).unwrap();
 
-    let output = fixture.run(&["migrate", "--config", "../portable/config.yaml", "--yes"]);
+    let output = fixture.run(&[
+        "migrate",
+        "--config",
+        "../portable/config.yaml",
+        "--to-schema",
+        "7",
+        "--yes",
+    ]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     let migrated: serde_json::Value =
         serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
@@ -902,18 +935,25 @@ fn six_to_seven_rejects_active_operation_before_any_publication() {
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
     let before = fixture.snapshot();
 
-    let output = fixture.run(&["migrate", "--config", "../portable/config.yaml", "--yes"]);
+    let output = fixture.run(&[
+        "migrate",
+        "--config",
+        "../portable/config.yaml",
+        "--to-schema",
+        "7",
+        "--yes",
+    ]);
     assert_ne!(output.status.code(), Some(0), "{}", text(&output));
     assert!(text(&output).contains("active operation"));
     assert_eq!(fixture.snapshot(), before);
 }
 
 #[test]
-fn schema_seven_task_state_observes_and_recovers_only_valid_records() {
+fn task_state_observes_and_recovers_only_valid_records() {
     for task_field in ["known", "action", "manual_resolution"] {
         let fixture = Fixture::new();
-        fixture.state(7);
-        fixture.profile("base", 7);
+        fixture.state(CURRENT_MANAGED_GENERATION);
+        fixture.profile("base", CURRENT_MANAGED_GENERATION);
         let state_path = fixture.root.join("state/loadout/state.json");
         let mut state: serde_json::Value =
             serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
@@ -996,7 +1036,7 @@ fn schema_seven_task_state_observes_and_recovers_only_valid_records() {
                     .to_str()
                     .unwrap()
                     .to_owned();
-                state["active_operation"] = serde_json::json!({
+                state["active_operation"] = current_operation(serde_json::json!({
                     "id": "unfinished",
                     "desired_hash": format!("sha256:{}", "0".repeat(64)),
                     "actions": {"base/job": {
@@ -1024,7 +1064,7 @@ fn schema_seven_task_state_observes_and_recovers_only_valid_records() {
                         "direct_edges": [], "barriers": [], "schedule": ["base/job"],
                         "stale_topology_snapshot": {"current": [], "historical": []}
                     }
-                });
+                }));
             }
         } else {
             state["manual_resolutions"] = serde_json::json!([{"id": "resolution-1"}]);
@@ -1089,8 +1129,8 @@ fn schema_seven_task_state_observes_and_recovers_only_valid_records() {
 #[test]
 fn schema_one_runtime_is_read_without_implicit_promotion() {
     let fixture = Fixture::new();
-    fixture.state(7);
-    fixture.profile("base", 7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
+    fixture.profile("base", CURRENT_MANAGED_GENERATION);
     let runtime = fixture.root.join("runtime-config/loadout/loadout.yaml");
     fs::create_dir_all(runtime.parent().unwrap()).unwrap();
     fs::write(
@@ -1117,7 +1157,14 @@ fn interrupted_six_to_seven_resumes_from_published_state() {
     let state_before = fs::read(fixture.root.join("state/loadout/state.json")).unwrap();
     let target_before = fs::read(fixture.root.join("home/managed-target")).unwrap();
 
-    let output = fixture.run(&["migrate", "--config", "../portable/config.yaml", "--yes"]);
+    let output = fixture.run(&[
+        "migrate",
+        "--config",
+        "../portable/config.yaml",
+        "--to-schema",
+        "7",
+        "--yes",
+    ]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     assert!(text(&output).contains("published 1 document(s)"));
     assert_eq!(
@@ -1138,8 +1185,8 @@ fn interrupted_six_to_seven_resumes_from_published_state() {
 #[test]
 fn invalid_runtime_approval_rejects_normal_commands_without_mutation() {
     let fixture = Fixture::new();
-    fixture.state(7);
-    fixture.profile("base", 7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
+    fixture.profile("base", CURRENT_MANAGED_GENERATION);
     let runtime = fixture.root.join("runtime-config/loadout/loadout.yaml");
     fs::create_dir_all(runtime.parent().unwrap()).unwrap();
     fs::write(&runtime, "schema_version: 2\ntask_observe_approvals:\n  - environment_config: relative/config.yaml\n    resource_id: base/job\n    observe_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000\n").unwrap();
@@ -1155,7 +1202,7 @@ fn invalid_runtime_approval_rejects_normal_commands_without_mutation() {
 #[test]
 fn task_script_observes_helpers_from_another_store_without_managed_writes() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     fs::create_dir(fixture.root.join("scripts")).unwrap();
     fs::create_dir(fixture.root.join("helpers")).unwrap();
     fs::write(
@@ -1171,7 +1218,7 @@ fn task_script_observes_helpers_from_another_store_without_managed_writes() {
     let profile = fixture.root.join("portable/profiles/base.yaml");
     let declaration = |apply_run: &str| {
         format!(
-            "schema_version: 7\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run:\n          script:\n            source: {{ store: checks, path: check.sh }}\n            helpers: [{{ store: helpers, path: helper.sh }}]\n            interpreter: {{ executable: /bin/sh, arguments: [] }}\n            arguments: []\n        working_directory: {0}\n      apply:\n        run: {apply_run}\n        working_directory: {0}\n      persistent: true\n",
+            "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run:\n          script:\n            source: {{ store: checks, path: check.sh }}\n            helpers: [{{ store: helpers, path: helper.sh }}]\n            interpreter: {{ executable: /bin/sh, arguments: [] }}\n            arguments: []\n        working_directory: {0}\n      apply:\n        run: {apply_run}\n        working_directory: {0}\n      persistent: true\n",
             fixture.root.join("home").display()
         )
     };
@@ -1250,7 +1297,7 @@ fn task_script_observes_helpers_from_another_store_without_managed_writes() {
 #[test]
 fn diff_rejects_a_missing_manual_origin_on_an_unselected_audit_action() {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     let home = fixture.root.join("home");
     let profile = fixture.root.join("portable/profiles/base.yaml");
     let task = |id, depends_on, observe| {
@@ -1259,7 +1306,7 @@ fn diff_rejects_a_missing_manual_origin_on_an_unselected_audit_action() {
             home.display(),
         )
     };
-    let header = "schema_version: 7\nid: base\nresources:\n";
+    let header = format!("schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources:\n");
     let b_observe = "touch observed; test -f b-effect";
     fs::write(&profile, format!("{header}{}", task("b", "", b_observe))).unwrap();
     let state_path = fixture.root.join("state/loadout/state.json");

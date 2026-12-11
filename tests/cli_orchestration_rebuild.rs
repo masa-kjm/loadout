@@ -3,6 +3,10 @@
 #[path = "support/child.rs"]
 mod child;
 
+#[path = "../src/schema_generation.rs"]
+mod schema_generation;
+
+use schema_generation::CURRENT_MANAGED_GENERATION;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -81,7 +85,7 @@ impl Fixture {
         self.write(
             "portable/profiles/base.yaml",
             &format!(
-                "schema_version: 7\nid: base\nstages:\n  first: {{ after: [{first_after}] }}\n  second: {{ after: [{second_after}] }}\nresources:\n{resources}"
+                "schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nstages:\n  first: {{ after: [{first_after}] }}\n  second: {{ after: [{second_after}] }}\nresources:\n{resources}"
             ),
         );
     }
@@ -161,6 +165,9 @@ impl Fixture {
                 "stale_topology_snapshot": { "current": [], "historical": [] }
             }
         });
+        if CURRENT_MANAGED_GENERATION == 8 {
+            state["active_operation"]["schema_version"] = json!(CURRENT_MANAGED_GENERATION);
+        }
         fs::write(self.path("state/loadout/state.json"), state.to_string()).unwrap();
         self.write("home/interrupted-copy", "source\n");
     }
@@ -396,7 +403,12 @@ fn recorded_order_rebuild_removes_every_member_and_old_fact_before_reapplying() 
     let output = fixture.run(&[&["plan"], CONFIG, &["--format", "json"]].concat());
     assert_eq!(output.status.code(), Some(2));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["format_version"], 1);
+    let format_version = if CURRENT_MANAGED_GENERATION == 8 {
+        2
+    } else {
+        1
+    };
+    assert_eq!(report["format_version"], format_version);
     assert_eq!(report["executable"], false);
     assert_eq!(report["actions"], serde_json::json!([]));
     let diagnostic = &report["diagnostics"][0];
@@ -467,7 +479,14 @@ fn recorded_order_rebuild_removes_every_member_and_old_fact_before_reapplying() 
     expect(
         fixture.run(&[&["apply"], CONFIG, &["--yes"]].concat()),
         2,
-        &["apply failed during Recovery", "must be recovered"],
+        &[
+            "apply failed during Recovery",
+            if CURRENT_MANAGED_GENERATION == 8 {
+                "unresolved operation interrupted-create"
+            } else {
+                "must be recovered"
+            },
+        ],
     );
     assert_eq!(
         fixture.state()["active_operation"]["actions"]["a1"]["status"],

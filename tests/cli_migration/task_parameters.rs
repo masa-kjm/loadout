@@ -12,7 +12,7 @@ fn write_root(fixture: &Fixture, includes: &[Value]) {
     write_profile(
         fixture,
         "base",
-        &json!({"schema_version": 7, "id": "base", "includes": includes, "resources": {}}),
+        &json!({"schema_version": CURRENT_MANAGED_GENERATION, "id": "base", "includes": includes, "resources": {}}),
     );
 }
 
@@ -56,7 +56,7 @@ fn task_resource(fixture: &Fixture, bindings: Option<&Value>) -> Value {
 
 fn task_profile(fixture: &Fixture) -> Value {
     json!({
-        "schema_version": 7, "id": "tool",
+        "schema_version": CURRENT_MANAGED_GENERATION, "id": "tool",
         "parameters": {
             "effect": "string", "key": "string", "empty": "string",
             "observe-note": "string", "apply-note": "string", "remove-note": "string"
@@ -67,7 +67,7 @@ fn task_profile(fixture: &Fixture) -> Value {
 
 fn fixture_with_task_profile() -> Fixture {
     let fixture = Fixture::new();
-    fixture.state(7);
+    fixture.state(CURRENT_MANAGED_GENERATION);
     write_profile(&fixture, "tool", &task_profile(&fixture));
     fixture
 }
@@ -312,14 +312,14 @@ fn remove_only_nul_binding_is_rejected_before_first_apply() {
 #[test]
 fn invalid_literal_keys_fail_discovery_even_outside_the_selected_root() {
     let fixture = Fixture::new();
-    fixture.profile("base", 7);
+    fixture.profile("base", CURRENT_MANAGED_GENERATION);
     let include = task_include("unused", "effect", "tool:valid", "note");
     let mut resource = task_resource(&fixture, Some(&include["with"]));
     let write_unused = |resource: &Value| {
         write_profile(
             &fixture,
             "unused",
-            &json!({"schema_version": 7, "id": "unused", "resources": {"job": resource}}),
+            &json!({"schema_version": CURRENT_MANAGED_GENERATION, "id": "unused", "resources": {"job": resource}}),
         );
     };
     write_unused(&resource);
@@ -404,7 +404,7 @@ fn literal_to_reference_keeps_known_artifact_and_saved_observe_approval() {
     let include = task_include("tool", "effect", "tool:key", "argument with \"quotes\"");
     let literal = task_resource(&fixture, Some(&include["with"]));
     let literal_profile = json!({
-        "schema_version": 7, "id": "tool",
+        "schema_version": CURRENT_MANAGED_GENERATION, "id": "tool",
         "resources": {"job": literal}
     });
     let parameterized_path = fixture.root.join(PROFILES).join("tool.yaml");
@@ -462,8 +462,14 @@ fn parameterized_tasks_use_schema_seven_inventory_and_fail_schema_six_reverse_pr
     let fixture = fixture_with_task_profile();
     let include = task_include("tool", "effect", "tool:key", "note");
     write_root(&fixture, &[include]);
+    fixture.state(7);
+    let root_profile = fixture.root.join(PROFILES).join("base.yaml");
+    let mut root: Value = serde_yaml::from_slice(&fs::read(root_profile).unwrap()).unwrap();
+    root["schema_version"] = json!(7);
+    write_profile(&fixture, "base", &root);
     fixture.profile("legacy", 6);
-    let valid_tool = task_profile(&fixture);
+    let mut valid_tool = task_profile(&fixture);
+    valid_tool["schema_version"] = json!(7);
     let mut invalid_tool = valid_tool.clone();
     invalid_tool["resources"]["job"]["properties"]["apply"]["run"]["process"]["arguments"][4] =
         json!({"parameter": "missing-apply-note"});

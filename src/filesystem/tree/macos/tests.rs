@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, symlink};
@@ -11,7 +10,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::{EntryError, TreeHandle, UnsafeTreeEntry};
-use super::{require_primary_payload, verify_volume};
+use super::{local_apfs, require_primary_payload, verify_volume, volume_capabilities};
 use crate::domain::paths::ResolvedPath;
 use crate::executor::directory_copy::{TreeCapability, TreeExecutionError, TreeExecutor};
 use crate::inspection::directory_copy::{TreeObservation, TreePath, observe_target, require_same};
@@ -54,40 +53,6 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(self.0.as_path()).unwrap();
     }
-}
-
-fn volume_capabilities(parent: &File) -> libc::vol_capabilities_attr_t {
-    #[repr(C)]
-    struct Response {
-        length: u32,
-        capability: libc::vol_capabilities_attr_t,
-    }
-
-    let mut attributes = libc::attrlist {
-        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
-        reserved: 0,
-        commonattr: 0,
-        volattr: libc::ATTR_VOL_CAPABILITIES,
-        dirattr: 0,
-        fileattr: 0,
-        forkattr: 0,
-    };
-    let mut response = MaybeUninit::<Response>::zeroed();
-    // SAFETY: The descriptor is live, and attrlist and response are valid for the supplied query.
-    let status = unsafe {
-        libc::fgetattrlist(
-            parent.as_raw_fd(),
-            (&raw mut attributes).cast(),
-            response.as_mut_ptr().cast(),
-            size_of::<Response>(),
-            0,
-        )
-    };
-    assert_eq!(status, 0, "{}", io::Error::last_os_error());
-    // SAFETY: The successful query initialized the response.
-    let response = unsafe { response.assume_init() };
-    assert_eq!(response.length as usize, size_of::<Response>());
-    response.capability
 }
 
 fn require_absent(parent: &TreeHandle, name: &str) {
@@ -135,7 +100,7 @@ fn native_directory_copy_apfs_anchor_rejects_intermediate_symlinks() {
 
 #[test]
 #[ignore = "requires the native APFS evidence job"]
-fn native_directory_copy_apfs_capability_rejection_is_write_free() {
+fn native_directory_copy_apfs_capability_preflight_is_write_free() {
     let fixture = Fixture::new();
     let executor = TreeExecutor::new(&fixture.0, &fixture.0);
     let target = fixture.path("target");
@@ -145,19 +110,20 @@ fn native_directory_copy_apfs_capability_rejection_is_write_free() {
     {
         let _read_only = forbid_mutation();
         executor.require_missing(&target).unwrap();
-        for (name, path, capability) in [
-            ("forget", &target, TreeCapability::Forget),
-            (
-                "stage and publish",
-                &target,
-                TreeCapability::StageAndPublish,
-            ),
-            ("remove", &existing, TreeCapability::Remove),
+        for (path, capability) in [
+            (&target, TreeCapability::Forget),
+            (&target, TreeCapability::StageAndPublish),
+            (&existing, TreeCapability::Remove),
         ] {
-            let error = executor.require_capabilities(path, capability).unwrap_err();
-            assert!(error.to_string().contains("native conformance"), "{error}");
-            println!("APFS {name} preflight rejected: {error}");
+            executor.require_capabilities(path, capability).unwrap();
         }
+        let error = executor
+            .require_capabilities(&existing, TreeCapability::Forget)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("expected safe absence"),
+            "{error}"
+        );
     }
     require_absent(&fixture.open(), "target");
     assert_eq!(fixture.open().names().unwrap(), ["existing"]);
@@ -165,6 +131,7 @@ fn native_directory_copy_apfs_capability_rejection_is_write_free() {
         fs::read(existing.as_path().join("payload")).unwrap(),
         b"unchanged"
     );
+    println!("APFS preflight proved capabilities and rejected an invalid absence without writes");
 }
 
 #[test]
@@ -213,7 +180,7 @@ fn native_directory_copy_apfs_retained_publication_removal_and_sync() {
         fixture.0,
         verify_volume(&parent.file).unwrap()
     );
-    let attributes = volume_capabilities(&parent.file);
+    let attributes = volume_capabilities(&parent.file).unwrap();
     let index = libc::VOL_CAPABILITIES_INTERFACES;
     let exclusive = libc::VOL_CAP_INT_RENAME_EXCL;
     assert_ne!(attributes.valid[index] & exclusive, 0);
@@ -244,7 +211,7 @@ fn native_directory_copy_apfs_retained_publication_removal_and_sync() {
     let file_sync = raw_sync(&file.file, false);
     let file_fullsync = raw_sync(&file.file, true);
     println!("staged regular file: fsync={file_sync:?}, F_FULLFSYNC={file_fullsync:?}");
-    file.file.sync_all().unwrap();
+    file.sync_file().unwrap();
     drop(file);
     dir_sync("staged empty child", &empty);
     dir_sync("staged root", &temporary);
@@ -318,7 +285,7 @@ fn native_directory_copy_apfs_retained_publication_removal_and_sync() {
 fn native_directory_copy_apfs_case_normalization_and_acl() {
     let fixture = Fixture::new();
     let parent = fixture.open();
-    let capabilities = volume_capabilities(&parent.file);
+    let capabilities = volume_capabilities(&parent.file).unwrap();
     let index = libc::VOL_CAPABILITIES_FORMAT;
     let case = libc::VOL_CAP_FMT_CASE_SENSITIVE;
     assert_ne!(capabilities.valid[index] & case, 0);
@@ -502,4 +469,37 @@ fn native_directory_copy_apfs_cross_mount() {
         "APFS foreign directory rejected: parent={:?}, foreign={:?}",
         anchor.mount, mounted.mount
     );
+
+    let host = local_apfs(&anchor.file).unwrap();
+    if host.f_flags & libc::MNT_NODEV as u32 == 0 {
+        let fixture = Fixture::new();
+        let executor = TreeExecutor::new(&fixture.0, &fixture.0);
+        let source = fixture.path("source");
+        let payload = source.as_path().join("payload");
+        let target = fixture.path("target");
+        fs::create_dir(source.as_path()).unwrap();
+        fs::write(&payload, b"unchanged").unwrap();
+        {
+            let _read_only = forbid_mutation();
+            let error = executor
+                .require_capabilities(&target, TreeCapability::StageAndPublish)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("requires a nodev mount"),
+                "{error}"
+            );
+            assert!(matches!(
+                executor.observe(&source),
+                TreeObservation::Unavailable { path, source }
+                    if path == payload && source.to_string().contains("requires a nodev mount")
+            ));
+        }
+        assert_eq!(fixture.open().names().unwrap(), ["source"]);
+        assert_eq!(fs::read(&payload).unwrap(), b"unchanged");
+        println!("Host APFS without nodev rejected file observation and staging before writes");
+    } else {
+        println!(
+            "Host APFS reports nodev; native rejection on a dev-enabled APFS mount was unavailable"
+        );
+    }
 }

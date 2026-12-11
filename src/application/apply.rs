@@ -189,7 +189,13 @@ pub(crate) fn apply_directory_copy_candidate(
                 |_, _| {},
                 report_tree_issue,
             )
-            .map_err(CandidateFileApplyError::Execution)?,
+            .map_err(|error| {
+                CandidateFileApplyError::Execution(Box::new(CandidateExecutionFailure {
+                    error,
+                    plan: plan.clone(),
+                    resources: resources.to_vec(),
+                }))
+            })?,
         )
     } else {
         None
@@ -215,7 +221,14 @@ pub(crate) struct CandidateFileApply {
 pub(crate) enum CandidateFileApplyError {
     Input(super::queries::QueryError),
     Preparation(super::task_backend::TaskApplyPreparationError),
-    Execution(super::task_backend::MixedApplyError),
+    Execution(Box<CandidateExecutionFailure>),
+}
+
+#[derive(Debug)]
+pub(crate) struct CandidateExecutionFailure {
+    pub(crate) error: super::task_backend::MixedApplyError,
+    pub(crate) plan: Plan,
+    pub(crate) resources: Vec<crate::domain::desired::ResolvedResourceOrchestration>,
 }
 
 /// Presents the exact resolved ordering facts belonging to the confirmed Plan.

@@ -1,3 +1,7 @@
+#[path = "../src/schema_generation.rs"]
+mod schema_generation;
+
+use schema_generation::CURRENT_MANAGED_GENERATION;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -85,7 +89,7 @@ fn init_creates_a_bundle_that_validate_can_select_explicitly() {
         vec![
             (PathBuf::from("config.yaml"), b"schema_version: 2\ndefault_profile: base\n\nprofile_discovery:\n  paths:\n    - ./profiles\n\nstores:\n  native:\n    type: local\n    properties:\n      path: ..\n".to_vec()),
             (PathBuf::from("profiles"), b"directory".to_vec()),
-            (PathBuf::from("profiles/base.yaml"), b"schema_version: 7\nid: base\nresources: {}\n".to_vec()),
+            (PathBuf::from("profiles/base.yaml"), format!("schema_version: {CURRENT_MANAGED_GENERATION}\nid: base\nresources: {{}}\n").into_bytes()),
         ]
     );
 

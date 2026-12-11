@@ -122,6 +122,7 @@ pub(super) fn run_schema_eight_file(
         }
     };
     let mut confirmation_error = None;
+    let mut confirmed = false;
     let outcome = apply::apply_directory_copy_candidate(
         request,
         |plan, resources| {
@@ -131,7 +132,8 @@ pub(super) fn run_schema_eight_file(
             let result = (|| {
                 let out = &mut **output.borrow_mut();
                 render::plan_with_resources(out, err, None, plan, resources, options.verbose)?;
-                confirm_apply(options.yes, options.interactive, input, out, err)
+                confirmed = confirm_apply(options.yes, options.interactive, input, out, err)?;
+                Ok(confirmed)
             })();
             result.unwrap_or_else(|error| {
                 confirmation_error = Some(error);
@@ -171,11 +173,80 @@ pub(super) fn run_schema_eight_file(
                 options.verbose,
             ),
         },
-        Err(CandidateFileApplyError::Input(error)) => super::render_result(Err(error), err),
+        Err(CandidateFileApplyError::Input(error)) => {
+            writeln!(
+                err,
+                "apply failed during Resolution: {}",
+                render::query_error(&error)
+            )?;
+            Ok(super::query_exit_code(&error))
+        }
         Err(CandidateFileApplyError::Preparation(error)) => {
+            use crate::application::task_backend::TaskApplyPreparationError;
+            match &error {
+                TaskApplyPreparationError::Query(error) => {
+                    let stage =
+                        if matches!(error, crate::application::queries::QueryError::TaskState(_)) {
+                            "LockAndState"
+                        } else {
+                            "Resolution"
+                        };
+                    writeln!(
+                        err,
+                        "apply failed during {stage}: {}",
+                        render::query_error(error)
+                    )?;
+                    return Ok(super::query_exit_code(error));
+                }
+                TaskApplyPreparationError::Lock(_) => {
+                    writeln!(err, "apply failed during LockAndState")?
+                }
+                TaskApplyPreparationError::Unresolved(_)
+                | TaskApplyPreparationError::Recovery(_) => {
+                    writeln!(err, "apply failed during Recovery")?;
+                }
+                _ => {}
+            }
             render_task_preparation_error(err, error)
         }
-        Err(CandidateFileApplyError::Execution(error)) => render_mixed_error(err, error),
+        Err(CandidateFileApplyError::Execution(failure)) => {
+            use crate::application::task_backend::MixedApplyError;
+            match failure.error {
+                MixedApplyError::Preflight(error) => {
+                    writeln!(err, "apply failed during Preflight: {error}")?;
+                    writeln!(err, "plan: executable; actions at failure:")?;
+                    let mut diagnostics = Vec::new();
+                    render::planned(
+                        err,
+                        &mut diagnostics,
+                        &failure.plan,
+                        &failure.resources,
+                        options.verbose,
+                        false,
+                    )?;
+                    err.write_all(&diagnostics)?;
+                    Ok(2)
+                }
+                MixedApplyError::OperationCreation(error) => {
+                    writeln!(
+                        err,
+                        "apply failed during OperationCreation: {}",
+                        render::task_state_error(&error)
+                    )?;
+                    writeln!(err, "committed actions: 0")?;
+                    Ok(1)
+                }
+                MixedApplyError::State(error) if confirmed => {
+                    writeln!(
+                        err,
+                        "apply failed after confirmation: {}",
+                        render::task_state_error(&error)
+                    )?;
+                    Ok(1)
+                }
+                error => render_mixed_error(err, error),
+            }
+        }
     }
 }
 
@@ -727,11 +798,25 @@ fn render_mixed_outcome(
                 "apply {status} after committing: {}",
                 committed.join(", ")
             )?;
+            writeln!(err, "failure stage: Execution")?;
+            writeln!(err, "committed actions: {}", committed.len())?;
             if let Ok(state) = crate::state::task_document::TaskStateDocument::load(
                 request.context.state_directory(),
             ) && let Some(operation) = state.operation()
             {
-                writeln!(err, "active operation: {}", operation.id())?;
+                writeln!(err, "operation retained: {}", operation.id())?;
+                if let Ok(actions) = operation.action_summaries() {
+                    for action in actions {
+                        writeln!(
+                            err,
+                            "  {} {}: recorded status {:?}",
+                            action.id, action.resource_id, action.status
+                        )?;
+                    }
+                }
+                if status == "uncertain" {
+                    writeln!(err, "recovery or manual resolution required")?;
+                }
             }
             Ok(1)
         }

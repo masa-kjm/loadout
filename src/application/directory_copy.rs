@@ -1607,6 +1607,70 @@ mod tests {
         fs::rename(source, fixture.0.join("preserved-source")).unwrap();
 
         let mut issues = Vec::new();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::symlink;
+
+            let alias = fixture.0.join("protected");
+            symlink(fixture.0.join("store"), &alias).unwrap();
+            write_environment(
+                &fixture,
+                &format!("{MAIN}  extra: {{ type: local, properties: {{ path: protected }} }}\n"),
+            );
+            let home = fixture.0.join("home");
+            let competing = home.join("competing");
+            let held = home.join("held-competing");
+            fs::create_dir(&competing).unwrap();
+            let profile = fixture.0.join("profiles/base.yaml");
+            let declarations = fs::read_to_string(&profile).unwrap();
+            fs::write(
+                &profile,
+                format!(
+                    "{declarations}\n  other:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: main, path: source }}, target: ~/competing/other }}\n"
+                ),
+            )
+            .unwrap();
+            for protected in [true, false] {
+                let path = if protected { &alias } else { &competing };
+                {
+                    let path = path.clone();
+                    let home = home.clone();
+                    let held = held.clone();
+                    let _hook = on_execution_boundary(
+                        ExecutionBoundary::BeforeTreeRemovalRecheck,
+                        move || {
+                            if protected {
+                                fs::remove_file(&path)?;
+                            } else {
+                                fs::rename(&path, held)?;
+                            }
+                            symlink(home, path)
+                        },
+                    );
+                    assert!(matches!(
+                        apply_fixture(&fixture, true, &mut issues),
+                        Err(CandidateFileApplyError::Preparation(
+                            TaskApplyPreparationError::Unresolved(_)
+                        ))
+                    ));
+                }
+                assert!(temporary.as_path().is_dir());
+                let kind = if protected {
+                    "(Overlap)"
+                } else {
+                    "(Unavailable)"
+                };
+                assert!(issues.last().unwrap().contains(kind));
+                fs::remove_file(path).unwrap();
+                if protected {
+                    symlink(fixture.0.join("store"), path).unwrap();
+                } else {
+                    fs::rename(&held, path).unwrap();
+                }
+            }
+            fs::write(&profile, declarations).unwrap();
+            fs::remove_dir(competing).unwrap();
+        }
         for path_existed in [true, false] {
             assert_eq!(temporary.as_path().is_dir(), path_existed);
             let _fault = on_execution_boundary(ExecutionBoundary::BeforeDirectorySync, || {
@@ -2301,6 +2365,225 @@ mod tests {
                 .any(|issue| issue.contains("whole-tree fingerprint changed")),
             "{issues:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_copy_apply_rechecks_rebound_claims_at_tree_mutation_boundaries() {
+        use crate::application::task_backend::MixedApplyOutcome;
+        use crate::state::directory_copy::TemporaryCleanupGuard;
+        use crate::state::task_document::TaskStateDocument;
+        use crate::test_support::{ExecutionBoundary, on_execution_boundary_after};
+        use std::os::unix::fs::symlink;
+
+        for (boundary, skipped_checks) in [
+            (ExecutionBoundary::BeforeTreeStagingRecheck, 0),
+            (ExecutionBoundary::AfterTemporaryCreation, 0),
+            (ExecutionBoundary::BeforeTreeRemovalRecheck, 0),
+            (ExecutionBoundary::BeforeTreeRemovalRecheck, 1),
+            (ExecutionBoundary::BeforeTreePublicationRecheck, 0),
+        ] {
+            for protected in [false, true] {
+                let fixture = Fixture::new();
+                let home = fixture.0.join("home");
+                let target = home.join("target");
+                let competing = home.join("competing");
+                let protected_store = fixture.0.join("protected");
+                let safe_store = fixture.0.join("safe-store");
+                fs::create_dir(&competing).unwrap();
+                fs::create_dir(&safe_store).unwrap();
+                fs::create_dir(fixture.0.join("store/other")).unwrap();
+                fs::write(fixture.0.join("store/other/data"), "other bytes").unwrap();
+                fs::write(fixture.0.join("store/source/later"), "keep last").unwrap();
+                symlink(&safe_store, &protected_store).unwrap();
+                write_environment(
+                    &fixture,
+                    &format!(
+                        "{MAIN}  extra: {{ type: local, properties: {{ path: protected }} }}\n"
+                    ),
+                );
+                let profile = fixture.0.join("profiles/base.yaml");
+                let declarations = fs::read_to_string(&profile).unwrap();
+                fs::write(
+                    &profile,
+                    format!(
+                        "{declarations}\n  other:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: main, path: other }}, target: ~/competing/other }}\n"
+                    ),
+                )
+                .unwrap();
+                let context = fixture.context();
+                let state_dir = context.state_directory();
+                let mut issues = Vec::new();
+                assert!(matches!(
+                    apply_fixture(&fixture, true, &mut issues).unwrap().outcome,
+                    Some(MixedApplyOutcome::Applied(_))
+                ));
+                let before = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+                fs::write(fixture.0.join("store/source/data"), "replacement").unwrap();
+
+                let moved = home.join("moved-competing");
+                let rebind = || {
+                    let home = home.clone();
+                    let competing = competing.clone();
+                    let moved = moved.clone();
+                    let protected_store = protected_store.clone();
+                    move || {
+                        if protected {
+                            fs::remove_file(&protected_store)?;
+                            symlink(&home, protected_store)
+                        } else {
+                            fs::rename(&competing, moved)?;
+                            symlink(&home, competing)
+                        }
+                    }
+                };
+                let restore = || {
+                    if protected {
+                        fs::remove_file(&protected_store).unwrap();
+                        symlink(&safe_store, &protected_store).unwrap();
+                    } else {
+                        fs::remove_file(&competing).unwrap();
+                        fs::rename(&moved, &competing).unwrap();
+                    }
+                };
+                {
+                    let _hook = on_execution_boundary_after(boundary, skipped_checks, rebind());
+                    let result = apply_fixture(&fixture, true, &mut issues).unwrap();
+                    assert!(
+                        matches!(
+                            result.outcome,
+                            Some(MixedApplyOutcome::Failed(_) | MixedApplyOutcome::Uncertain(_))
+                        ),
+                        "{boundary:?}: {issues:?}"
+                    );
+                }
+                let stopped = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+                assert_eq!(
+                    stopped.directory_copy_known().unwrap(),
+                    before.directory_copy_known().unwrap(),
+                    "{boundary:?}"
+                );
+                assert_eq!(stopped.topology().unwrap(), before.topology().unwrap());
+                let kind = if protected {
+                    "(Overlap)"
+                } else {
+                    "(Unavailable)"
+                };
+                assert!(
+                    issues
+                        .iter()
+                        .any(|issue| issue.contains("disjoint from") && issue.contains(kind)),
+                    "{boundary:?}: {issues:?}"
+                );
+                restore();
+
+                let temporaries = || {
+                    fs::read_dir(&home)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .filter(|path| {
+                            path.file_name()
+                                .unwrap()
+                                .to_string_lossy()
+                                .starts_with(".loadout-tree-")
+                        })
+                        .collect::<Vec<_>>()
+                };
+                match boundary {
+                    ExecutionBoundary::BeforeTreeStagingRecheck => {
+                        assert!(temporaries().is_empty());
+                        assert_eq!(fs::read_to_string(target.join("data")).unwrap(), "fixture");
+                    }
+                    ExecutionBoundary::AfterTemporaryCreation => {
+                        let [temporary] = &temporaries()[..] else {
+                            panic!("expected incomplete temporary");
+                        };
+                        assert_eq!(fs::read_dir(temporary).unwrap().count(), 0);
+                        assert_eq!(fs::read_to_string(target.join("data")).unwrap(), "fixture");
+                        // Recovery cannot authorize removal before durable staging.
+                        fs::remove_dir(temporary).unwrap();
+                    }
+                    ExecutionBoundary::BeforeTreeRemovalRecheck => {
+                        if skipped_checks == 0 {
+                            assert_eq!(fs::read_to_string(target.join("data")).unwrap(), "fixture");
+                        } else {
+                            assert!(!target.join("data").exists());
+                            assert_eq!(
+                                fs::read_to_string(target.join("later")).unwrap(),
+                                "keep last"
+                            );
+                            let result = apply_fixture(&fixture, true, &mut issues);
+                            assert!(matches!(
+                                result,
+                                Err(crate::application::apply::CandidateFileApplyError::Preparation(
+                                    crate::application::task_backend::TaskApplyPreparationError::Unresolved(_)
+                                ))
+                            ));
+                            let held_old = fixture.0.join("held-old-target");
+                            fs::rename(&target, &held_old).unwrap();
+                            assert_eq!(
+                                fs::read_to_string(held_old.join("later")).unwrap(),
+                                "keep last"
+                            );
+                        }
+                    }
+                    ExecutionBoundary::BeforeTreePublicationRecheck => {
+                        assert!(!target.exists());
+                        let [temporary] = &temporaries()[..] else {
+                            panic!("expected durable temporary");
+                        };
+                        assert_eq!(
+                            fs::read_to_string(temporary.join("data")).unwrap(),
+                            "replacement"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                if let Some(action) = stopped.operation().map(|operation| {
+                    operation
+                        .directory_copy_action("base/tree")
+                        .unwrap()
+                        .unwrap()
+                }) && action.progress().temporary_cleanup_guard
+                    == Some(TemporaryCleanupGuard::Checking)
+                {
+                    let [temporary] = &temporaries()[..] else {
+                        panic!("expected preserved durable temporary");
+                    };
+                    let result = apply_fixture(&fixture, true, &mut issues);
+                    assert!(matches!(
+                        result,
+                        Err(crate::application::apply::CandidateFileApplyError::Preparation(
+                            crate::application::task_backend::TaskApplyPreparationError::Unresolved(_)
+                        ))
+                    ));
+                    let held = fixture.0.join("held-temporary");
+                    fs::rename(temporary, &held).unwrap();
+                    assert_eq!(
+                        fs::read_to_string(held.join("data")).unwrap(),
+                        "replacement"
+                    );
+                }
+                let retry = apply_fixture(&fixture, true, &mut issues);
+                assert!(
+                    matches!(
+                        retry.as_ref().map(|report| &report.outcome),
+                        Ok(Some(MixedApplyOutcome::Applied(_)))
+                    ),
+                    "{boundary:?}: {:?}, {issues:?}",
+                    retry.err()
+                );
+                assert!(temporaries().is_empty());
+                assert_eq!(
+                    fs::read_to_string(target.join("data")).unwrap(),
+                    "replacement"
+                );
+                assert_eq!(
+                    fs::read_to_string(competing.join("other/data")).unwrap(),
+                    "other bytes"
+                );
+            }
+        }
     }
 
     #[test]

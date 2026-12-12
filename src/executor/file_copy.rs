@@ -19,6 +19,9 @@ use crate::inspection::file_link::{FileLinkInspector, TargetInspectionError};
 use crate::inspection::source::{SourceVerificationError, VerifiedSource};
 use crate::state::operation::RecordedAction;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod association_tests;
+
 /// Executes a recorded `create_copy` action without choosing a temporary name or updating state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FileCopyExecutor {
@@ -1466,12 +1469,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn create_file_link(source: &Path, target: &Path) -> io::Result<()> {
+    pub(super) fn create_file_link(source: &Path, target: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(source, target)
     }
 
     #[cfg(windows)]
-    fn create_file_link(source: &Path, target: &Path) -> io::Result<()> {
+    pub(super) fn create_file_link(source: &Path, target: &Path) -> io::Result<()> {
         std::os::windows::fs::symlink_file(source, target)
     }
 

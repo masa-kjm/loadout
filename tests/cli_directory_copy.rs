@@ -256,7 +256,7 @@ fn directory_copy_schema_gate_matches_the_public_report_generation() {
 }
 
 #[test]
-#[ignore = "requires the schema-8 cutover binary before public enablement"]
+#[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_preserves_legacy_migration_diagnostics() {
     let fixture = Fixture::new(cutover_binary());
     for schema in [6, 7] {
@@ -285,7 +285,7 @@ fn directory_copy_cutover_preserves_legacy_migration_diagnostics() {
 }
 
 #[test]
-#[ignore = "requires the schema-8 cutover binary before public enablement"]
+#[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_accepts_a_composed_and_bound_declaration() {
     let fixture = Fixture::new(cutover_binary());
     #[cfg(target_os = "macos")]
@@ -352,7 +352,7 @@ fn directory_copy_cutover_accepts_a_composed_and_bound_declaration() {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
-#[ignore = "requires the schema-8 cutover binary before public enablement"]
+#[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
     use std::fs::{File, FileTimes};
     use std::time::{Duration, SystemTime};
@@ -454,6 +454,8 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
     fixture.write("store/tree/data", "modified primary bytes\n");
     fs::remove_file(source.join("deleted")).unwrap();
     fs::create_dir(source.join("added-empty")).unwrap();
+    fs::remove_dir(source.join("empty")).unwrap();
+    fs::write(source.join("empty"), b"formerly an empty directory\n").unwrap();
     let changed = report(fixture.read_only(&["status", "--format", "json"], true), 0);
     assert_eq!(changed["format_version"], 2);
     assert_eq!(
@@ -461,7 +463,8 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
         json!([
             { "path": ["added-empty"], "change": "added" },
             { "path": ["data"], "change": "changed" },
-            { "path": ["deleted"], "change": "removed" }
+            { "path": ["deleted"], "change": "removed" },
+            { "path": ["empty"], "change": "changed" }
         ])
     );
     assert_eq!(changed["resources"][0]["target_changes"], json!([]));
@@ -473,6 +476,10 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
     );
     assert!(!target.join("deleted").exists());
     assert!(target.join("added-empty").is_dir());
+    assert_eq!(
+        fs::read(target.join("empty")).unwrap(),
+        b"formerly an empty directory\n"
+    );
     fixture.assert_no_temporary(true);
     assert_eq!(fixture.snapshot(SOURCE), final_source);
     let replaced = fixture.state();
@@ -483,6 +490,13 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
     assert!(replaced["active_operation"].is_null());
 
     fs::rename(&target, fixture.path("operator-moved")).unwrap();
+    let missing = report(fixture.read_only(&["status", "--format", "json"], true), 0);
+    assert_eq!(missing["resources"][0]["source_changes"], json!([]));
+    assert!(missing["resources"][0].get("target_changes").is_none());
+    assert_eq!(
+        missing["resources"][0]["observations"][0]["result"]["status"],
+        "missing"
+    );
     fixture.apply("create_directory_copy base/tree", 1);
     assert_eq!(fixture.state(), replaced);
     fixture.assert_no_temporary(true);
@@ -490,6 +504,51 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
         fs::read(fixture.path("operator-moved/data")).unwrap(),
         b"modified primary bytes\n"
     );
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "requires a supported native filesystem and a disposable fixture"]
+fn directory_copy_capability_rejection_leaves_no_new_tree_or_operation() {
+    let fixture = Fixture::new(cutover_binary());
+    let source = fixture.snapshot(SOURCE);
+    #[cfg(target_os = "linux")]
+    let output = {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid takes no arguments and only returns the effective user ID.
+        let effective_user = unsafe { libc::geteuid() };
+        assert_ne!(
+            effective_user, 0,
+            "run this permission fixture without root"
+        );
+        let home = fixture.path("home");
+        let original = fs::metadata(&home).unwrap().permissions();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o500)).unwrap();
+        let output = fixture.run(&["apply", "--yes"], true);
+        fs::set_permissions(&home, original).unwrap();
+        output
+    };
+    #[cfg(windows)]
+    let output = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        };
+
+        let _read_handle = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(fixture.path("home"))
+            .unwrap();
+        fixture.run(&["apply", "--yes"], true)
+    };
+    expect(output, 2, &["apply failed during Preflight"]);
+    assert_eq!(fixture.snapshot(SOURCE), source);
+    assert!(!fixture.path(STATE).exists());
+    fixture.assert_no_temporary(false);
+    fixture.apply("create_directory_copy base/tree", 1);
 }
 
 #[cfg(windows)]
@@ -561,7 +620,7 @@ fn inherited_acl_principals(path: &Path) -> (bool, bool) {
 
 #[cfg(windows)]
 #[test]
-#[ignore = "requires the schema-8 cutover binary before public enablement"]
+#[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_uses_destination_security_inheritance() {
     const SOURCE_PRINCIPAL: &str = "S-1-5-4";
     const DESTINATION_PRINCIPAL: &str = "S-1-5-2";
@@ -590,7 +649,7 @@ fn directory_copy_cutover_uses_destination_security_inheritance() {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
-#[ignore = "requires the schema-8 cutover binary before public enablement"]
+#[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_withdraws_and_forgets_without_the_old_store() {
     for missing in [false, true] {
         let fixture = Fixture::new(cutover_binary());
@@ -632,7 +691,7 @@ fn directory_copy_cutover_withdraws_and_forgets_without_the_old_store() {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
-#[ignore = "requires the schema-8 cutover binary before public enablement"]
+#[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_blocks_stale_actions_when_the_protected_store_is_unprovable() {
     for missing in [false, true] {
         let fixture = Fixture::new(cutover_binary());
@@ -668,7 +727,7 @@ fn directory_copy_cutover_blocks_stale_actions_when_the_protected_store_is_unpro
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
-#[ignore = "requires the schema-8 cutover binary before public enablement"]
+#[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_blocks_unmanaged_and_drifted_trees() {
     let fixture = Fixture::new(cutover_binary());
     #[cfg(target_os = "macos")]
@@ -697,6 +756,26 @@ fn directory_copy_cutover_blocks_unmanaged_and_drifted_trees() {
     fs::rename(fixture.path(TARGET), fixture.path("unmanaged-original")).unwrap();
     fixture.apply("create_directory_copy base/tree", 1);
     fixture.write("store/tree/data", "changed source\n");
+    let hard_link = fixture.path("operator-hardlink");
+    fs::hard_link(fixture.path("home/target/data"), &hard_link).unwrap();
+    let unsafe_target = report(fixture.read_only(&["status", "--format", "json"], true), 0);
+    let row = &unsafe_target["resources"][0];
+    assert_eq!(
+        row["source_changes"],
+        json!([{ "path": ["data"], "change": "changed" }])
+    );
+    assert!(row.get("target_changes").is_none());
+    assert_eq!(row["observations"][0]["result"]["status"], "unsafe_tree");
+    assert_eq!(
+        row["observations"][0]["result"]["failing_path"]["display"],
+        fixture.path("home/target/data").to_str().unwrap()
+    );
+    expect(
+        fixture.read_only(&["apply", "--yes"], true),
+        2,
+        &["unsafe tree entry"],
+    );
+    fs::remove_file(hard_link).unwrap();
     fixture.write("home/target/local", "user-owned drift\n");
     let mut command = fixture.command(&["diff", "--format", "json"], false);
     command.env_remove("APPDATA").env_remove("XDG_CONFIG_HOME");
@@ -731,7 +810,7 @@ fn directory_copy_cutover_blocks_unmanaged_and_drifted_trees() {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
-#[ignore = "requires the schema-8 cutover binary before public enablement"]
+#[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_preserves_file_copy_apply() {
     let file = Fixture::new(cutover_binary());
     file.write(
@@ -752,7 +831,7 @@ fn directory_copy_cutover_preserves_file_copy_apply() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires the schema-8 cutover binary before public enablement"]
+#[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_preserves_task_only_apply() {
     let task = Fixture::new(cutover_binary());
     task.write(
@@ -775,7 +854,7 @@ fn directory_copy_cutover_preserves_task_only_apply() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires the schema-8 cutover binary before public enablement"]
+#[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_reloads_migrated_and_mixed_task_audits() {
     let fixture = Fixture::new(cutover_binary());
     let task = |name: &str, dependencies: &str| {
@@ -941,7 +1020,7 @@ fn action_id<'a>(operation: &'a Value, resource: &str) -> &'a str {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
-#[ignore = "requires the schema-8 cutover binary before public enablement"]
+#[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_recovers_an_interrupted_withdrawal() {
     let fixture = Fixture::new(cutover_binary());
     #[cfg(target_os = "macos")]

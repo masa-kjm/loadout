@@ -222,6 +222,11 @@ impl<'a> TreeExecutor<'a> {
         let source_tree = self.require_source(store, source, fingerprint)?;
         let source_root = TreePath::open(store.declared_path(), store.as_path(), source)?;
         let temporary_root = self.location(temporary)?;
+        #[cfg(test)]
+        crate::test_support::execution_boundary(
+            crate::test_support::ExecutionBoundary::BeforeTreeStagingRecheck,
+        )
+        .map_err(|source| filesystem(temporary.as_path(), source))?;
         guard()?;
         let parent = temporary_root.recheck_writable_parent()?;
         require_absence(&temporary_root, &parent, temporary)?;
@@ -472,6 +477,11 @@ impl<'a> TreeExecutor<'a> {
                 check_root(root.as_deref().expect("root remains until its deletion"))?;
                 first_guard?;
             }
+            #[cfg(test)]
+            crate::test_support::execution_boundary(
+                crate::test_support::ExecutionBoundary::BeforeTreeRemovalRecheck,
+            )
+            .map_err(|source| filesystem(entry_path.as_path(), source))?;
             let immediate_guard = guard(false);
             check_root(root.as_deref().expect("root remains until its deletion"))?;
             immediate_guard?;
@@ -561,6 +571,11 @@ impl<'a> TreeExecutor<'a> {
         let entry = parent
             .prepare_removal(from.name(), current)
             .map_err(|error| staged_removal_error(temporary, error))?;
+        #[cfg(test)]
+        crate::test_support::execution_boundary(
+            crate::test_support::ExecutionBoundary::BeforeTreePublicationRecheck,
+        )
+        .map_err(|source| filesystem(target.as_path(), source))?;
         guard(false)?;
         let verified = self.verify_staged(temporary, fingerprint, staged)?;
         let parent = to.recheck_writable_parent()?;

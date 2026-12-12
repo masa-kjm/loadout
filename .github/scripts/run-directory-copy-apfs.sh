@@ -106,6 +106,8 @@ for sensitivity in false true; do
         --ignored --nocapture --skip native_directory_copy_apfs_cross_mount
       run_probe 4 env TMPDIR="$mountpoint" cargo test --locked --lib \
         inspection::directory_copy::tests::native_directory_copy -- --ignored --nocapture
+      run_probe 6 env TMPDIR="$mountpoint" cargo test --locked --lib \
+        executor::file_copy::association_tests -- --ignored --nocapture
       run_probe 1 env TMPDIR="$fixture_root" LOADOUT_APFS_FOREIGN_MOUNT="$mountpoint" \
         cargo test --locked --lib native_directory_copy_apfs_cross_mount -- --ignored --nocapture
       run_probe 9 env TMPDIR="$mountpoint" cargo test --locked --test cli_directory_copy -- \

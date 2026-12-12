@@ -12,6 +12,9 @@ pub(crate) mod file_copy;
 pub(crate) mod file_link;
 pub(crate) mod task;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod link_association_tests;
+
 use std::io;
 use std::sync::Arc;
 
@@ -46,6 +49,10 @@ impl MutationGuard {
         if !self.claims.files.iter().any(|claim| claim.kind.tree()) {
             return Ok(());
         }
+        #[cfg(all(test, any(unix, windows)))]
+        crate::test_support::execution_boundary(
+            crate::test_support::ExecutionBoundary::BeforeMutationGuardCheck,
+        )?;
         let path = crate::resolver::resolve_home_alias(
             &self.claims.declared_home,
             &self.claims.canonical_home,

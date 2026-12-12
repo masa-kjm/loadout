@@ -1,6 +1,6 @@
 # Specifications
 
-These documents own the observable contracts. The schema-8 and JSON version 2 contracts specify the v0.11.0 cutover. The executable retains the previous contract until the native acceptance and coordinated cutover are complete. [Architecture](../architecture/README.md) owns responsibility boundaries; [Testing Strategy](../development/testing.md) owns verification evidence.
+These documents own the observable contracts. Loadout v0.11.0 uses managed schema 8 and JSON report version 2. [Architecture](../architecture/README.md) owns responsibility boundaries. [Testing Strategy](../development/testing.md) owns verification evidence.
 
 ## Read by concern
 

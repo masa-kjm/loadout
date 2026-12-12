@@ -4400,6 +4400,12 @@ mod tests {
 
     #[test]
     fn mixed_apply_defers_file_sources_until_approved_recovery_closes() {
+        for allow_tasks in [false, true] {
+            check_apply_defers_file_sources_until_recovery_closes(allow_tasks);
+        }
+    }
+
+    fn check_apply_defers_file_sources_until_recovery_closes(allow_tasks: bool) {
         use crate::application::queries::{DeclarationRequest, QueryError};
         use crate::domain::file_link::ResolvedFileLink;
         use crate::domain::plan::PlannedAction;
@@ -4434,6 +4440,12 @@ resources:
         working_directory: '~/'
         run: { process: { executable: /bin/sh, arguments: ['-c', 'touch apply-marker'] } }
 "#).unwrap();
+        if !allow_tasks {
+            let profile = profiles.join("base.yaml");
+            let declarations = fs::read_to_string(&profile).unwrap();
+            let (files, _) = declarations.split_once("  job:").unwrap();
+            fs::write(profile, files).unwrap();
+        }
         let file_id = FullyQualifiedResourceId::parse("base/prior-file").unwrap();
         let file = RecordedAction::from_action(&PlannedAction::create_link(
             ResolvedFileLink::new(
@@ -4482,6 +4494,30 @@ resources:
             .unwrap(),
             root: None,
         };
+        if !allow_tasks {
+            let mut changes = Vec::new();
+            assert!(matches!(
+                super::super::apply::apply_directory_copy_candidate(
+                    &request,
+                    |_, _| panic!("fresh confirmation requested without a valid file Source"),
+                    &mut |report| changes.extend(report.effects.iter().map(|effect| effect.to)),
+                    &mut |issue| panic!("{issue:?}"),
+                    &mut |issue| panic!("{issue}"),
+                ),
+                Err(super::super::apply::CandidateFileApplyError::Input(
+                    QueryError::Resolution(ResolverError::StoreVerification { .. })
+                ))
+            ));
+            assert_eq!(changes, [TaskActionStatusRecord::Failed]);
+            assert!(
+                TaskStateDocument::load_directory_copy(&state)
+                    .unwrap()
+                    .operation()
+                    .is_none()
+            );
+            assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+            return;
+        }
         let locked = TaskLockedDocument::open(state.clone()).unwrap();
         let prepared = prepare_candidate_mixed_recovery(&request, locked, true).unwrap();
         assert!(
@@ -4964,7 +5000,14 @@ resources:
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn candidate_mixed_recovery_guards_legacy_temporary_with_current_tree_claim() {
+    fn candidate_mixed_recovery_guards_legacy_temporary_with_current_or_known_tree_claim() {
+        for from_known in [false, true] {
+            check_candidate_mixed_recovery_with_tree_claim(from_known);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_candidate_mixed_recovery_with_tree_claim(from_known: bool) {
         use crate::domain::file_link::ResolvedFileLink;
         use crate::domain::plan::PlannedAction;
         use crate::inspection::task_approval::ApprovalChoice;
@@ -4974,6 +5017,37 @@ resources:
         let root = workspace.path();
         let request = candidate_tree_task_request(root);
         let state = request.context.state_directory();
+        let known_target = root.join("home/known-parent/tree");
+        let profile = root.join("profiles/base.yaml");
+        if from_known {
+            let declarations = fs::read_to_string(&profile).unwrap();
+            let (tree_only, _) = declarations.split_once("  job:").unwrap();
+            fs::create_dir(root.join("store/tree")).unwrap();
+            fs::write(root.join("store/tree/item"), b"managed tree").unwrap();
+            fs::create_dir(known_target.parent().unwrap()).unwrap();
+            fs::write(
+                &profile,
+                tree_only.replace("target: ~/tree", "target: ~/known-parent/tree"),
+            )
+            .unwrap();
+            let first = super::super::apply::apply_directory_copy_candidate(
+                &request,
+                |_, _| true,
+                &mut |_| {},
+                &mut |issue| panic!("{issue:?}"),
+                &mut |issue| panic!("{issue}"),
+            )
+            .unwrap();
+            assert!(matches!(first.outcome, Some(MixedApplyOutcome::Applied(_))));
+            let old_parent = known_target.parent().unwrap();
+            fs::rename(old_parent, root.join("held-parent")).unwrap();
+            symlink(root.join("home"), old_parent).unwrap();
+            fs::write(
+                &profile,
+                declarations.replace("target: ~/tree", "target: ~/other-tree"),
+            )
+            .unwrap();
+        }
         let id = FullyQualifiedResourceId::parse("base/legacy").unwrap();
         let old_source = ResolvedPath::new(root.join("store/old")).unwrap();
         let new_source = ResolvedPath::new(root.join("store/new")).unwrap();
@@ -4983,22 +5057,48 @@ resources:
         let old = ResolvedFileLink::new(id.clone(), old_source.clone(), target.clone()).unwrap();
         let replacement =
             ResolvedFileLink::new(id.clone(), new_source.clone(), target.clone()).unwrap();
+        let companion = |name: &str| {
+            let id = FullyQualifiedResourceId::parse(&format!("base/{name}")).unwrap();
+            let target = ResolvedPath::new(root.join("home").join(name)).unwrap();
+            let graph = GraphAction {
+                id: name.into(),
+                resource_id: id.clone(),
+                role: ActionRole::CurrentCreate,
+                topology_authority: TopologyAuthority::default(),
+                topology_delta: TopologyDelta::default(),
+            };
+            let action = RecordedAction::from_action(&PlannedAction::create_link(
+                ResolvedFileLink::new(id, old_source.clone(), target).unwrap(),
+            ))
+            .unwrap();
+            (graph, action)
+        };
         let operation = |name: &str, role, record| {
+            let mut actions = vec![GraphAction {
+                id: "legacy".into(),
+                resource_id: id.clone(),
+                role,
+                topology_authority: TopologyAuthority::default(),
+                topology_delta: TopologyDelta::default(),
+            }];
+            let mut files = BTreeMap::from([("legacy".into(), record)]);
+            if name == "replace" {
+                let (prior, record) = companion("earlier");
+                files.insert(prior.id.clone(), record);
+                actions.insert(0, prior);
+                let (pending, record) = companion("pending");
+                files.insert(pending.id.clone(), record);
+                actions.push(pending);
+            }
             TaskOperationDocument::new_directory_copy(
                 name.into(),
                 format!("sha256:{}", "0".repeat(64)),
                 BTreeMap::new(),
                 BTreeMap::new(),
-                BTreeMap::from([("legacy".into(), record)]),
+                files,
                 &PlannedActionGraph {
-                    schedule: vec!["legacy".into()],
-                    actions: vec![GraphAction {
-                        id: "legacy".into(),
-                        resource_id: id.clone(),
-                        role,
-                        topology_authority: TopologyAuthority::default(),
-                        topology_delta: TopologyDelta::default(),
-                    }],
+                    schedule: actions.iter().map(|action| action.id.clone()).collect(),
+                    actions,
                     ..PlannedActionGraph::default()
                 },
             )
@@ -5021,6 +5121,8 @@ resources:
             .unwrap();
 
         let known = locked.document().file_known().unwrap();
+        let known_trees = locked.document().directory_copy_known().unwrap();
+        assert_eq!(known_trees.len(), usize::from(from_known));
         let replace = RecordedAction::replace_link(
             &PlannedAction::replace_link(replacement, known.get(&id).unwrap().clone()).unwrap(),
             temporary.clone(),
@@ -5033,6 +5135,15 @@ resources:
                 replace,
             ))
             .unwrap();
+        locked
+            .transition(|document| document.mark_file_running("earlier"))
+            .unwrap();
+        let earlier_path = root.join("home/earlier");
+        symlink(old_source.as_path(), &earlier_path).unwrap();
+        locked
+            .transition(|document| document.commit_file_success("earlier"))
+            .unwrap();
+        let known = locked.document().file_known().unwrap();
         locked
             .transition(|document| document.mark_file_running("legacy"))
             .unwrap();
@@ -5047,21 +5158,62 @@ resources:
             .map(|entry| entry.approval.clone())
             .collect::<Vec<_>>();
         approvals.grant(&required, ApprovalChoice::Once);
-        let mut conflicts = Vec::new();
-        let result = recover_candidate_mixed_operation(
-            &request,
-            prepared,
-            &approvals,
-            &mut |_| {},
-            &mut |_, _, _| panic!("recovery launched a current Task observe"),
-            &mut |issue| conflicts.push(issue.file.path.clone()),
-            &mut |issue| panic!("{issue}"),
-        );
-        assert!(matches!(
-            result,
-            Err(TaskApplyPreparationError::Unresolved(_))
-        ));
-        assert_eq!(conflicts, vec![temporary.clone()]);
+        use crate::inspection::path_claims::ClaimIssueKind;
+        drop(prepared);
+        for unavailable_context in [true, false] {
+            let mut prepared = begin_candidate_task_apply(&request).unwrap();
+            if unavailable_context {
+                assert!(prepared.claims.take().is_some());
+            }
+            let mut conflicts = Vec::new();
+            let result = recover_candidate_mixed_operation(
+                &request,
+                prepared,
+                &approvals,
+                &mut |_| {},
+                &mut |_, _, _| panic!("recovery launched a current Task observe"),
+                &mut |issue| {
+                    conflicts.push((issue.file.path.clone(), issue.other.clone(), issue.kind))
+                },
+                &mut |issue| panic!("{issue}"),
+            );
+            assert!(matches!(
+                result,
+                Err(TaskApplyPreparationError::Unresolved(_))
+            ));
+            let (other, kind) = if unavailable_context {
+                (
+                    temporary.as_path().to_path_buf(),
+                    ClaimIssueKind::Unavailable,
+                )
+            } else if from_known {
+                (known_target.clone(), ClaimIssueKind::Unavailable)
+            } else {
+                (temporary.as_path().to_path_buf(), ClaimIssueKind::Overlap)
+            };
+            assert_eq!(conflicts, vec![(temporary.clone(), other, kind)]);
+            let stored = TaskStateDocument::load_directory_copy(state).unwrap();
+            assert_eq!(stored.file_known().unwrap(), known);
+            let operation = stored.operation().unwrap();
+            assert_eq!(
+                operation.file_action("earlier").unwrap().unwrap().status(),
+                ActionStatus::Succeeded
+            );
+            assert_eq!(
+                operation
+                    .action_summaries()
+                    .unwrap()
+                    .into_iter()
+                    .find(|action| action.id == "pending")
+                    .unwrap()
+                    .skip_reason,
+                Some(crate::state::task_document::TaskSkipReason::GlobalAbort {
+                    initiating_action_id: "legacy".into(),
+                })
+            );
+            assert!(!root.join("home/pending").exists());
+            assert_eq!(fs::read_link(&earlier_path).unwrap(), old_source.as_path());
+        }
         assert_eq!(
             fs::read_link(temporary.as_path()).unwrap(),
             new_source.as_path()
@@ -5071,29 +5223,54 @@ resources:
             old_source.as_path()
         );
 
-        let profile = root.join("profiles/base.yaml");
-        let text = fs::read_to_string(&profile)
-            .unwrap()
-            .replace("target: ~/tree", "target: ~/other-tree");
-        fs::write(&profile, text).unwrap();
-        let prepared = begin_candidate_task_apply(&request).unwrap();
+        if from_known {
+            // An operator can preserve the blocked entry and safely vacate the recorded name.
+            fs::rename(temporary.as_path(), root.join("held-link")).unwrap();
+        } else {
+            let text = fs::read_to_string(&profile)
+                .unwrap()
+                .replace("target: ~/tree", "target: ~/other-tree");
+            fs::write(&profile, text).unwrap();
+        }
+        let mut next = begin_candidate_task_apply(&request).unwrap();
+        if from_known {
+            assert!(next.claims.take().is_some());
+        }
+        let mut cleaned = Vec::new();
         let locked = recover_candidate_mixed_operation(
             &request,
-            prepared,
+            next,
             &approvals,
-            &mut |_| {},
+            &mut |report| {
+                cleaned.extend(report.effects.iter().map(|effect| effect.temporary_cleaned))
+            },
             &mut |_, _, _| panic!("recovery launched a current Task observe"),
             &mut |issue| panic!("{issue:?}"),
             &mut |issue| panic!("{issue}"),
         )
         .unwrap();
         assert!(locked.document().operation().is_none());
+        assert_eq!(cleaned, vec![!from_known]);
         assert!(fs::symlink_metadata(temporary.as_path()).is_err());
         assert_eq!(
             fs::read_link(target.as_path()).unwrap(),
             old_source.as_path()
         );
         assert_eq!(locked.document().file_known().unwrap(), known);
+        assert_eq!(
+            locked.document().directory_copy_known().unwrap(),
+            known_trees
+        );
+        if from_known {
+            assert_eq!(
+                fs::read(root.join("held-parent/tree/item")).unwrap(),
+                b"managed tree"
+            );
+            assert_eq!(
+                fs::read_link(root.join("held-link")).unwrap(),
+                new_source.as_path()
+            );
+        }
     }
 
     #[test]

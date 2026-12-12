@@ -274,7 +274,7 @@ impl Fixture {
         operand: &ResolvedPath,
         rebinding: Rebinding,
     ) {
-        let competing_path = match rebinding {
+        let (conflicting_path, reason) = match rebinding {
             Rebinding::Tree => {
                 assert_eq!(
                     fs::read(self.root.join("home/competing")).unwrap(),
@@ -284,7 +284,7 @@ impl Fixture {
                     fs::read(self.root.join("moved/tree/marker")).unwrap(),
                     MARKER_BYTES
                 );
-                self.root.join("home/competing/tree")
+                (self.root.join("home/competing/tree"), "Unavailable")
             }
             Rebinding::Store => {
                 assert_eq!(
@@ -295,15 +295,16 @@ impl Fixture {
                     fs::read(self.root.join("moved/marker")).unwrap(),
                     MARKER_BYTES
                 );
-                self.root.join("protected")
+                (self.root.join("protected"), "Overlap")
             }
         };
+        let conflicting_path = ResolvedPath::new(conflicting_path).unwrap();
         let diagnosis = error.to_string();
         assert!(
             diagnosis.contains(&format!(
-                "Directory Copy disjointness check for {} against {}",
+                "Directory Copy disjointness check for {} against {}: {reason}",
                 operand.as_path().display(),
-                competing_path.display(),
+                conflicting_path.as_path().display(),
             )),
             "{diagnosis}"
         );

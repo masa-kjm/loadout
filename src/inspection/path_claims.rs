@@ -296,6 +296,9 @@ fn distinct_missing(left: &Path, right: &Path) -> Option<bool> {
         return Some(left != right);
     }
     let (left, right) = (left.to_str()?, right.to_str()?);
+    if cfg!(windows) {
+        return distinct_missing_ntfs(left, right);
+    }
     // Without a native comparison for missing names, prove only the simple ASCII case.
     if !left.is_ascii() || !right.is_ascii() {
         return None;
@@ -303,20 +306,55 @@ fn distinct_missing(left: &Path, right: &Path) -> Option<bool> {
     if left.eq_ignore_ascii_case(right) {
         return Some(false);
     }
-    if cfg!(windows) {
-        match (windows_name_shape(left), windows_name_shape(right)) {
-            (NameShape::Short, NameShape::Short) | (NameShape::Long, NameShape::Long) => {}
-            _ => return None,
-        }
-    }
     Some(true)
 }
 
-#[derive(Debug, Eq, PartialEq)]
-enum NameShape {
-    Short,
-    Long,
-    Unproved,
+fn distinct_missing_ntfs(left: &str, right: &str) -> Option<bool> {
+    if left.eq_ignore_ascii_case(right) {
+        return Some(false);
+    }
+    // Listing the retained parent has already ruled out case-sensitive NTFS.
+    // Its volume-specific uppercase table compares individual UTF-16 code units.
+    let distinct_spelling = left.encode_utf16().count() != right.encode_utf16().count()
+        || left
+            .encode_utf16()
+            .zip(right.encode_utf16())
+            .any(|(left, right)| {
+                left != right
+                    && (ntfs_caseless_unit(left)
+                        || ntfs_caseless_unit(right)
+                        || stable_ntfs_uppercase(left)
+                            .zip(stable_ntfs_uppercase(right))
+                            .is_some_and(|(left, right)| left != right))
+            });
+    // Generated NTFS aliases use a numeric tilde suffix in their 8.3 basename.
+    // Existing aliases are checked by retained lookup, including aliases set explicitly.
+    let possible_alias = (could_be_generated_short_name(left) && !is_simple_short_name(right))
+        || (could_be_generated_short_name(right) && !is_simple_short_name(left));
+    (distinct_spelling && !possible_alias).then_some(true)
+}
+
+fn ntfs_caseless_unit(unit: u16) -> bool {
+    // ASCII nonletters and the basic CJK unified ideographs have no case mappings.
+    matches!(unit, 0x4e00..=0x9fff) || (unit < 128 && !(unit as u8).is_ascii_alphabetic())
+}
+
+fn stable_ntfs_uppercase(unit: u16) -> Option<u16> {
+    // Use the stable single-unit ASCII and Latin-1 letter mappings shared by NTFS tables.
+    // Other units may match a known letter on some volumes, so compare only two known mappings.
+    match unit {
+        0x0041..=0x005a | 0x00c0..=0x00d6 | 0x00d8..=0x00de => Some(unit),
+        0x0061..=0x007a | 0x00e0..=0x00f6 | 0x00f8..=0x00fe => Some(unit - 0x20),
+        _ => None,
+    }
+}
+
+fn could_be_generated_short_name(name: &str) -> bool {
+    short_name_parts(name).is_some_and(|(stem, _)| {
+        stem.rsplit_once('~').is_some_and(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    })
 }
 
 /// A reserved sibling uses the same native name class when a missing final name needs a proof.
@@ -326,28 +364,25 @@ pub(crate) fn use_short_temporary_name(target: &ResolvedPath) -> bool {
             .as_path()
             .file_name()
             .and_then(OsStr::to_str)
-            .is_some_and(|name| windows_name_shape(name) == NameShape::Short)
+            .is_some_and(is_simple_short_name)
 }
 
-fn windows_name_shape(name: &str) -> NameShape {
+fn short_name_parts(name: &str) -> Option<(&str, &str)> {
     let (stem, extension) = name.split_once('.').unwrap_or((name, ""));
-    if stem.is_empty()
-        || stem.len() > 8
-        || extension.len() > 3
-        || extension.contains('.')
-        || name.contains(' ')
-    {
-        return NameShape::Long;
-    }
-    if stem
-        .bytes()
-        .chain(extension.bytes())
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'~'))
-    {
-        NameShape::Short
-    } else {
-        NameShape::Unproved
-    }
+    (!stem.is_empty()
+        && stem.encode_utf16().count() <= 8
+        && extension.encode_utf16().count() <= 3
+        && !extension.contains('.')
+        && !name.contains(' '))
+    .then_some((stem, extension))
+}
+
+fn is_simple_short_name(name: &str) -> bool {
+    short_name_parts(name).is_some_and(|(stem, extension)| {
+        stem.bytes()
+            .chain(extension.bytes())
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'~'))
+    })
 }
 
 fn issue(file: &FileClaim, other: &Path, kind: ClaimIssueKind) -> ClaimIssue {

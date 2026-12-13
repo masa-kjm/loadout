@@ -506,6 +506,76 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn directory_copy_ntfs_creates_distinct_missing_target_names() {
+    for targets in [
+        &["editor", "editor-config"][..],
+        &["設定"],
+        &["設定", "編集"],
+        &["café", "cafè", "cafê"],
+    ] {
+        let fixture = Fixture::new(cutover_binary());
+        let mut profile = String::from("schema_version: 8\nid: base\nresources:\n");
+        for (index, target) in targets.iter().enumerate() {
+            profile.push_str(&format!(
+                "  tree{index}:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: files, path: tree }}, target: ~/{target} }}\n"
+            ));
+        }
+        fixture.write(PROFILE, &profile);
+        let planned = report(fixture.read_only(&["plan", "--format", "json"], true), 0);
+        let actions = planned["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), targets.len());
+        assert!(
+            actions
+                .iter()
+                .all(|action| action["kind"] == "create_directory_copy")
+        );
+        fixture.apply(
+            "create_directory_copy",
+            u8::try_from(targets.len()).unwrap(),
+        );
+        let actual = fs::read_dir(fixture.path("home"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            actual,
+            targets.iter().map(|name| (*name).to_owned()).collect()
+        );
+        for target in targets {
+            assert_eq!(
+                fs::read(fixture.path(&format!("home/{target}/data"))).unwrap(),
+                b"original primary bytes\n"
+            );
+        }
+        assert!(fixture.state()["active_operation"].is_null());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn directory_copy_ntfs_blocks_missing_case_and_short_name_collisions_before_writes() {
+    for (first, second, reason) in [
+        ("editor", "EDITOR", "conflicting path"),
+        ("abc def", "ABCDEF~1", "cannot establish disjointness"),
+        ("é", "É", "cannot establish disjointness"),
+        ("café", "CAFÉ", "cannot establish disjointness"),
+        ("Å", "Å", "cannot establish disjointness"),
+    ] {
+        let fixture = Fixture::new(cutover_binary());
+        fixture.write(PROFILE, &format!(
+            "schema_version: 8\nid: base\nresources:\n  first:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: files, path: tree }}, target: '~/{first}' }}\n  second:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: files, path: tree }}, target: '~/{second}' }}\n"
+        ));
+        let home = fixture.snapshot("home");
+        let source = fixture.snapshot(SOURCE);
+        expect(fixture.run(&["apply", "--yes"], true), 2, &[reason]);
+        assert_eq!(fixture.snapshot("home"), home);
+        assert_eq!(fixture.snapshot(SOURCE), source);
+        assert!(!fixture.path(STATE).exists());
+    }
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 #[ignore = "requires a supported native filesystem and a disposable fixture"]

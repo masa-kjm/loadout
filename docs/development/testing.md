@@ -317,6 +317,8 @@ Exercise the [recovery post-sync recheck](../specs/state-and-recovery.md#durabil
 
 Retarget a configured store alias after resolution and during Source traversal while preserving the original tree. Both observations must be unavailable. Include recorded manifests at the native component-length boundary and beyond it, with correct digests in both cases.
 
+On case-insensitive NTFS, exercise planning and publication with distinct missing long and short sibling names and with Unicode Target names. Verify that potential case and generated short-name collisions block before a new operation record or Target mutation.
+
 ## Change Checklist
 
 Before a change is ready for review:

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.11.1
+
+- Fixed Directory Copy on Windows when NTFS entries have kernel-managed extended attributes.
+- Fixed Windows configuration selection for relative paths starting with `./` or `.\`, including `--config` and `config use`.
+
 ## v0.11.0
 
 - Added schema 8 Directory Copy resources for managed directory trees. Existing schema 7 profiles and state migrate with `loadout migrate --config <path>`.

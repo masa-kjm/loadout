@@ -1,6 +1,6 @@
 # Specifications
 
-These documents own the observable contracts. Loadout v0.11.0 uses managed schema 8 and JSON report version 2. [Architecture](../architecture/README.md) owns responsibility boundaries. [Testing Strategy](../development/testing.md) owns verification evidence.
+These documents own the observable contracts. Loadout v0.11.1 uses managed schema 8 and JSON report version 2. [Architecture](../architecture/README.md) owns responsibility boundaries. [Testing Strategy](../development/testing.md) owns verification evidence.
 
 ## Read by concern
 

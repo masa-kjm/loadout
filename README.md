@@ -34,7 +34,7 @@ Both installers accept an exact release tag through `--version vX.Y.Z` or `-Vers
 
 ## Basic Usage
 
-The profile example uses the schema 8 contract for v0.11.0. For an earlier binary, use the documentation for that release.
+The profile example uses the schema 8 contract for v0.11.1. For an earlier binary, use the documentation for that release.
 
 From the directory where you keep your source files, create a Loadout configuration and select it for this machine:
 

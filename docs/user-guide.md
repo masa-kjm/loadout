@@ -1,6 +1,6 @@
 # User Guide
 
-This guide walks through a first setup and common commands. The [specifications](specs/README.md) define the exact behavior and safety rules. The examples use the schema 8 contract for v0.11.0. For an earlier binary, use the documentation for that release.
+This guide walks through a first setup and common commands. The [specifications](specs/README.md) define the exact behavior and safety rules. The examples use the schema 8 contract for v0.11.1. For an earlier binary, use the documentation for that release.
 
 ## Start a New Configuration
 

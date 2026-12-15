@@ -1,5 +1,5 @@
 ---
-name: review-loadout-v0-2
+name: review-loadout
 description: Review Loadout changes and pull requests against current contracts, architecture boundaries, and test evidence. Use for behavior, safety, schema, state, or CLI reviews.
 ---
 

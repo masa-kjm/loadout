@@ -1,5 +1,5 @@
 ---
-name: test-design-loadout-v0-2
+name: test-design-loadout
 description: Design Loadout test evidence from current contracts. Use for lifecycle, filesystem, state, recovery, CLI, or platform test planning.
 ---
 

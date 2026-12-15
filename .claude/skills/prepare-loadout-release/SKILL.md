@@ -19,7 +19,7 @@ Read [the release contract](references/release-contract.md) before deciding whic
 
 Use the adjacent metadata checker for the intended tag. Read [release validation](references/release-validation.md) before running it or interpreting its result.
 
-Review the complete diff against the release contract. For behavior or platform changes, also use `review-loadout-v0-2`.
+Review the complete diff against the release contract. For behavior or platform changes, also use `review-loadout`.
 
 ## Complete only with explicit authority
 

@@ -16,8 +16,20 @@ impl ResolvedPath {
     pub(crate) fn new(path: impl Into<PathBuf>) -> Result<Self, ResolvedPathError> {
         let original = path.into();
         #[cfg(windows)]
-        let original = normalize_windows_path(original)?;
+        let original = normalize_windows_path(original, false)?;
 
+        Self::from_normal_path(original)
+    }
+
+    /// Resolves an already-bound relative configuration selection with optional current-directory components.
+    #[cfg(windows)]
+    pub(crate) fn from_bound_relative_configuration(
+        path: PathBuf,
+    ) -> Result<Self, ResolvedPathError> {
+        Self::from_normal_path(normalize_windows_path(path, true)?)
+    }
+
+    fn from_normal_path(original: PathBuf) -> Result<Self, ResolvedPathError> {
         if !original.is_absolute() {
             return Err(ResolvedPathError::NotAbsolute { path: original });
         }
@@ -82,7 +94,10 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
 
 #[cfg(windows)]
-fn normalize_windows_path(original: PathBuf) -> Result<PathBuf, ResolvedPathError> {
+fn normalize_windows_path(
+    original: PathBuf,
+    allow_current_directory: bool,
+) -> Result<PathBuf, ResolvedPathError> {
     let raw = original
         .to_str()
         .ok_or_else(|| ResolvedPathError::UnsupportedWindowsPath {
@@ -106,7 +121,9 @@ fn normalize_windows_path(original: PathBuf) -> Result<PathBuf, ResolvedPathErro
         Some(Component::Prefix(prefix))
             if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::UNC(_, _))
     );
-    if !is_normal_prefix || !windows_components_are_supported(&normalized_separators) {
+    if !is_normal_prefix
+        || !windows_components_are_supported(&normalized_separators, allow_current_directory)
+    {
         return Err(ResolvedPathError::UnsupportedWindowsPath { path: original });
     }
 
@@ -115,6 +132,7 @@ fn normalize_windows_path(original: PathBuf) -> Result<PathBuf, ResolvedPathErro
         match component {
             Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
             Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir if allow_current_directory => {}
             Component::CurDir | Component::ParentDir => {
                 return Err(ResolvedPathError::UnsupportedWindowsPath { path: original });
             }
@@ -171,7 +189,7 @@ fn long_windows_path(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn windows_components_are_supported(path: &str) -> bool {
+fn windows_components_are_supported(path: &str, allow_current_directory: bool) -> bool {
     let Some(remainder) = path.strip_prefix(r"\\").or_else(|| {
         path.get(3..).filter(|_| {
             path.as_bytes().get(1) == Some(&b':') && path.as_bytes().get(2) == Some(&b'\\')
@@ -179,6 +197,7 @@ fn windows_components_are_supported(path: &str) -> bool {
     }) else {
         return false;
     };
+    let prefix_components = if path.starts_with(r"\\") { 2 } else { 0 };
     let mut components = remainder.split('\\').peekable();
     let mut count = 0;
     while let Some(component) = components.next() {
@@ -189,11 +208,14 @@ fn windows_components_are_supported(path: &str) -> bool {
             return false;
         }
         count += 1;
+        if allow_current_directory && count > prefix_components && component == "." {
+            continue;
+        }
         if !has_native_component_syntax(component) {
             return false;
         }
     }
-    count >= if path.starts_with(r"\\") { 2 } else { 0 }
+    count >= prefix_components
 }
 
 /// A single exact path component for a tree manifest or a handle-relative lookup.
@@ -481,6 +503,33 @@ mod tests {
             r"\\server",
         ] {
             assert!(ResolvedPath::new(path).is_err(), "{path:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bound_relative_configuration_only_allows_current_directory_components() {
+        let path = ResolvedPath::from_bound_relative_configuration(PathBuf::from(
+            r"\\server\share\.\.loadout\./.config.yaml",
+        ))
+        .unwrap();
+        assert_eq!(
+            path.as_path().as_os_str(),
+            r"\\server\share\.loadout\.config.yaml"
+        );
+
+        for path in [
+            r"\\server\.\share\config.yaml",
+            r"\\.\C:\.\config.yaml",
+            r"C:\.\..\config.yaml",
+            r"C:\.\CON.txt",
+            r"C:\.\config.yaml:stream",
+            r"C:\.\\config.yaml",
+        ] {
+            assert!(
+                ResolvedPath::from_bound_relative_configuration(PathBuf::from(path)).is_err(),
+                "{path:?}"
+            );
         }
     }
 

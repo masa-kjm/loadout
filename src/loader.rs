@@ -170,7 +170,7 @@ impl MachinePaths {
         };
         // Resolve parent traversal physically; never collapse '..' across a symlink.
         // Keep the final config filename so its containing directory remains the base.
-        let normalized = if bound.components().any(|part| part == Component::ParentDir) {
+        if bound.components().any(|part| part == Component::ParentDir) {
             let parent = bound
                 .parent()
                 .ok_or_else(|| LoadError::InvalidSelection(bound.clone()))?;
@@ -184,10 +184,14 @@ impl MachinePaths {
             return ResolvedPath::from_platform_canonicalized(canonical_parent.join(filename))
                 .map(ResolvedPath::into_path_buf)
                 .map_err(LoadError::Path);
-        } else {
-            bound
-        };
-        ResolvedPath::new(normalized)
+        }
+        #[cfg(windows)]
+        if !path.is_absolute() {
+            return ResolvedPath::from_bound_relative_configuration(bound)
+                .map(ResolvedPath::into_path_buf)
+                .map_err(LoadError::Path);
+        }
+        ResolvedPath::new(bound)
             .map(ResolvedPath::into_path_buf)
             .map_err(LoadError::Path)
     }

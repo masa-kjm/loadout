@@ -496,6 +496,47 @@ fn runtime_selection_and_default_config_fallback_resolve_their_own_bases() {
 }
 
 #[test]
+fn relative_configuration_selection_preserves_dot_prefixed_entries() {
+    let f = Fixture::new();
+    let cwd_entry = "cwd/.loadout/.config.yaml";
+    let runtime_entry = "config/loadout/.loadout/.config.yaml";
+    let home_entry = "home/.loadout/.config.yaml";
+    for entry in [cwd_entry, runtime_entry, home_entry] {
+        f.write(entry, "");
+    }
+    f.write(
+        "config/loadout/loadout.yaml",
+        "schema_version: 1\nconfig_path: ./.loadout/./.config.yaml\n",
+    );
+
+    let mut cases = vec![
+        (vec!["config", "path"], runtime_entry),
+        (
+            vec!["config", "path", "--config", "./.loadout/./.config.yaml"],
+            cwd_entry,
+        ),
+        (
+            vec!["config", "path", "--config", "~/./.loadout/.config.yaml"],
+            home_entry,
+        ),
+    ];
+    if cfg!(windows) {
+        cases.push((
+            vec!["config", "path", "--config", r".\.loadout\.\.config.yaml"],
+            cwd_entry,
+        ));
+    }
+    for (args, entry) in cases {
+        let output = f.run(&args);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim_end(),
+            f.path(entry).to_str().unwrap(),
+        );
+    }
+}
+
+#[test]
 fn selected_root_validation_and_argument_rejections() {
     let f = Fixture::new();
     f.environment(None);

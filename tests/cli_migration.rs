@@ -210,7 +210,14 @@ fn one_confirmed_command_migrates_state_and_profiles_to_default_generation() {
     fixture.profile("base", 3);
     fixture.profile("middle", 4);
     let target_before = fs::read(fixture.root.join("home/managed-target")).unwrap();
-    let output = fixture.run(&["migrate", "--config", "../portable/config.yaml", "--yes"]);
+    let mut command = fixture.command();
+    command.current_dir(fixture.root.join("portable")).args([
+        "migrate",
+        "--config",
+        "./config.yaml",
+        "--yes",
+    ]);
+    let output = child::run(command, &fixture.root);
     let report = text(&output);
     assert_eq!(output.status.code(), Some(0), "{report}");
     assert!(

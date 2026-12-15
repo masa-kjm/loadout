@@ -40,8 +40,11 @@ impl Fixture {
         command
             .current_dir(&self.root)
             .env("HOME", self.root.join("home"))
+            .env("USERPROFILE", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("runtime-config"))
-            .env("XDG_STATE_HOME", self.root.join("runtime-state"));
+            .env("XDG_STATE_HOME", self.root.join("runtime-state"))
+            .env("APPDATA", self.root.join("runtime-config"))
+            .env("LOCALAPPDATA", self.root.join("runtime-state"));
         command
     }
 }
@@ -95,7 +98,7 @@ fn init_creates_a_bundle_that_validate_can_select_explicitly() {
 
     let validation = fixture
         .command()
-        .args(["validate", "--config", ".loadout/config.yaml"])
+        .args(["validate", "--config", "./.loadout/config.yaml"])
         .output()
         .unwrap();
     assert!(validation.status.success(), "{validation:?}");

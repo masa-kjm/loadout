@@ -55,6 +55,8 @@ Structural validation rejects components beyond the applicable native upper boun
 
 On Linux/ext4, reject `user.*` attributes on files or directories. The kernel's administrator-only `trusted.*` namespace falls outside the protected user-payload scope, including when the process can inspect it. Recognized filesystem-managed ACL attributes are excluded metadata. A query failure or an attribute whose classification cannot be proved blocks the observation.
 
+On Windows/NTFS, treat extended attributes in the [kernel-managed `$Kernel.` namespace](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/kernel-extended-attributes) as system metadata. Do not copy or fingerprint them. Accept an entry only after checking its full EA list. A user EA or a named data stream blocks the observation, as does an incomplete or unclassifiable EA result.
+
 ## Ownership and Path Conflicts
 
 The [Known effect](state-and-recovery.md#current-state-schema) represents the last verified final Target. Ownership attaches to the resource's entire Target tree. A destructive step requires recorded ownership and fresh proof of the applicable expected tree or entry. A matching tree without matching Known is unmanaged, even when its digest equals the Source fingerprint.

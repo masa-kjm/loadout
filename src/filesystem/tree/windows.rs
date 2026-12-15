@@ -12,8 +12,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FileFsDeviceInformation, NtFlushBuffersFileEx, NtQueryEaFile, NtQueryVolumeInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_HANDLE_EOF, ERROR_NO_MORE_FILES, HANDLE, RtlNtStatusToDosError, STATUS_NO_EAS_ON_FILE,
-    STATUS_NO_MORE_EAS,
+    ERROR_HANDLE_EOF, ERROR_NO_MORE_FILES, HANDLE, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW,
+    STATUS_NO_EAS_ON_FILE, STATUS_NO_MORE_EAS, STATUS_SUCCESS,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
@@ -259,25 +259,90 @@ pub(super) fn require_primary_payload(file: &File) -> Result<(), EntryError> {
         Err(error) => return Err(error.into()),
     }
 
-    let mut status = IO_STATUS_BLOCK::default();
-    // SAFETY: The handle and aligned result buffer remain valid throughout the synchronous EA query.
-    let result = unsafe {
-        NtQueryEaFile(
-            file.as_raw_handle() as HANDLE,
-            &mut status,
-            buffer.0.as_mut_ptr().cast(),
-            size_of_val(buffer.0.as_slice()) as u32,
-            true,
-            ptr::null(),
-            0,
-            ptr::null(),
-            true,
-        )
-    };
-    match result {
-        STATUS_NO_EAS_ON_FILE | STATUS_NO_MORE_EAS => Ok(()),
-        result if result >= 0 => Err(EntryError::Unsafe(UnsafeTreeEntry::ExtraPayload)),
-        result => Err(nt_error(result).into()),
+    let mut restart = true;
+    loop {
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: The handle and aligned result buffer stay valid throughout the synchronous query.
+        let result = unsafe {
+            NtQueryEaFile(
+                file.as_raw_handle() as HANDLE,
+                &mut status,
+                buffer.0.as_mut_ptr().cast(),
+                size_of_val(buffer.0.as_slice()) as u32,
+                false,
+                ptr::null(),
+                0,
+                ptr::null(),
+                restart,
+            )
+        };
+        match result {
+            STATUS_NO_EAS_ON_FILE | STATUS_NO_MORE_EAS if restart => return Ok(()),
+            STATUS_SUCCESS | STATUS_BUFFER_OVERFLOW => {
+                let bytes = buffer
+                    .bytes()
+                    .get(..status.Information)
+                    .ok_or_else(invalid_ea)?;
+                require_kernel_eas(bytes)?;
+                if result == STATUS_SUCCESS {
+                    return Ok(());
+                }
+                // An overflowing query returns complete records and advances the handle's cursor.
+                restart = false;
+            }
+            result => {
+                return Err(context("query NTFS extended attributes", nt_error(result)).into());
+            }
+        }
+    }
+}
+
+fn invalid_ea() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid NTFS extended attribute record",
+    )
+}
+
+fn require_kernel_eas(mut bytes: &[u8]) -> Result<(), EntryError> {
+    const KERNEL_PREFIX: &[u8] = b"$Kernel.";
+    loop {
+        // FILE_FULL_EA_INFORMATION starts with a fixed eight-byte header.
+        let &[a, b, c, d, flags, name_len, lo, hi] =
+            bytes.first_chunk::<8>().ok_or_else(invalid_ea)?;
+        let next = u32::from_le_bytes([a, b, c, d]) as usize;
+        let name_end = 8 + usize::from(name_len);
+        let end = name_end + 1 + usize::from(u16::from_le_bytes([lo, hi]));
+        let padded_end = end.next_multiple_of(4);
+        if !matches!(flags, 0 | 0x80)
+            || name_len == 0
+            || end > bytes.len()
+            || bytes[name_end] != 0
+            || (next == 0 && bytes.len() > padded_end)
+            || (next != 0 && (next != padded_end || next >= bytes.len()))
+        {
+            return Err(invalid_ea().into());
+        }
+        let name = &bytes[8..name_end];
+        if name
+            .iter()
+            .any(|byte| byte.is_ascii_control() || b"\\/:*?\"<>|,+=[];".contains(byte))
+        {
+            return Err(invalid_ea().into());
+        }
+        // NTFS reserves the $Kernel. namespace for EAs set by kernel-mode components.
+        if name.len() <= KERNEL_PREFIX.len()
+            || !name[..KERNEL_PREFIX.len()].eq_ignore_ascii_case(KERNEL_PREFIX)
+        {
+            return Err(EntryError::Unsafe(UnsafeTreeEntry::ExtraPayload));
+        }
+        if !name.is_ascii() {
+            return Err(invalid_ea().into());
+        }
+        if next == 0 {
+            return Ok(());
+        }
+        bytes = &bytes[next..];
     }
 }
 
@@ -303,8 +368,14 @@ impl QueryBuffer {
         {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: The fully initialized buffer owns length bytes and the slice borrows it.
-        Ok(unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), length) })
+        Ok(self.bytes())
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: The fully initialized buffer owns these bytes and the slice borrows it.
+        unsafe {
+            std::slice::from_raw_parts(self.0.as_ptr().cast(), size_of_val(self.0.as_slice()))
+        }
     }
 }
 
@@ -348,4 +419,76 @@ fn name_record(
 fn nt_error(status: i32) -> io::Error {
     // SAFETY: This converts the numeric NTSTATUS returned by the preceding system call.
     io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ea_record(name: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0, 0, 0, 0, 0, name.len() as u8, 1, 0];
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(&[0, 42]);
+        bytes
+    }
+
+    fn ea_pair(first: &[u8], second: &[u8]) -> Vec<u8> {
+        let mut bytes = ea_record(first);
+        let next = bytes.len().next_multiple_of(4);
+        bytes.resize(next, 0);
+        bytes[..4].copy_from_slice(&(next as u32).to_le_bytes());
+        bytes.extend(ea_record(second));
+        bytes
+    }
+
+    #[test]
+    fn ntfs_extended_attributes_accept_kernel_metadata_only() {
+        require_kernel_eas(&ea_pair(
+            b"$KERNEL.PURGE.CS00A0000",
+            b"$Kernel.Purge.Sec.FileHash",
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn ntfs_extended_attributes_reject_user_payload_anywhere_in_the_list() {
+        let kernel = b"$KERNEL.PURGE.SEC.FILEHASH";
+        let user = b"$KERNEL-LIKE.USER";
+        for bytes in [
+            ea_record(user),
+            ea_pair(kernel, user),
+            ea_pair(user, kernel),
+        ] {
+            assert!(matches!(
+                require_kernel_eas(&bytes),
+                Err(EntryError::Unsafe(UnsafeTreeEntry::ExtraPayload))
+            ));
+        }
+    }
+
+    #[test]
+    fn ntfs_extended_attributes_reject_incomplete_and_malformed_records() {
+        let kernel = b"$KERNEL.PURGE.SEC.FILEHASH";
+        let mut invalid_offset = ea_pair(kernel, kernel);
+        invalid_offset[0] = 4;
+        let mut hidden_trailing_entry = ea_pair(kernel, kernel);
+        hidden_trailing_entry[..4].fill(0);
+        let mut truncated = ea_pair(kernel, kernel);
+        truncated.pop();
+        let mut unterminated = ea_record(kernel);
+        unterminated[8 + kernel.len()] = 1;
+        for bytes in [
+            vec![],
+            invalid_offset,
+            hidden_trailing_entry,
+            truncated,
+            unterminated,
+            ea_record(b"$KERNEL.bad\0name"),
+        ] {
+            assert!(matches!(
+                require_kernel_eas(&bytes),
+                Err(EntryError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+            ));
+        }
+    }
 }

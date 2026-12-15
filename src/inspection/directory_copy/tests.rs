@@ -333,6 +333,40 @@ mod linux {
 
 #[cfg(windows)]
 #[test]
+fn native_directory_copy_rejects_ntfs_user_extended_attributes() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::Storage::FileSystem::NtSetEaFile;
+    use windows_sys::Win32::Foundation::STATUS_SUCCESS;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.tree().as_path()).unwrap();
+    let file = fixture.tree().as_path().join("payload");
+    fs::write(&file, b"contents").unwrap();
+    complete(fixture.observe());
+
+    let handle = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    #[repr(align(4))]
+    struct AlignedEa([u8; 14]);
+    // FILE_FULL_EA_INFORMATION with no next entry, a four-byte name and a one-byte value.
+    let ea = AlignedEa([0, 0, 0, 0, 0, 4, 1, 0, b'T', b'E', b'S', b'T', 0, 1]);
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: The handle, aligned record and status buffer remain valid for the synchronous call.
+    let result = unsafe {
+        NtSetEaFile(
+            handle.as_raw_handle().cast(),
+            &mut status,
+            ea.0.as_ptr().cast(),
+            ea.0.len() as u32,
+        )
+    };
+    assert_eq!(result, STATUS_SUCCESS, "NtSetEaFile returned {result:#x}");
+    drop(handle);
+    assert_unsafe(fixture.observe(), &file, UnsafeTreeEntry::ExtraPayload);
+}
+
+#[cfg(windows)]
+#[test]
 #[cfg_attr(target_os = "macos", ignore = "run during native APFS conformance")]
 fn native_directory_copy_rejects_ntfs_case_alias_stream_sharing_denial_and_junction() {
     use std::os::windows::fs::OpenOptionsExt;

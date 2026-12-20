@@ -38,8 +38,8 @@ $runner = '.\tests\e2e\windows\sandbox\test.ps1'
 & $runner -Mode auto -Build
 & $runner -Mode auto -Release v0.10.4
 $imports = @(
-    @{ Source = 'C:\fixtures\notes file.txt'; Destination = 'notes/notes file.txt' }
-    @{ Source = 'C:\fixtures\sample folder'; Destination = 'samples' }
+    @{ Source = 'C:\fixtures\notes_file.txt'; Destination = 'notes/notes_file.txt' }
+    @{ Source = 'C:\fixtures\sample_folder'; Destination = 'samples' }
 )
 & $runner -Mode manual -Binary 'C:\build\loadout.exe' -Import $imports
 & $runner -Mode auto -Build -Scenario migration

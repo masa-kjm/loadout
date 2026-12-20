@@ -220,7 +220,6 @@ function New-SandboxConfiguration([string]$InputRoot, [string]$OutputRoot, [stri
     <MappedFolder><HostFolder/><SandboxFolder>C:\loadout-input</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder>
     <MappedFolder><HostFolder/><SandboxFolder>C:\loadout-output</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder>
   </MappedFolders>
-  <LogonCommand><Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\loadout-input\run-in-sandbox.ps1</Command></LogonCommand>
 </Configuration>
 '@
     $xml.SelectSingleNode('/Configuration/MappedFolders/MappedFolder[1]/HostFolder').InnerText = $InputRoot
@@ -257,7 +256,7 @@ function Read-GuestResult([string]$Output, [hashtable]$Expected) {
         if ($logEntry.PSIsContainer) { throw "Invalid log file: $log" }
     }
     $codes = @{ success = 0; assertion_failed = 1; initialization_failed = 2 }
-    if ($result.format_version -isnot [int] -or $result.format_version -ne 1 -or
+    if ($result.format_version -isnot [long] -or $result.format_version -ne 1 -or
         $result.run_id -cne $Expected.run_id -or $result.mode -cne $Expected.mode -or $result.scenario -cne $Expected.scenario -or
         $result.requested_tag -cne $Expected.requested_tag -or $result.target -cne $Expected.target -or
         $result.toolchain -cne $Expected.toolchain -or (Split-Path -Leaf $result.workspace) -cne "loadout-e2e-$($Expected.run_id)" -or

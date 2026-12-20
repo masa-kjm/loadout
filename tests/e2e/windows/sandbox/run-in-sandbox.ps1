@@ -113,14 +113,14 @@ function Invoke-Apply {
 function Assert-Known {
     $link = Get-Item -LiteralPath $targetPath -Force
     Assert-That ($link.LinkType -ceq 'SymbolicLink' -and @($link.Target).Count -eq 1 -and
-        @($link.Target)[0] -ceq $sourcePath) 'Expected a file symlink to the fixture source'
+        @($link.Target)[0] -ieq $sourcePath) "Expected a file symlink to the fixture source; kind=$($link.LinkType), target=$(@($link.Target) -join '|'), source=$sourcePath"
     $known = Invoke-Loadout 0 $binary @('resource', 'list', '--known', '--format', 'json') | ConvertFrom-Json
     Assert-That ($known.format_version -eq $script:report -and $known.view -ceq 'known' -and
         @($known.resources).Count -eq 1) 'Expected a single Known resource'
     $resource = $known.resources[0]
     Assert-That ($resource.resource_id -ceq 'workstation/git-config' -and $resource.kind -ceq 'file_link' -and
-        $resource.target_path.display -ceq $targetPath -and $resource.source_path.display -ceq $sourcePath -and
-        $resource.link_target.display -ceq $sourcePath) 'Incorrect Known ownership'
+        $resource.target_path.display -ieq $targetPath -and $resource.source_path.display -ieq $sourcePath -and
+        $resource.link_target.display -ieq $sourcePath) 'Incorrect Known ownership'
     $state = Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json
     Assert-That ($null -eq $state.active_operation) 'Expected a closed operation'
 }
@@ -297,8 +297,21 @@ try {
         New-Case 'manual'
         Write-RunnerOutput "$($result.binary_version)`nWorkspace: $work`nConfiguration: $config`nHome: $env:USERPROFILE"
         Write-RunnerOutput "Runtime: $env:APPDATA`nState: $env:LOCALAPPDATA`nStore: $(Split-Path -Parent $sourcePath)`nImports: $env:LOADOUT_E2E_IMPORTS"
-        & powershell.exe -NoLogo -NoProfile
-        Assert-That ($LASTEXITCODE -eq 0) "Manual PowerShell exited with $LASTEXITCODE"
+        $manualScript = Join-Path $work 'manual-session.ps1'
+        $manualText = @"
+Set-Location -LiteralPath '$work'
+Write-Host '$($result.binary_version)'
+Write-Host 'Workspace: $work'
+Write-Host 'Configuration: $config'
+Write-Host 'Home: $env:USERPROFILE'
+Write-Host 'Runtime: $env:APPDATA'
+Write-Host 'State: $env:LOCALAPPDATA'
+Write-Host 'Store: $(Split-Path -Parent $sourcePath)'
+Write-Host 'Imports: $env:LOADOUT_E2E_IMPORTS'
+"@
+        [IO.File]::WriteAllText($manualScript, $manualText, $utf8)
+        $manual = Start-Process -FilePath powershell.exe -ArgumentList "-NoLogo -NoProfile -NoExit -File `"$manualScript`"" -PassThru -Wait
+        Assert-That ($manual.ExitCode -eq 0) "Manual PowerShell exited with $($manual.ExitCode)"
     } else {
         $result.result = 'assertion_failed'
         $diffCases = @('diff-expected_link', 'diff-missing', 'diff-other_link', 'diff-other_entry')

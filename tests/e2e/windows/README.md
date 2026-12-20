@@ -1,22 +1,3 @@
-# Windows Sandbox Runner
+# Windows Sandbox runner
 
-This runner executes the current binary inside a disposable Windows Sandbox. It copies the shared fixture into an isolated configuration, state, home, and local-store tree before running the selected CLI scenario.
-
-## Requirements
-
-- Windows 10/11 Pro or Enterprise
-- Windows Sandbox enabled
-- A release binary at `target\release\loadout.exe`
-- PowerShell 5.1 or later
-
-## Usage
-
-From the repository root in PowerShell:
-
-```powershell
-.\tests\e2e\windows\sandbox\test.ps1 all
-.\tests\e2e\windows\sandbox\test.ps1 -Scenario smoke -Build
-.\tests\e2e\windows\sandbox\test.ps1 shell
-```
-
-`shell` prepares the isolated fixture environment and keeps the Sandbox open for manual commands. The generated `loadout.wsb` file and sandbox logs are ignored. The template and scripts are version-controlled; fixture inputs remain under `tests/fixtures/`.
+Run [`sandbox/test.ps1`](sandbox/test.ps1) from a Windows desktop PowerShell. See the [E2E guide](../README.md) for prerequisites, commands, imports, and results.

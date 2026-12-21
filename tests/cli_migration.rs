@@ -14,11 +14,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const FORMAT_VERSION: u32 = if CURRENT_MANAGED_GENERATION == 8 {
-    2
-} else {
-    1
-};
+const FORMAT_VERSION: u32 = 3;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -115,7 +111,7 @@ impl Fixture {
             ),
             5 => "{\"schema_version\":5,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
             6 => "{\"schema_version\":6,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
-            7 | 8 => format!(
+            7..=9 => format!(
                 "{{\"schema_version\":{generation},\"resources\":{{}},\"applied_lifecycle_topology\":{{\"current\":[],\"historical\":[]}},\"active_operation\":null,\"manual_resolutions\":[]}}"
             ),
             _ => panic!("unsupported fixture generation"),
@@ -129,7 +125,7 @@ fn current_profile(body: &str) -> String {
 }
 
 fn current_operation(mut operation: serde_json::Value) -> serde_json::Value {
-    if CURRENT_MANAGED_GENERATION == 8 {
+    if CURRENT_MANAGED_GENERATION >= 8 {
         operation["schema_version"] = serde_json::json!(CURRENT_MANAGED_GENERATION);
     }
     operation

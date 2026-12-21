@@ -4,14 +4,14 @@
 
 Directory Copy materializes a dedicated directory below the user's home from a real directory in a configured local store. The store is read-only throughout the lifecycle. Loadout treats the complete tree as one resource for ownership, drift decisions, scheduling, and Known state. Updates replace the whole tree. Removing the declaration withdraws the whole tree when the recorded ownership is freshly verified. A Source entry deleted since the last apply disappears from Target on successful replacement. A manual addition, change, or deletion inside Target blocks replacement and withdrawal, including when Source has also changed. Inspection reports which relative paths changed within the tree.
 
-Initial scope excludes reverse sync, merge, incremental updates, descendant ownership, adoption, metadata synchronization, relocation, effect and identity handoffs, rollback, and operator commands for state repair. The existing Directory Link effect keeps its own contract. An implementation may optimize how it establishes a complete observation without changing the equality or ownership rules.
+Initial scope excludes reverse sync, merge, incremental updates, descendant ownership, metadata synchronization, relocation, effect and identity handoffs, rollback, and operator commands for state repair. The existing Directory Link effect keeps its own contract. An implementation may optimize how it establishes a complete observation without changing the equality or ownership rules.
 
 ## Declaration and Resolution
 
 Schema 8 adds `(directory, copy)` to the closed set of file property pairs. All fields below are required and unknown fields are errors. Profile composition, parameter substitution, fully qualified identity, and ordering declarations follow [Profiles](profiles.md). Store binding and path syntax follow [Configuration](configuration.md) and the shared [file path contract](file-link.md#source-resolution).
 
 ```yaml
-schema_version: 8
+schema_version: 9
 id: workstation
 resources:
   editor-config:
@@ -68,6 +68,8 @@ Treat a Directory Copy Target as a subtree claim. Block identical paths and ance
 Reject a Directory Copy Target that equals, contains, or lies within a protected store, runtime configuration directory, or state directory. Reject a Target equal to or containing a protected runtime configuration, environment configuration, or discovered profile file. Protect the same areas against all temporary paths and mutations. Detection compares path components. Static validation rejects provable lexical conflicts. Lifecycle inspection and preflight detect additional physical conflicts and aliases under destination name semantics. Read-only queries use only the claims and filesystem observations in their command's read set. If relevant physical safety or disjointness cannot be established, block. Temporary paths must also be disjoint from other resource claims and must be checked before creation or cleanup.
 
 The [mutation safety context](lifecycle.md#mutation-safety-context) fixes the protected and competing claims for each apply pass.
+
+[Explicit adoption](adoption.md) requires complete equality of the canonical Source and Target manifests and the same lexical and physical claim checks.
 
 ## Planning Transitions
 

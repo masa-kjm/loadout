@@ -147,7 +147,7 @@ fn select(
     }
 }
 
-fn desired_effect(
+pub(super) fn desired_effect(
     desired: &ResolvedDirectoryCopy,
 ) -> Result<KnownDirectoryCopy, DirectoryCopyBlockReason> {
     Ok(KnownDirectoryCopy {

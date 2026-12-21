@@ -59,6 +59,15 @@ impl ClaimContext {
 
     /// Reopens the fixed claim set at the boundary that consumes this proof.
     pub(crate) fn verify_disjoint(&self, file: &FileClaim) -> Result<(), ClaimIssue> {
+        self.verify_claim(file, false)
+    }
+
+    /// An unmanaged effect needs proof against every file and protected claim.
+    pub(crate) fn verify_adoption_claim(&self, file: &FileClaim) -> Result<(), ClaimIssue> {
+        self.verify_claim(file, true)
+    }
+
+    fn verify_claim(&self, file: &FileClaim, adoption: bool) -> Result<(), ClaimIssue> {
         if !self.files.contains(file) {
             return Err(issue(
                 file,
@@ -69,8 +78,19 @@ impl ClaimContext {
         if let Some(conflict) = self.lexical_issues_for(file).next() {
             return Err(conflict);
         }
-        let mut files = self.relevant_files(file).peekable();
-        if !file.kind.tree() && !file.kind.temporary() && files.peek().is_none() {
+        let mut files = self
+            .files
+            .iter()
+            .filter(|other| {
+                *other != file
+                    && (adoption
+                        || file.kind.tree()
+                        || other.kind.tree()
+                        || file.kind.temporary()
+                        || other.kind.temporary())
+            })
+            .peekable();
+        if !adoption && !file.kind.tree() && !file.kind.temporary() && files.peek().is_none() {
             return Ok(());
         }
         let path = file.path.as_path();
@@ -87,7 +107,7 @@ impl ClaimContext {
             file_traces.push((other_path, second));
         }
         let mut protected_traces = Vec::new();
-        if file.kind.tree() || file.kind.temporary() {
+        if adoption || file.kind.tree() || file.kind.temporary() {
             for other in &self.protected {
                 let pair = self
                     .trace_protected_pair(path, other)

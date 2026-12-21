@@ -28,7 +28,7 @@ The selected root instance is named by its profile ID.
 One profile file defines one profile.
 
 ```yaml
-schema_version: 8
+schema_version: 9
 id: workstation
 includes:
   - id: base
@@ -160,7 +160,7 @@ The lifecycle specification determines whether that change creates, replaces, re
 ## Current Profile Schema
 
 This section defines the profile schema for every normal lifecycle, validation, dry-run, and inspection command that reads a profile.
-A current profile has `schema_version: 8`; every earlier version and every unknown future version are invalid.
+A current profile has `schema_version: 9`; every earlier version and every unknown future version are invalid.
 Loadout rejects that version mismatch before it resolves a store source, normalizes a target, observes a target, creates a plan, recovers an operation, or writes state.
 
 The profile object, include objects, resource envelope, and resource `properties` objects reject unknown fields at every level.
@@ -179,10 +179,10 @@ The `directory_link` declaration and resolution rules are defined by [Directory 
 The closed task declaration, execution forms, validation, and hash inputs are defined by [Tasks](task.md#declaration-and-resolution). Tasks have no target path; they retain the same resource identity, composition, effective phase, and dependency rules below. Task effect-key collision checks do not replace file target-path collision checks.
 
 Normal commands do not decode an older profile for conversion or provide an implicit migration path.
-The explicit schema-3-to-4-to-5-to-6-to-7-to-8 authoring operation is defined by [Migration](migration.md).
+The explicit schema-3-to-4-to-5-to-6-to-7-to-8-to-9 authoring operation is defined by [Migration](migration.md).
 An invalid version is a validation diagnostic, not an input from which a target or existing effect may be inspected or adopted.
 
-Task parameter references retain their schema-7 declaration and binding rules. Schema-7 environments reach schema 8 through explicit [migration](migration.md).
+Task parameter references retain their schema-7 declaration and binding rules. Schema-7 environments reach schema 9 through explicit [migration](migration.md).
 
 ## Schema-6 Orchestration
 

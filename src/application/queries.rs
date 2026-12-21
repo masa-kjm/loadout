@@ -514,7 +514,7 @@ pub(crate) fn prepare_task_plan_request(
     .map_err(QueryError::TaskRequest)
 }
 
-fn observe_desired_task(
+pub(super) fn observe_desired_task(
     task: &crate::domain::task::ResolvedTask,
     resolved: Option<&ResolvedApplyInput>,
     allowed: bool,
@@ -542,7 +542,7 @@ fn observe_desired_task(
     };
     let excluded = resolved.task_artifact_exclusions().chain(
         known
-            .resources()
+            .variants()
             .map(|resource| resource.target_path().as_path()),
     );
     let Ok(disposable) = DisposableTaskArtifacts::new(excluded) else {
@@ -683,7 +683,7 @@ fn validate_configuration(
     context: &ResolverContext,
     configuration: EnvironmentConfig,
 ) -> Result<EnvironmentConfig, QueryError> {
-    if crate::schema_generation::CURRENT_MANAGED_GENERATION == 8 {
+    if crate::schema_generation::CURRENT_MANAGED_GENERATION >= 8 {
         return directory_copy::validate_configuration(context, configuration);
     }
     if let Some(default_profile) = configuration.default_profile() {

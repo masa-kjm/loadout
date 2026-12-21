@@ -32,6 +32,7 @@ static NEXT_REPLACEMENT_NONCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MigrationPublicationFault {
     Replace,
+    TaskDirectoryFlush,
     PostPublicationValidation,
 }
 
@@ -443,14 +444,45 @@ impl MigrationLockedStateRepository {
         candidate: &[u8],
         validate: impl Fn(&[u8]) -> Result<(), String>,
     ) -> Result<(), StateRepositoryError> {
+        self.publish_mixed_candidate(expected_source, candidate, validate, flush_state_directory)
+    }
+
+    pub(super) fn publish_adoption_candidate(
+        &self,
+        expected_source: Option<&[u8]>,
+        candidate: &[u8],
+        validate: impl Fn(&[u8]) -> Result<(), String>,
+    ) -> Result<(), StateRepositoryError> {
+        #[cfg(unix)]
+        let flush = flush_state_directory;
+        #[cfg(windows)]
+        let flush = crate::filesystem::tree::flush_ntfs_directory;
+        #[cfg(windows)]
+        flush(self.repository.state_directory.as_ref()).map_err(|source| {
+            StateRepositoryError::StateWritePreflight {
+                state_directory: self.repository.state_directory.as_ref().to_path_buf(),
+                source,
+            }
+        })?;
+        self.publish_mixed_candidate(expected_source, candidate, validate, flush)
+    }
+
+    fn publish_mixed_candidate(
+        &self,
+        expected_source: Option<&[u8]>,
+        candidate: &[u8],
+        validate: impl Fn(&[u8]) -> Result<(), String>,
+        flush_directory: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), StateRepositoryError> {
         let state_path = self.repository.state_file_path();
         let check_source = || -> Result<(), StateRepositoryError> {
             let actual = self.read_task_source()?;
             if actual.as_deref() != expected_source {
-                return Err(StateRepositoryError::Commit(CommitError::MigrationCheck {
-                    path: state_path.clone(),
-                    source: io::Error::other("task state changed under the lock"),
-                }));
+                return Err(StateRepositoryError::Commit(
+                    CommitError::TaskSourceChanged {
+                        path: state_path.clone(),
+                    },
+                ));
             }
             if actual.is_some() {
                 let metadata = fs::symlink_metadata(&state_path).map_err(|source| {
@@ -476,15 +508,23 @@ impl MigrationLockedStateRepository {
         })?;
         check_source()?;
         let temporary_path = migration_temporary_path(&self.repository)?;
-        let result = (|| {
-            let mut temporary = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary_path)
-                .map_err(|source| CommitError::TemporaryCreate {
+        let mut temporary = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
+            .map_err(|source| CommitError::TemporaryCreate {
+                path: temporary_path.clone(),
+                source,
+            })?;
+        let identity =
+            crate::filesystem::EntryIdentity::from_file(&temporary).map_err(|source| {
+                CommitError::MigrationCheck {
                     path: temporary_path.clone(),
                     source,
-                })?;
+                }
+            })?;
+        let mut replaced = false;
+        let result = (|| -> Result<(), StateRepositoryError> {
             temporary
                 .write_all(candidate)
                 .map_err(|source| CommitError::TemporaryWrite {
@@ -497,7 +537,6 @@ impl MigrationLockedStateRepository {
                     path: temporary_path.clone(),
                     source,
                 })?;
-            drop(temporary);
             let reopened = read_task_plain_file(&temporary_path).map_err(|source| {
                 CommitError::MigrationCheck {
                     path: temporary_path.clone(),
@@ -505,19 +544,23 @@ impl MigrationLockedStateRepository {
                 }
             })?;
             if reopened != candidate {
-                return Err(CommitError::MigrationCheck {
+                return Err(StateRepositoryError::Commit(CommitError::MigrationCheck {
                     path: temporary_path.clone(),
                     source: io::Error::other("task temporary state bytes changed"),
-                });
+                }));
             }
             validate(&reopened).map_err(|message| CommitError::MigrationCheck {
                 path: temporary_path.clone(),
                 source: io::Error::other(message),
             })?;
-            check_source().map_err(|error| CommitError::MigrationCheck {
-                path: state_path.clone(),
-                source: io::Error::other(error.to_string()),
-            })?;
+            check_source()?;
+            if !identity.matches_path(&temporary_path) {
+                return Err(CommitError::MigrationCheck {
+                    path: temporary_path.clone(),
+                    source: io::Error::other("task temporary state identity changed"),
+                }
+                .into());
+            }
             #[cfg(test)]
             migration_publication_boundary(MigrationPublicationFault::Replace).map_err(
                 |source| CommitError::StateReplacement {
@@ -533,7 +576,15 @@ impl MigrationLockedStateRepository {
                     source,
                 }
             })?;
-            flush_state_directory(self.repository.state_directory.as_ref()).map_err(|source| {
+            replaced = true;
+            #[cfg(test)]
+            migration_publication_boundary(MigrationPublicationFault::TaskDirectoryFlush).map_err(
+                |source| CommitError::DirectoryFlushAfterReplacement {
+                    state_directory: self.repository.state_directory.as_ref().to_path_buf(),
+                    source,
+                },
+            )?;
+            flush_directory(self.repository.state_directory.as_ref()).map_err(|source| {
                 CommitError::DirectoryFlushAfterReplacement {
                     state_directory: self.repository.state_directory.as_ref().to_path_buf(),
                     source,
@@ -547,10 +598,10 @@ impl MigrationLockedStateRepository {
                 })?;
             Ok(())
         })();
-        if result.is_err() && fs::symlink_metadata(&temporary_path).is_ok() {
+        if result.is_err() && !replaced && identity.matches_path(&temporary_path) {
             let _ = fs::remove_file(&temporary_path);
         }
-        result.map_err(StateRepositoryError::Commit)
+        result
     }
 
     /// Reads opaque legacy bytes while holding the exclusive state lock.
@@ -2079,6 +2130,9 @@ pub(crate) enum CommitError {
         path: PathBuf,
         source: io::Error,
     },
+    TaskSourceChanged {
+        path: PathBuf,
+    },
     MigrationPostPublication {
         path: PathBuf,
         source: io::Error,
@@ -2178,6 +2232,13 @@ impl fmt::Display for CommitError {
                 "migration state check failed for {}: {source}",
                 path.display()
             ),
+            Self::TaskSourceChanged { path } => {
+                write!(
+                    formatter,
+                    "state changed under the lock at {}",
+                    path.display()
+                )
+            }
             Self::MigrationPostPublication { path, source } => write!(
                 formatter,
                 "migration state publication could not be verified at {}: {source}",
@@ -2229,11 +2290,18 @@ impl std::error::Error for CommitError {
             | Self::DirectoryFlushAfterReplacement { source, .. } => Some(source),
             Self::TemporaryValidation { source, .. } => Some(source.as_ref()),
             Self::NonUnicodePath { .. }
+            | Self::TaskSourceChanged { .. }
             | Self::TemporaryNameExhausted { .. }
             | Self::UnsupportedOperationAction { .. } => None,
             #[cfg(test)]
             Self::Injected { .. } => None,
         }
+    }
+}
+
+impl From<CommitError> for StateRepositoryError {
+    fn from(error: CommitError) -> Self {
+        Self::Commit(error)
     }
 }
 
@@ -2407,6 +2475,66 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn adoption_publication_distinguishes_a_changed_snapshot_at_replacement() {
+        let fixture = TestStateDirectory::new();
+        let session = fixture.repository().acquire_exclusive_for_task().unwrap();
+        fs::write(fixture.state_file(), b"old").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let error = session
+            .publish_adoption_candidate(Some(b"old"), b"candidate", |_| {
+                checks.set(checks.get() + 1);
+                if checks.get() == 2 {
+                    fs::write(fixture.state_file(), b"externally changed").unwrap();
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StateRepositoryError::Commit(CommitError::TaskSourceChanged { .. })
+        ));
+        assert_eq!(
+            fs::read(fixture.state_file()).unwrap(),
+            b"externally changed"
+        );
+        assert_eq!(fs::read_dir(fixture.state_directory()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn adoption_publication_preserves_a_substituted_temporary_entry() {
+        let fixture = TestStateDirectory::new();
+        let session = fixture.repository().acquire_exclusive_for_task().unwrap();
+        fs::write(fixture.state_file(), b"old").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let substitution = std::cell::RefCell::new(None);
+        let error = session
+            .publish_adoption_candidate(Some(b"old"), b"candidate", |_| {
+                checks.set(checks.get() + 1);
+                if checks.get() == 2 {
+                    let path = fs::read_dir(fixture.state_directory())
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+                        .unwrap();
+                    fs::rename(&path, fixture.root.join("original")).unwrap();
+                    fs::write(&path, b"external").unwrap();
+                    *substitution.borrow_mut() = Some(path);
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StateRepositoryError::Commit(CommitError::MigrationCheck { .. })
+        ));
+        assert_eq!(
+            fs::read(substitution.into_inner().unwrap()).unwrap(),
+            b"external"
+        );
+        assert_eq!(fs::read(fixture.state_file()).unwrap(), b"old");
     }
 
     fn path(root: &str, leaf: &str) -> ResolvedPath {

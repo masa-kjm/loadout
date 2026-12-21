@@ -2566,3 +2566,7 @@ fn validate_reads_runtime_through_a_search_only_directory() {
     fs::set_permissions(&parent, original_permissions).unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
 }
+
+#[cfg(unix)]
+#[path = "task_acceptance/adoption.rs"]
+mod adoption;

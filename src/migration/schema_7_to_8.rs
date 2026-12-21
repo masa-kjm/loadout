@@ -11,12 +11,12 @@ pub(super) fn convert_profile(source: &str) -> Result<String, String> {
     ProfileDeclaration::parse_schema_seven(source).map_err(|error| error.to_string())?;
     let candidate = super::schema_4_to_5::replace_root_schema_version(source, '7', '8')
         .map_err(|error| error.to_string())?;
-    ProfileDeclaration::parse_generation(&candidate, ProfileGeneration::DirectoryCopyCandidate)
+    ProfileDeclaration::parse_generation(&candidate, ProfileGeneration::SchemaEight)
         .map_err(|error| error.to_string())?;
     Ok(candidate)
 }
 
-fn closed_state(source: &[u8]) -> Result<Value, String> {
+pub(super) fn closed_state(source: &[u8]) -> Result<Value, String> {
     crate::strict_json::reject_duplicate_keys(source).map_err(|error| error.to_string())?;
     let state: Value = serde_json::from_slice(source).map_err(|error| error.to_string())?;
     if state.get("active_operation") != Some(&Value::Null) {

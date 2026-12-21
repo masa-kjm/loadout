@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -19,15 +20,14 @@ def build_candidate(destination, managed_generation):
 
     generation = destination / "src" / "schema_generation.rs"
     contents = generation.read_text(encoding="utf-8")
-    declaration = "const CURRENT_MANAGED_GENERATION: u32 = {};"
-    target_generation = declaration.format(managed_generation)
-    other_generation = declaration.format(8 if managed_generation == 7 else 7)
-    if contents.count(other_generation) == 1 and target_generation not in contents:
-        generation.write_text(
-            contents.replace(other_generation, target_generation), encoding="utf-8"
-        )
-    elif contents.count(target_generation) != 1 or other_generation in contents:
+    updated, count = re.subn(
+        r"const CURRENT_MANAGED_GENERATION: u32 = [789];",
+        f"const CURRENT_MANAGED_GENERATION: u32 = {managed_generation};",
+        contents,
+    )
+    if count != 1:
         raise RuntimeError("unexpected managed generation in schema_generation.rs")
+    generation.write_text(updated, encoding="utf-8")
 
     target = destination / "target"
     subprocess.run(
@@ -46,6 +46,6 @@ def build_candidate(destination, managed_generation):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--generation", type=int, choices=(7, 8), default=8)
+    parser.add_argument("--generation", type=int, choices=(7, 8, 9), default=9)
     args = parser.parse_args()
     build_candidate(args.destination.resolve(), args.generation)

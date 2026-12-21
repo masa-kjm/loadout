@@ -126,7 +126,7 @@ impl Fixture {
 
     fn reopen(&self) -> TaskStateDocument {
         let bytes = std::fs::read(self.0.join("state/state.json")).unwrap();
-        TaskStateDocument::decode_directory_copy(&bytes, &self.0.join("state")).unwrap()
+        TaskStateDocument::decode(&bytes, &self.0.join("state")).unwrap()
     }
 }
 
@@ -141,7 +141,7 @@ fn verified_directory_copy_commits_only_its_recorded_known_and_topology() {
     use DirectoryCopyTransition::*;
     let fixture = Fixture::new();
     let final_effect = fixture.known("source", "new");
-    let mut locked = TaskLockedDocument::open_directory_copy(fixture.path("state")).unwrap();
+    let mut locked = TaskLockedDocument::open(fixture.path("state")).unwrap();
     locked
         .begin_directory_copy_operation(fixture.operation(None, &final_effect, true))
         .unwrap();
@@ -181,7 +181,7 @@ fn verified_directory_copy_commits_only_its_recorded_known_and_topology() {
         recorded.snapshot_bytes().unwrap()
     );
     drop(locked);
-    let mut locked = TaskLockedDocument::open_directory_copy(fixture.path("state")).unwrap();
+    let mut locked = TaskLockedDocument::open(fixture.path("state")).unwrap();
     assert!(
         locked
             .record_directory_copy_progress("tree", ClearGuard)
@@ -211,7 +211,7 @@ fn failed_missing_target_create_preserves_old_known_and_durable_guard() {
     let fixture = Fixture::new();
     let old = fixture.known("old-source", "old");
     let final_effect = fixture.known("new-source", "new");
-    let mut locked = TaskLockedDocument::open_directory_copy(fixture.path("state")).unwrap();
+    let mut locked = TaskLockedDocument::open(fixture.path("state")).unwrap();
     locked
         .transition(|state| {
             state.resources.insert(
@@ -303,7 +303,7 @@ fn failed_missing_target_create_preserves_old_known_and_durable_guard() {
 fn decoder_rejects_overlapping_known_and_recorded_temporary_claims() {
     let fixture = Fixture::new();
     let tree = fixture.known("source", "new");
-    let mut state = TaskStateDocument::empty_generation(DIRECTORY_COPY_STATE_SCHEMA);
+    let mut state = TaskStateDocument::empty();
     let file_member = |path: &str| {
         let file = crate::domain::file_link::ResolvedFileLink::new(
             FullyQualifiedResourceId::parse("base/link").unwrap(),
@@ -327,8 +327,7 @@ fn decoder_rejects_overlapping_known_and_recorded_temporary_claims() {
             .resources
             .insert("base/link".into(), file_member(path));
         assert_eq!(
-            TaskStateDocument::decode_directory_copy(&state.snapshot_bytes().unwrap(), &fixture.0,)
-                .is_ok(),
+            TaskStateDocument::decode(&state.snapshot_bytes().unwrap(), &fixture.0,).is_ok(),
             valid
         );
     }
@@ -341,15 +340,12 @@ fn decoder_rejects_overlapping_known_and_recorded_temporary_claims() {
         .resources
         .insert("base/link".into(), file_member("temporary/child"));
     let bytes = state.snapshot_bytes().unwrap();
-    let error = TaskStateDocument::decode_directory_copy(&bytes, &fixture.0).unwrap_err();
+    let error = TaskStateDocument::decode(&bytes, &fixture.0).unwrap_err();
     assert!(error.to_string().contains("path claims overlap"));
 
     let mut wire: Value = serde_json::from_slice(&bytes).unwrap();
     wire["active_operation"]["actions"]["tree"]["status"] = Value::String("succeeded".into());
-    assert!(
-        TaskStateDocument::decode_directory_copy(&serde_json::to_vec(&wire).unwrap(), &fixture.0,)
-            .is_err()
-    );
+    assert!(TaskStateDocument::decode(&serde_json::to_vec(&wire).unwrap(), &fixture.0,).is_err());
 }
 
 #[test]
@@ -400,7 +396,7 @@ fn candidate_requires_the_exact_stale_topology_before_recording_withdrawal() {
         &graph,
     )
     .unwrap();
-    let mut locked = TaskLockedDocument::open_directory_copy(fixture.path("state")).unwrap();
+    let mut locked = TaskLockedDocument::open(fixture.path("state")).unwrap();
     locked
         .transition(|state| {
             state.resources.insert(
@@ -439,7 +435,7 @@ fn candidate_requires_the_exact_stale_topology_before_recording_withdrawal() {
         .unwrap();
     locked.begin_directory_copy_operation(operation).unwrap();
     drop(locked);
-    let mut locked = TaskLockedDocument::open_directory_copy(fixture.path("state")).unwrap();
+    let mut locked = TaskLockedDocument::open(fixture.path("state")).unwrap();
     assert!(
         locked
             .record_directory_copy_progress("tree", DirectoryCopyTransition::Running)
@@ -509,7 +505,7 @@ fn withdrawal_preserves_the_other_members_of_a_shared_barrier() {
         &graph,
     )
     .unwrap();
-    let mut locked = TaskLockedDocument::open_directory_copy(fixture.path("state")).unwrap();
+    let mut locked = TaskLockedDocument::open(fixture.path("state")).unwrap();
     locked
         .transition(|state| {
             state.resources.insert(
@@ -537,7 +533,7 @@ fn withdrawal_preserves_the_other_members_of_a_shared_barrier() {
     let mut forged = locked.document().clone();
     forged.set_operation(operation.clone()).unwrap();
     assert!(
-        TaskStateDocument::decode_directory_copy(
+        TaskStateDocument::decode(
             &forged.snapshot_bytes().unwrap(),
             fixture.path("state").as_path(),
         )
@@ -718,7 +714,7 @@ fn assert_phase_predecessor_requires_a_graph_dependency_and_prior_success(
             PersistedRecordedAction::from_action(&file).unwrap(),
         )),
     );
-    let mut locked = TaskLockedDocument::open_directory_copy(fixture.path("state")).unwrap();
+    let mut locked = TaskLockedDocument::open(fixture.path("state")).unwrap();
     locked
         .transition(|state| {
             for entry in files.resources() {
@@ -754,7 +750,7 @@ fn assert_phase_predecessor_requires_a_graph_dependency_and_prior_success(
         forged.transition_directory_copy("tree", event).unwrap();
     }
     assert!(
-        TaskStateDocument::decode_directory_copy(
+        TaskStateDocument::decode(
             &forged.snapshot_bytes().unwrap(),
             fixture.path("state").as_path(),
         )
@@ -789,7 +785,7 @@ fn assert_phase_predecessor_requires_a_graph_dependency_and_prior_success(
                 .transition_directory_copy("tree", event)
                 .unwrap();
         }
-        let decoded = TaskStateDocument::decode_directory_copy(
+        let decoded = TaskStateDocument::decode(
             &empty_phase.snapshot_bytes().unwrap(),
             fixture.path("state").as_path(),
         );
@@ -866,7 +862,7 @@ fn assert_phase_predecessor_requires_a_graph_dependency_and_prior_success(
             premature.transition_directory_copy("tree", event).unwrap();
         }
         assert!(
-            TaskStateDocument::decode_directory_copy(
+            TaskStateDocument::decode(
                 &premature.snapshot_bytes().unwrap(),
                 fixture.path("state").as_path(),
             )

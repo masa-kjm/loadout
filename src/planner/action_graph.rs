@@ -97,6 +97,13 @@ pub(super) fn schedule_directory_copy_candidate<'a>(
     schedule_with_phase_proof(desired, known, additional_known, actions, true)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhaseProof {
+    Declared,
+    Published,
+    Adoption,
+}
+
 fn schedule_with_phase_proof<'a>(
     desired: &ResolvedDesired,
     known: &KnownState,
@@ -104,11 +111,6 @@ fn schedule_with_phase_proof<'a>(
     actions: &[PlannedResourceAction],
     order_published_phase_members: bool,
 ) -> ActionGraph {
-    let mut result = ActionGraph::default();
-    let additional_known_ids = additional_known
-        .into_iter()
-        .cloned()
-        .collect::<BTreeSet<_>>();
     let roles = actions
         .iter()
         .filter_map(|action| {
@@ -117,6 +119,48 @@ fn schedule_with_phase_proof<'a>(
                 .map(|role| (action.resource_id().clone(), role))
         })
         .collect::<BTreeMap<_, _>>();
+    schedule_roles(
+        desired,
+        known,
+        additional_known.into_iter().cloned().collect(),
+        roles,
+        if order_published_phase_members {
+            PhaseProof::Published
+        } else {
+            PhaseProof::Declared
+        },
+    )
+}
+
+/// Proves publication for new verified outputs without constructing lifecycle actions.
+pub(super) fn schedule_adoption(
+    desired: &ResolvedDesired,
+    known: &KnownState,
+    additional_known_ids: BTreeSet<FullyQualifiedResourceId>,
+    selected: &BTreeSet<FullyQualifiedResourceId>,
+) -> ActionGraph {
+    let roles = selected
+        .iter()
+        .cloned()
+        .map(|id| (id, ActionRole::CurrentCreate))
+        .collect();
+    schedule_roles(
+        desired,
+        known,
+        additional_known_ids,
+        roles,
+        PhaseProof::Adoption,
+    )
+}
+
+fn schedule_roles(
+    desired: &ResolvedDesired,
+    known: &KnownState,
+    additional_known_ids: BTreeSet<FullyQualifiedResourceId>,
+    roles: BTreeMap<FullyQualifiedResourceId, ActionRole>,
+    phase_proof: PhaseProof,
+) -> ActionGraph {
+    let mut result = ActionGraph::default();
     let action_ids = roles.keys().cloned().collect::<BTreeSet<_>>();
     result.graph.actions = roles
         .iter()
@@ -267,9 +311,14 @@ fn schedule_with_phase_proof<'a>(
             &resources,
             known,
         );
-        if order_published_phase_members
-            && attach_published_phase_inputs(&mut result.graph, known, &roles)
-        {
+        let added_inputs = match phase_proof {
+            PhaseProof::Declared => false,
+            PhaseProof::Published => {
+                attach_published_phase_inputs(&mut result.graph, known, &roles)
+            }
+            PhaseProof::Adoption => attach_adoption_phase_inputs(&mut result.graph, known),
+        };
+        if added_inputs {
             continue;
         }
         result.diagnostics.extend(
@@ -295,7 +344,7 @@ fn attach_published_phase_inputs(
         .chain(known.topology().historical_barriers())
         .map(|phase| (phase.id.as_str(), phase))
         .collect::<BTreeMap<_, _>>();
-    let mut inputs = BTreeMap::<&str, BTreeSet<String>>::new();
+    let mut inputs = BTreeMap::<String, BTreeSet<String>>::new();
     for delta in graph.actions.iter().map(|node| &node.topology_delta) {
         let published = delta
             .add_current_barriers
@@ -326,7 +375,7 @@ fn attach_published_phase_inputs(
                             .is_err()
                     {
                         inputs
-                            .entry(phase.id.as_str())
+                            .entry(phase.id.clone())
                             .or_default()
                             .insert(member.as_str().to_owned());
                     }
@@ -334,6 +383,70 @@ fn attach_published_phase_inputs(
             }
         }
     }
+    extend_phase_inputs(graph, inputs)
+}
+
+/// Orders adopted phase members using the complete topology their publication would retain.
+fn attach_adoption_phase_inputs(graph: &mut PlannedActionGraph, known: &KnownState) -> bool {
+    let mut after = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let recorded = known
+        .topology()
+        .current_barriers()
+        .iter()
+        .chain(known.topology().historical_barriers());
+    let published = graph.actions.iter().flat_map(|node| {
+        let delta = &node.topology_delta;
+        delta.add_current_barriers.iter().chain(
+            delta
+                .advance_current_barriers
+                .iter()
+                .chain(&delta.advance_historical_barriers)
+                .map(|advance| &advance.after),
+        )
+    });
+    for barrier in recorded.chain(published) {
+        after
+            .entry(&barrier.id)
+            .or_default()
+            .extend(barrier.after.iter().map(String::as_str));
+    }
+    let selected = graph
+        .barriers
+        .iter()
+        .map(|barrier| (barrier.id.as_str(), barrier.output.as_slice()))
+        .collect::<BTreeMap<_, _>>();
+    let mut inputs = BTreeMap::<String, BTreeSet<String>>::new();
+    for (&stage, members) in &selected {
+        if members.is_empty() {
+            continue;
+        }
+        let mut pending = after
+            .get(stage)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let mut visited = BTreeSet::new();
+        while let Some(predecessor) = pending.pop() {
+            if !visited.insert(predecessor) {
+                continue;
+            }
+            if let Some(members) = selected.get(predecessor) {
+                inputs
+                    .entry(stage.to_owned())
+                    .or_default()
+                    .extend(members.iter().cloned());
+            }
+            pending.extend(after.get(predecessor).into_iter().flatten().copied());
+        }
+    }
+    extend_phase_inputs(graph, inputs)
+}
+
+fn extend_phase_inputs(
+    graph: &mut PlannedActionGraph,
+    mut inputs: BTreeMap<String, BTreeSet<String>>,
+) -> bool {
     let mut changed = false;
     for barrier in &mut graph.barriers {
         if let Some(additions) = inputs.remove(barrier.id.as_str()) {

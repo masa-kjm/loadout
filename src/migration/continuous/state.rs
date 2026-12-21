@@ -1,6 +1,8 @@
 //! State-specific validation before migration publication.
 
-use super::super::{schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7, schema_7_to_8};
+use super::super::{
+    schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7, schema_7_to_8, schema_8_to_9,
+};
 use super::{MigrationPlan, PlanError, PlannedDocument, Route, select_routes};
 use crate::resolver::ResolverContext;
 use crate::state::repository::StateRepository;
@@ -92,9 +94,10 @@ fn validate_state(version: u32, source: &[u8], directory: &Path) -> Result<(), P
         7 | 8 => {
             schema_7_to_8::validate_state(version, source, directory).map_err(PlanError::Invalid)
         }
+        9 => schema_8_to_9::validate_current_state(source, directory).map_err(PlanError::Invalid),
         _ => Err(PlanError::UnsupportedGeneration {
             from: version,
-            target: 8,
+            target: 9,
         }),
     }
 }

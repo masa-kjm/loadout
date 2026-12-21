@@ -30,6 +30,7 @@ pub(super) enum Command {
         show_task_output: bool,
         verbose: bool,
     },
+    Adopt(AdoptCommand),
     Config(ConfigCommand),
     Migrate(MigrationCommand),
     Diff {
@@ -87,6 +88,8 @@ enum ParsedCommand {
     Plan(FormattedPlanArgs),
     #[command(about = "Converge a profile after safety checks and confirmation.")]
     Apply(ApplyArgs),
+    #[command(about = "Register existing effects that exactly match the default profile.")]
+    Adopt(AdoptArgs),
     #[command(about = "Inspect the selected Loadout configuration without writing it.")]
     Config {
         #[command(subcommand)]
@@ -279,6 +282,23 @@ struct ApplyArgs {
         help = "Display bounded task process output; secrets are not filtered."
     )]
     show_task_output: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct AdoptCommand {
+    pub(super) config: Option<OsString>,
+    pub(super) allow_observe: bool,
+    pub(super) resource_ids: Vec<String>,
+}
+
+#[derive(Args)]
+struct AdoptArgs {
+    #[arg(long, value_name = "PATH")]
+    config: Option<OsString>,
+    #[arg(long, help = "Allow task observations for this invocation only.")]
+    allow_observe: bool,
+    #[arg(required = true, value_name = "RESOURCE-ID")]
+    resource_ids: Vec<String>,
 }
 
 #[derive(Args)]
@@ -485,6 +505,11 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             show_task_output: args.show_task_output,
             verbose: args.plan.verbose,
         },
+        ParsedCommand::Adopt(args) => Command::Adopt(AdoptCommand {
+            config: args.config,
+            allow_observe: args.allow_observe,
+            resource_ids: args.resource_ids,
+        }),
         ParsedCommand::Config { command } => Command::Config(match command {
             ParsedConfigCommand::Path(args) => ConfigCommand::Path {
                 config: args.selection.config,
@@ -618,6 +643,7 @@ impl Command {
             | Self::Plan { config, .. }
             | Self::Apply { config, .. }
             | Self::Status { config, .. } => config.as_ref(),
+            Self::Adopt(command) => command.config.as_ref(),
             Self::Config(command) => command.config(),
             Self::Migrate(command) => Some(&command.config),
             Self::Profile(ProfileCommand::List { config, .. })

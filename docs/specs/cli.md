@@ -185,6 +185,18 @@ When the session is non-interactive, `--yes` is REQUIRED; otherwise apply fails 
 It does not ask for confirmation, and `--yes` has no effect with it.
 It may update only the runtime file after an explicit permanent task-observe approval choice.
 
+### `loadout adopt`
+
+```text
+loadout adopt [--config <path>] [--allow-observe] <resource-id>...
+```
+
+Register a batch of existing unmanaged effects from default Desired. Require at least one fully qualified resource ID and terminal standard input and standard error. Missing IDs, unknown flags (including `--yes`), and nonterminal invocation fail before locking or effect observation. IDs must be unique and present in default Desired, and each must be absent from Known.
+
+The command presents all required task observe approvals together. The value-less `--allow-observe` grants permission for those observations for this invocation. Interactive permission uses deny, once, or always. Always may update machine-local runtime configuration even if adoption is cancelled or rejected. Every batch requires a separate affirmative response after the complete text proposal. Decline or EOF cancels the batch.
+
+Exit `0` after durable publication. Invalid arguments, unavailable interaction, cancellation, lock contention, active or invalid state, failed eligibility, and failed recheck premises exit `2`. Lock I/O, failed permanent approval publication, and artifact or state publication failures exit `1`. If state replacement succeeded but directory flush failed, report that the complete batch was published and durability could not be confirmed. See [Resource Adoption](adoption.md) for eligibility, state effects, and future removal.
+
 ### `loadout resolve`
 
 ```text
@@ -301,9 +313,9 @@ If the observer cannot initialize, every file observation requiring it is unavai
 
 Version 1 is the historical contract for releases before the v0.11.0 cutover. Consult the corresponding release's CLI specification for that version. Version 2 retains all other v1 report values and rules and incorporates the following Directory Copy extensions.
 
-### JSON Version 2
+### JSON Version 3
 
-Every report contains `format_version`, the integer `2`, including reports without Directory Copy. This version changes the resource and action enums, applicable diagnostics, and Directory Copy observations described below.
+Every report contains `format_version`, the integer `3`, including reports without task Known. Version 3 carries forward the fields and enum values of version 2 and extends the task Known origin enum.
 The remaining fields are specified below. Fields are required unless marked optional.
 Optional fields are omitted when inapplicable. Only a type explicitly permitting `null` accepts that value.
 In a field table, an empty cell means that the field is absent for that row or command.
@@ -351,7 +363,7 @@ The following fields depend on its kind and view.
 | --- | --- | --- | --- |
 | `file_link`, `directory_link` | `source_path`, `target_path`, `link_target` (paths) | | |
 | `file_copy`, `directory_copy` | `source_path`, `target_path` (paths), `content_fingerprint` (string) | | |
-| `task` | `definition_hash`: string. Optional `effect_key`: string | | `origin`: `execution` or `manual_resolution`. `resolution_id`: string, present only for `manual_resolution` |
+| `task` | `definition_hash`: string. Optional `effect_key`: string | | `origin`: `execution`, `manual_resolution`, or `adoption`. `resolution_id`: string, present only for `manual_resolution` |
 
 The desired copy fingerprint describes current resolved source content. The Known fingerprint describes the recorded applied content. Directory Copy uses the tree fingerprint and omits full manifests in all reports.
 Each Desired resource entry also includes the phase and dependency fields defined below.
@@ -507,7 +519,7 @@ The [output options](#format-selection) define the commands that accept JSON rep
 Every lifecycle command and every inspection command that reads a profile or state document uses the version-specific decoding rules in [Profiles](profiles.md#current-profile-schema) and [State and Recovery](state-and-recovery.md#current-state-schema).
 An unsupported profile or state schema version exits with the documented invalid-input category before target inspection, planning, recovery, state rewrite, or target mutation.
 
-Before the cutover, the schema-7 executable rejects `(directory, copy)` declarations under schema 7 and rejects schema-8 documents at the version gate. After the cutover, schema 8 accepts valid `(directory, copy)` declarations under [Directory Copies](directory-copy.md). Mutating actions require the applicable platform and filesystem proof.
+Current schema-9 profiles accept valid `(directory, copy)` declarations under [Directory Copies](directory-copy.md). Mutating actions require the applicable platform and filesystem proof.
 
 Normal commands provide no old-schema reader, implicit conversion, compatibility alias, or schema-repair path. Only the explicit `migrate` command may read complete valid older documents for the conversion defined by [Migration](migration.md).
 An unsupported state file does not authorize observing or adopting a matching target, and its active operation is not recovered.

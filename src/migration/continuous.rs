@@ -14,7 +14,9 @@ use crate::filesystem::is_link_or_reparse_point;
 use crate::resolver::ResolverContext;
 use crate::schema_generation::CURRENT_MANAGED_GENERATION;
 
-use super::{schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7, schema_7_to_8};
+use super::{
+    schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7, schema_7_to_8, schema_8_to_9,
+};
 
 mod profiles;
 mod state;
@@ -30,7 +32,7 @@ struct Route {
     state: StateRoute,
 }
 
-fn routes() -> [Route; 5] {
+fn routes() -> [Route; 6] {
     [
         Route {
             from: 3,
@@ -65,6 +67,12 @@ fn routes() -> [Route; 5] {
             to: 8,
             profile: schema_7_to_8::convert_profile,
             state: schema_7_to_8::convert_state,
+        },
+        Route {
+            from: 8,
+            to: 9,
+            profile: schema_8_to_9::convert_profile,
+            state: schema_8_to_9::convert_state,
         },
     ]
 }
@@ -667,7 +675,7 @@ mod tests {
                 ),
                 5 => "{\"schema_version\":5,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
                 6 => "{\"schema_version\":6,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
-                7 | 8 => format!(
+                7..=9 => format!(
                     "{{\"schema_version\":{generation},\"resources\":{{}},\"applied_lifecycle_topology\":{{\"current\":[],\"historical\":[]}},\"active_operation\":null,\"manual_resolutions\":[]}}"
                 ),
                 _ => panic!("unsupported fixture generation"),
@@ -723,39 +731,70 @@ mod tests {
     }
 
     #[test]
-    fn schema_eight_migration_publishes_state_first_and_can_resume_old_profiles() {
+    fn versioned_migration_publishes_state_first_and_can_resume_old_profiles() {
+        for target in [8, 9] {
+            let source = target - 1;
+            let fixture = Fixture::new();
+            fixture.state(source);
+            fixture.profile("base", source);
+            fixture.profile("older", 5);
+            let state_path = fixture.root.join("state/state.json");
+            let base_path = fixture.root.join("profiles/base.yaml");
+            let before = fs::read_to_string(&base_path).unwrap();
+            let guard_path = fixture.root.join("profiles/unexpected");
+            let mut plan = MigrationPlan::build(&fixture.context, target).unwrap();
+            let result = plan.execute_confirmed_with_hook(&fixture.context, |published| {
+                assert_eq!(published, state_path);
+                fs::write(&guard_path, "interrupt after state publication").unwrap();
+            });
+            assert!(matches!(result, Err(PlanError::ConfirmedSnapshotChanged)));
+            assert_eq!(
+                state::state_version(&fs::read(&state_path).unwrap()).unwrap(),
+                target
+            );
+            assert_eq!(fs::read_to_string(&base_path).unwrap(), before);
+            fs::remove_file(guard_path).unwrap();
+            let migrated_state = fs::read(&state_path).unwrap();
+            let mut resumed = MigrationPlan::build(&fixture.context, target).unwrap();
+            assert!(!resumed.state.as_ref().unwrap().needs_publication());
+            resumed.execute_confirmed(&fixture.context).unwrap();
+            assert_eq!(fs::read(state_path).unwrap(), migrated_state);
+            assert_eq!(
+                fs::read_to_string(base_path).unwrap(),
+                before.replacen(
+                    &format!("schema_version: {source}"),
+                    &format!("schema_version: {target}"),
+                    1
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn schema_nine_migration_rejects_invalid_schema_eight_and_preserves_absent_state() {
         let fixture = Fixture::new();
-        fixture.state(7);
-        fixture.profile("base", 7);
-        fixture.profile("older", 5);
+        fixture.profile("base", 8);
+        fixture.state(8);
         let state_path = fixture.root.join("state/state.json");
         let base_path = fixture.root.join("profiles/base.yaml");
-        let before = fs::read(&base_path).unwrap();
-        let guard_path = fixture.root.join("profiles/unexpected");
-        let mut plan = MigrationPlan::build(&fixture.context, 8).unwrap();
-        let result = plan.execute_confirmed_with_hook(&fixture.context, |published| {
-            assert_eq!(published, state_path);
-            fs::write(&guard_path, "interrupt after state publication").unwrap();
-        });
-        assert!(matches!(result, Err(PlanError::ConfirmedSnapshotChanged)));
+        let mut invalid: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        invalid["unexpected"] = serde_json::json!(true);
+        let invalid = serde_json::to_vec(&invalid).unwrap();
+        fs::write(&state_path, &invalid).unwrap();
+        let profile_before = fs::read_to_string(&base_path).unwrap();
+        assert!(MigrationPlan::build(&fixture.context, 9).is_err());
+        assert_eq!(fs::read(&state_path).unwrap(), invalid);
+        assert_eq!(fs::read_to_string(&base_path).unwrap(), profile_before);
+
+        fs::remove_file(&state_path).unwrap();
+        let mut plan = MigrationPlan::build(&fixture.context, 9).unwrap();
+        assert!(plan.state.is_none());
+        plan.execute_confirmed(&fixture.context).unwrap();
+        assert!(!state_path.exists());
         assert_eq!(
-            state::state_version(&fs::read(&state_path).unwrap()).unwrap(),
-            8
-        );
-        assert_eq!(fs::read(&base_path).unwrap(), before);
-        fs::remove_file(guard_path).unwrap();
-        let migrated_state = fs::read(&state_path).unwrap();
-        let mut resumed = MigrationPlan::build(&fixture.context, 8).unwrap();
-        assert!(!resumed.state.as_ref().unwrap().needs_publication());
-        resumed.execute_confirmed(&fixture.context).unwrap();
-        assert_eq!(fs::read(state_path).unwrap(), migrated_state);
-        assert_eq!(
-            fs::read_to_string(base_path).unwrap(),
-            String::from_utf8(before).unwrap().replacen(
-                "schema_version: 7",
-                "schema_version: 8",
-                1
-            )
+            fs::read_to_string(&base_path).unwrap(),
+            profile_before.replacen("schema_version: 8", "schema_version: 9", 1)
         );
     }
 

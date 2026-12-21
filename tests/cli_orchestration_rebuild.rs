@@ -165,7 +165,7 @@ impl Fixture {
                 "stale_topology_snapshot": { "current": [], "historical": [] }
             }
         });
-        if CURRENT_MANAGED_GENERATION == 8 {
+        if CURRENT_MANAGED_GENERATION >= 8 {
             state["active_operation"]["schema_version"] = json!(CURRENT_MANAGED_GENERATION);
         }
         fs::write(self.path("state/loadout/state.json"), state.to_string()).unwrap();
@@ -403,11 +403,7 @@ fn recorded_order_rebuild_removes_every_member_and_old_fact_before_reapplying() 
     let output = fixture.run(&[&["plan"], CONFIG, &["--format", "json"]].concat());
     assert_eq!(output.status.code(), Some(2));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let format_version = if CURRENT_MANAGED_GENERATION == 8 {
-        2
-    } else {
-        1
-    };
+    let format_version = 3;
     assert_eq!(report["format_version"], format_version);
     assert_eq!(report["executable"], false);
     assert_eq!(report["actions"], serde_json::json!([]));
@@ -481,7 +477,7 @@ fn recorded_order_rebuild_removes_every_member_and_old_fact_before_reapplying() 
         2,
         &[
             "apply failed during Recovery",
-            if CURRENT_MANAGED_GENERATION == 8 {
+            if CURRENT_MANAGED_GENERATION >= 8 {
                 "unresolved operation interrupted-create"
             } else {
                 "must be recovered"

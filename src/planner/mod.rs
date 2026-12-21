@@ -1,6 +1,7 @@
 //! Pure Desired/Known/Actual classification and deterministic plan construction.
 
 pub(crate) mod action_graph;
+pub(crate) mod adoption;
 #[allow(dead_code)]
 pub(crate) mod directory_copy;
 pub(crate) mod directory_link;

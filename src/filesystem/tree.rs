@@ -65,6 +65,21 @@ pub(crate) struct MountIdentity {
     mount_path: OsString,
 }
 
+/// Flushes a verified local NTFS directory without following its final entry.
+#[cfg(windows)]
+pub(crate) fn flush_ntfs_directory(path: &Path) -> io::Result<()> {
+    let handle = TreeHandle::open_writable_anchor(path).map_err(|error| match error {
+        EntryError::Io(source) => source,
+        error => io::Error::other(format!("cannot verify directory for flush: {error:?}")),
+    })?;
+    if !handle.directory {
+        return Err(io::Error::other(
+            "cannot flush a non-directory as a directory",
+        ));
+    }
+    handle.sync_directory()
+}
+
 impl TreeHandle {
     pub(crate) fn open_anchor(path: &Path) -> Result<Self, EntryError> {
         Self::check_anchor(platform::open_anchor(path)?)

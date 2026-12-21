@@ -1,6 +1,6 @@
 # User Guide
 
-This guide walks through a first setup and common commands. The [specifications](specs/README.md) define the exact behavior and safety rules. The examples use the schema 8 contract for v0.11.1. For an earlier binary, use the documentation for that release.
+This guide walks through a first setup and common commands. The [specifications](specs/README.md) define the exact behavior and safety rules. The examples use the current schema 9 contract. For an earlier binary, use the documentation for that release.
 
 ## Start a New Configuration
 
@@ -20,7 +20,7 @@ You can check the selected configuration with `loadout config path`. If you pref
 Place a regular file named `example.txt` beside `.loadout/`, then put this declaration in `.loadout/profiles/base.yaml`:
 
 ```yaml
-schema_version: 8
+schema_version: 9
 id: base
 resources:
   example:
@@ -81,7 +81,7 @@ Define a resource in `loadout-config/profiles/workstation.yaml` with `source: { 
 A reusable profile can declare typed parameters. For example, `.loadout/profiles/shared-file.yaml` can use strings for its source and target paths:
 
 ```yaml
-schema_version: 8
+schema_version: 9
 id: shared-file
 parameters:
   source-path: string
@@ -99,7 +99,7 @@ resources:
 A root profile can include it twice with different bindings:
 
 ```yaml
-schema_version: 8
+schema_version: 9
 id: base
 stages:
   source: { after: [] }
@@ -134,7 +134,7 @@ To use a child that names phases on its own, create a dedicated root profile tha
 As a separate example, use `depends_on` for one resource that must follow another. Use stages when a group must follow another group. This profile applies `git-ignore` after `git-config`, then applies `editor-config` after the `files` stage:
 
 ```yaml
-schema_version: 8
+schema_version: 9
 id: base
 stages:
   files: { after: [] }
@@ -189,6 +189,12 @@ loadout config list
 A copied file can count as healthy in `status` when its definition matches and its target still matches the recorded content. `plan` compares the current source with that recorded content to determine whether to replace the copy.
 
 `profile list` lists discovered declarations. `resource list` lists the selected root's resolved resources, and `resource list --known` lists recorded resources. `config list` shows the selected configuration path, default profile, and configured stores. Each list includes all entries in its view.
+
+### Adopt existing matching effects
+
+Use `loadout adopt base/settings base/job` to register selected effects that already match the default profile. Include `--config <path>` to select a portable configuration explicitly. Run the command in a terminal and review its proposal before confirming. For tasks, Loadout may ask separately for permission to run the declared observation.
+
+After adoption, a normal apply may update those effects or remove them when they leave Desired. For a task with a declared remove command, the normal lifecycle may run that command. [Resource Adoption](specs/adoption.md) explains eligibility and failure outcomes.
 
 ### Choose a report format
 

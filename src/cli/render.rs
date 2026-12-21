@@ -37,18 +37,15 @@ use std::{
 const LOCAL_STORE_KIND: &str = "local";
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // The public CLI selects v2 at cutover.
+#[allow(dead_code)] // V1 and V2 identify historical report shapes.
 pub(super) enum JsonVersion {
     V1,
     V2,
+    V3,
 }
 
 impl JsonVersion {
-    const CURRENT: Self = if super::SCHEMA_EIGHT {
-        Self::V2
-    } else {
-        Self::V1
-    };
+    pub(super) const CURRENT: Self = Self::V3;
 }
 
 pub(super) struct MigrationRenderDocument {
@@ -394,7 +391,7 @@ pub(super) fn candidate_desired_resources(
         &report.existing,
         &report.directory_copies,
         format,
-        JsonVersion::V2,
+        JsonVersion::CURRENT,
     )
 }
 
@@ -529,7 +526,7 @@ pub(super) fn candidate_known_resources(
         &report.existing,
         &report.directory_copies,
         format,
-        JsonVersion::V2,
+        JsonVersion::CURRENT,
     )
 }
 
@@ -576,6 +573,7 @@ pub(super) fn known_task(
     let origin = match task.effect.origin {
         TaskKnownOrigin::Execution => "execution",
         TaskKnownOrigin::ManualResolution => "manual_resolution",
+        TaskKnownOrigin::Adoption => "adoption",
     };
     writeln!(
         out,

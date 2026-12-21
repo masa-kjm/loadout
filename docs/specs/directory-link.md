@@ -27,7 +27,7 @@ properties:
 
 All shown fields are REQUIRED and unknown fields are errors.
 The [profile schema](profiles.md#current-profile-schema) lists the accepted `(kind, operation)` pairs.
-Schema 7 rejects `(directory, copy)`. In schema 8 that pair selects [Directory Copy](directory-copy.md#declaration-and-resolution).
+Schema 7 rejects `(directory, copy)`. From schema 8 onward that pair selects [Directory Copy](directory-copy.md#declaration-and-resolution).
 
 `source.store` and `source.path` use the same syntax and local-store binding rules as [File Links](file-link.md#source-resolution).
 Every existing source-path component from the physical store root through the source parent MUST be a real directory and MUST NOT be a symbolic link, junction, or other reparse point.
@@ -77,6 +77,8 @@ On Windows, the filesystem implementation alone classifies a directory symbolic 
 
 Every `matching_unmanaged_directory_link`, `other_link`, `other_entry`, and `unsafe_path` is a conflict.
 Loadout MUST NOT adopt, replace, remove, follow, or reinterpret it as a managed directory link.
+
+[Explicit adoption](adoption.md) may register a safely observed, exactly matching directory link in the default Desired set.
 
 ## Planning Transitions
 

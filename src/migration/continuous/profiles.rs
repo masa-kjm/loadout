@@ -279,10 +279,10 @@ pub(super) fn validate_completed_inventory(
             }
         }
     }
-    if target == 8 {
+    if target >= 8 {
         let schema_eight_profiles = source_generations
             .iter()
-            .filter_map(|(id, generation)| (*generation == 8).then_some(id.clone()))
+            .filter_map(|(id, generation)| (*generation >= 8).then_some(id.clone()))
             .collect();
         validate_directory_copy_migration_inventory(
             context,
@@ -290,6 +290,7 @@ pub(super) fn validate_completed_inventory(
             &resolved_declarations,
             default_profile,
             &schema_eight_profiles,
+            target,
         )
     } else {
         validate_migration_inventory(
@@ -302,7 +303,7 @@ pub(super) fn validate_completed_inventory(
     }
     .map_err(|error| PlanError::Invalid(error.to_string()))?;
     // Structural down-conversion cannot reveal an effect supplied by a composed binding.
-    if target == 8 && state_generation.is_some_and(|version| version < 8) {
+    if target >= 8 && state_generation.is_some_and(|version| version < 8) {
         validate_migration_inventory(
             context,
             environment,
@@ -326,13 +327,12 @@ fn parse_profile(version: u32, source: &str) -> Result<ProfileDeclaration, PlanE
             ProfileDeclaration::parse_schema_seven(&normalized)
         }
         7 => ProfileDeclaration::parse_schema_seven(source),
-        8 => {
-            ProfileDeclaration::parse_generation(source, ProfileGeneration::DirectoryCopyCandidate)
-        }
+        8 => ProfileDeclaration::parse_generation(source, ProfileGeneration::SchemaEight),
+        9 => ProfileDeclaration::parse(source),
         _ => {
             return Err(PlanError::UnsupportedGeneration {
                 from: version,
-                target: 8,
+                target: 9,
             });
         }
     }
@@ -360,7 +360,7 @@ pub(super) fn profile_facts(
         4 => schema_4_to_5::profile_facts_continuous(source)
             .map_err(|error| PlanError::Invalid(error.to_string())),
         5 => schema_5_to_6::profile::profile_facts(source).map_err(PlanError::Invalid),
-        6..=8 => {
+        6..=9 => {
             let profile = parse_profile(version, source)?;
             let id = ProfileId::parse(profile.id().to_owned())
                 .map_err(|error| PlanError::Invalid(error.to_string()))?;
@@ -430,7 +430,7 @@ pub(super) fn profile_facts(
         }
         _ => Err(PlanError::UnsupportedGeneration {
             from: version,
-            target: 8,
+            target: 9,
         }),
     }
 }

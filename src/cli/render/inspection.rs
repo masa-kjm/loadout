@@ -358,7 +358,7 @@ pub(in crate::cli) fn candidate_inspection(
         diff,
         output,
         observed,
-        JsonVersion::V2,
+        JsonVersion::CURRENT,
     )
 }
 

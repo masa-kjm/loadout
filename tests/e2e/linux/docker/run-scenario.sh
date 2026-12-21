@@ -77,7 +77,7 @@ elif [[ $mode == auto && $scenario != imports ]]; then
         *) abort "Unsupported scenario fixture/version: $scenario/$fixture/$binary_version" ;;
     esac
 fi
-report=2
+report=3
 if [[ $fixture == schema7 ]]; then
     cp -- schema7.yaml fixture/profiles/workstation.yaml
     report=1
@@ -238,12 +238,12 @@ run_case() {
             jq -S '.resources' "$state_file" > "$work/known-before"
             snapshot_file=before
             snapshot "$HOME" "${config%/*}/stores"
-            run 0 loadout migrate --config "$config" --to-schema 8 --yes
-            grep -Fx 'schema_version: 8' "${config%/*}/profiles/workstation.yaml"
-            jq -e '.schema_version == 8 and .active_operation == null' "$state_file" > /dev/null
+            run 0 loadout migrate --config "$config" --to-schema 9 --yes
+            grep -Fx 'schema_version: 9' "${config%/*}/profiles/workstation.yaml"
+            jq -e '.schema_version == 9 and .active_operation == null' "$state_file" > /dev/null
             jq -S '.resources' "$state_file" > "$work/known-after"
             cmp -- "$work/known-before" "$work/known-after"
-            report=2
+            report=3
             assert_known
             run 0 loadout plan --config "$config" --format json
             assert_plan noop

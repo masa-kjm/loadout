@@ -51,7 +51,7 @@ pub(super) fn prepare_recovery(
 ) -> Result<PreparedRecovery, super::queries::QueryError> {
     let declarations = super::queries::resolve_recovery_declarations(
         request,
-        crate::declaration::profile::ProfileGeneration::DirectoryCopyCandidate,
+        crate::declaration::profile::ProfileGeneration::Current,
         allow_tasks,
     )?;
     let claims = declarations
@@ -214,10 +214,9 @@ pub(super) fn lock_candidate_apply(
     )
     .map_err(|error| TaskApplyPreparationError::Query(QueryError::Resolution(error)))?;
     let state_directory = request.context.state_directory();
-    TaskStateDocument::load_directory_copy(state_directory)
+    TaskStateDocument::load(state_directory)
         .map_err(|error| TaskApplyPreparationError::Query(QueryError::TaskState(error)))?;
-    TaskLockedDocument::open_directory_copy(state_directory.clone())
-        .map_err(TaskApplyPreparationError::Lock)
+    TaskLockedDocument::open(state_directory.clone()).map_err(TaskApplyPreparationError::Lock)
 }
 
 pub(super) fn resolve_fresh_candidate(
@@ -668,12 +667,12 @@ mod tests {
             };
             fs::write(
                 self.0.join("profiles/base.yaml"),
-                format!("schema_version: 8\nid: base\nresources:{declarations}"),
+                format!("schema_version: 9\nid: base\nresources:{declarations}"),
             )
             .unwrap();
             fs::write(
                 self.0.join("profiles/independent.yaml"),
-                "schema_version: 8\nid: independent\nresources: {}\n",
+                "schema_version: 9\nid: independent\nresources: {}\n",
             )
             .unwrap();
         }
@@ -1052,7 +1051,7 @@ mod tests {
             root: None,
         };
         let state_directory = request.context.state_directory();
-        let mut locked = TaskLockedDocument::open_directory_copy(state_directory.clone()).unwrap();
+        let mut locked = TaskLockedDocument::open(state_directory.clone()).unwrap();
         locked.begin_directory_copy_operation(operation).unwrap();
         drop(locked);
         let state_path = state_directory.as_path().join("state.json");
@@ -1169,7 +1168,7 @@ mod tests {
             apply_fixture(&fixture, true, &mut issues).unwrap();
             let context = fixture.context();
             let state_directory = context.state_directory();
-            let before = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+            let before = TaskStateDocument::load(state_directory).unwrap();
             let updated = fixture.0.join("store/source");
             // One nested file makes every required sync observable without relying on sibling enumeration order.
             fs::remove_file(updated.join("data")).unwrap();
@@ -1180,7 +1179,7 @@ mod tests {
                 Err(std::io::Error::other("injected staging failure"))
             });
             let result = apply_fixture(&fixture, true, &mut issues).unwrap();
-            let state = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+            let state = TaskStateDocument::load(state_directory).unwrap();
             let home = fixture.0.join("home");
             assert_eq!(fs::read(home.join("target/data")).unwrap(), b"fixture");
             assert_eq!(
@@ -1247,7 +1246,7 @@ mod tests {
         apply_fixture(&fixture, true, &mut issues).unwrap();
         let context = fixture.context();
         let state_directory = context.state_directory();
-        let before = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+        let before = TaskStateDocument::load(state_directory).unwrap();
         fs::write(fixture.0.join("store/source/data"), "updated").unwrap();
 
         let home = fixture.0.join("home");
@@ -1271,7 +1270,7 @@ mod tests {
             result.outcome,
             Some(MixedApplyOutcome::Uncertain(Vec::new()))
         );
-        let after = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+        let after = TaskStateDocument::load(state_directory).unwrap();
         let action = after
             .operation()
             .unwrap()
@@ -1319,7 +1318,7 @@ mod tests {
             apply_fixture(&fixture, true, &mut issues).unwrap();
             let context = fixture.context();
             let state_directory = context.state_directory();
-            let before = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+            let before = TaskStateDocument::load(state_directory).unwrap();
             let home = fixture.0.join("home");
             let target = home.join("target");
             let source = fixture.0.join("store/source");
@@ -1337,7 +1336,7 @@ mod tests {
                     Some(MixedApplyOutcome::Uncertain(Vec::new()))
                 );
             }
-            let state = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+            let state = TaskStateDocument::load(state_directory).unwrap();
             let action = state
                 .operation()
                 .unwrap()
@@ -1396,7 +1395,7 @@ mod tests {
                 apply_fixture(&fixture, true, &mut issues),
                 Err(CandidateFileApplyError::Input(_))
             ));
-            let recovered = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+            let recovered = TaskStateDocument::load(state_directory).unwrap();
             assert!(recovered.operation().is_none());
             assert_eq!(
                 recovered.directory_copy_known().unwrap(),
@@ -1428,7 +1427,7 @@ mod tests {
             apply_fixture(&fixture, true, &mut issues).unwrap();
             let context = fixture.context();
             let state_directory = context.state_directory();
-            let before = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+            let before = TaskStateDocument::load(state_directory).unwrap();
             let known = before.directory_copy_known().unwrap();
             let source = fixture.0.join("store/source");
             let target = fixture.0.join("home/target");
@@ -1445,8 +1444,7 @@ mod tests {
                     temporaries,
                 )
                 .unwrap();
-            let mut locked =
-                TaskLockedDocument::open_directory_copy(state_directory.clone()).unwrap();
+            let mut locked = TaskLockedDocument::open(state_directory.clone()).unwrap();
             locked.begin_directory_copy_operation(operation).unwrap();
             {
                 let _fault = fail_migration_publication_after_for_test(
@@ -1469,7 +1467,7 @@ mod tests {
                 );
             }
             drop(locked);
-            let state = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+            let state = TaskStateDocument::load(state_directory).unwrap();
             let action = state
                 .operation()
                 .unwrap()
@@ -1538,7 +1536,7 @@ mod tests {
                 ));
                 assert_eq!(fs::read(&target).unwrap(), b"operator entry");
                 assert_eq!(
-                    TaskStateDocument::load_directory_copy(state_directory)
+                    TaskStateDocument::load(state_directory)
                         .unwrap()
                         .directory_copy_known()
                         .unwrap(),
@@ -1551,7 +1549,7 @@ mod tests {
                 apply_fixture(&fixture, true, &mut issues),
                 Err(CandidateFileApplyError::Input(_))
             ));
-            let recovered = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+            let recovered = TaskStateDocument::load(state_directory).unwrap();
             assert!(recovered.operation().is_none());
             assert!(!temporary.exists());
             assert_eq!(recovered.topology().unwrap(), before.topology().unwrap());
@@ -1594,7 +1592,7 @@ mod tests {
             .unwrap();
         let context = fixture.context();
         let state_directory = context.state_directory();
-        let mut locked = TaskLockedDocument::open_directory_copy(state_directory.clone()).unwrap();
+        let mut locked = TaskLockedDocument::open(state_directory.clone()).unwrap();
         locked.begin_directory_copy_operation(operation).unwrap();
         locked
             .record_directory_copy_progress("base/tree", Transition::Running)
@@ -1684,7 +1682,7 @@ mod tests {
                     TaskApplyPreparationError::Unresolved(_)
                 ))
             ));
-            let state = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+            let state = TaskStateDocument::load(state_directory).unwrap();
             let action = state
                 .operation()
                 .unwrap()
@@ -1708,7 +1706,7 @@ mod tests {
             apply_fixture(&fixture, true, &mut issues),
             Err(CandidateFileApplyError::Input(_))
         ));
-        let recovered = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+        let recovered = TaskStateDocument::load(state_directory).unwrap();
         assert!(recovered.operation().is_none());
         assert!(recovered.directory_copy_known().unwrap().is_empty());
         assert_eq!(fs::read_dir(fixture.0.join("home")).unwrap().count(), 0);
@@ -1736,7 +1734,7 @@ mod tests {
         let declined = apply_fixture(&fixture, false, &mut issues).unwrap();
         assert_eq!(declined.outcome, Some(MixedApplyOutcome::Declined));
         assert!(
-            TaskStateDocument::load_directory_copy(&state_dir)
+            TaskStateDocument::load(&state_dir)
                 .unwrap()
                 .operation()
                 .is_none()
@@ -1792,7 +1790,7 @@ mod tests {
             ActionKind::RemoveDirectoryCopy
         );
         assert!(
-            TaskStateDocument::load_directory_copy(&state_dir)
+            TaskStateDocument::load(&state_dir)
                 .unwrap()
                 .directory_copy_known()
                 .unwrap()
@@ -1813,7 +1811,7 @@ mod tests {
         apply_fixture(&fixture, true, &mut issues).unwrap();
         let context = fixture.context();
         let state_dir = context.state_directory();
-        let before = TaskStateDocument::load_directory_copy(state_dir)
+        let before = TaskStateDocument::load(state_dir)
             .unwrap()
             .snapshot_bytes()
             .unwrap();
@@ -1832,7 +1830,7 @@ mod tests {
         ));
         assert_eq!(blocked.outcome, None);
         assert_eq!(
-            TaskStateDocument::load_directory_copy(state_dir)
+            TaskStateDocument::load(state_dir)
                 .unwrap()
                 .snapshot_bytes()
                 .unwrap(),
@@ -1850,7 +1848,7 @@ mod tests {
             forgotten.outcome,
             Some(MixedApplyOutcome::Applied(vec!["base/tree".into()]))
         );
-        let state = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+        let state = TaskStateDocument::load(state_dir).unwrap();
         assert!(state.operation().is_none());
         assert!(state.directory_copy_known().unwrap().is_empty());
         assert_eq!(fs::read_to_string(moved.join("data")).unwrap(), "fixture");
@@ -1881,7 +1879,7 @@ mod tests {
             )
             .unwrap();
         let state_dir = fixture.context().state_directory().clone();
-        let mut locked = TaskLockedDocument::open_directory_copy(state_dir.clone()).unwrap();
+        let mut locked = TaskLockedDocument::open(state_dir.clone()).unwrap();
         locked.begin_directory_copy_operation(operation).unwrap();
         locked
             .record_directory_copy_progress("base/tree", Transition::Running)
@@ -1921,7 +1919,7 @@ mod tests {
             apply_fixture(&fixture, true, &mut issues),
             Err(CandidateFileApplyError::Input(_))
         ));
-        let durable = TaskStateDocument::load_directory_copy(&state_dir).unwrap();
+        let durable = TaskStateDocument::load(&state_dir).unwrap();
         assert!(durable.operation().is_none());
         assert!(durable.directory_copy_known().unwrap().is_empty());
         assert!(!fixture.0.join("home/target").exists());
@@ -1986,8 +1984,7 @@ mod tests {
 
             let context = fixture.context();
             let state_directory = context.state_directory();
-            let mut locked =
-                TaskLockedDocument::open_directory_copy(state_directory.clone()).unwrap();
+            let mut locked = TaskLockedDocument::open(state_directory.clone()).unwrap();
             let before = locked.document().directory_copy_known().unwrap();
             let files = locked.document().file_known().unwrap();
             let candidate = fixture.candidate(" {}\n");
@@ -2035,8 +2032,7 @@ mod tests {
             .unwrap();
             drop(locked);
 
-            let mut locked =
-                TaskLockedDocument::open_directory_copy(state_directory.clone()).unwrap();
+            let mut locked = TaskLockedDocument::open(state_directory.clone()).unwrap();
             let recovered = recover_tree(
                 &mut locked,
                 "base/tree",
@@ -2089,7 +2085,7 @@ mod tests {
             apply_fixture(&fixture, true, &mut issues).unwrap();
             let context = fixture.context();
             let state_dir = context.state_directory();
-            let mut locked = TaskLockedDocument::open_directory_copy(state_dir.clone()).unwrap();
+            let mut locked = TaskLockedDocument::open(state_dir.clone()).unwrap();
             let before = locked.document().directory_copy_known().unwrap();
             let files = locked.document().file_known().unwrap();
             let new_source = fixture.0.join("store/revised");
@@ -2203,7 +2199,7 @@ mod tests {
                 assert!(reported_cleanup);
                 assert!(!temporary.as_path().exists());
                 assert_eq!(
-                    TaskStateDocument::load_directory_copy(state_dir)
+                    TaskStateDocument::load(state_dir)
                         .unwrap()
                         .directory_copy_known()
                         .unwrap(),
@@ -2214,7 +2210,7 @@ mod tests {
                 apply_fixture(&fixture, true, &mut issues),
                 Err(CandidateFileApplyError::Input(_))
             ));
-            let durable = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+            let durable = TaskStateDocument::load(state_dir).unwrap();
             assert!(durable.operation().is_none());
             assert!(!temporary.as_path().exists());
             if verified {
@@ -2268,8 +2264,7 @@ mod tests {
             result.outcome,
             Some(MixedApplyOutcome::Uncertain(Vec::new()))
         );
-        let state =
-            TaskStateDocument::load_directory_copy(fixture.context().state_directory()).unwrap();
+        let state = TaskStateDocument::load(fixture.context().state_directory()).unwrap();
         let action = state
             .operation()
             .unwrap()
@@ -2313,7 +2308,7 @@ mod tests {
         apply_fixture(&fixture, true, &mut issues).unwrap();
         let context = fixture.context();
         let state_directory = context.state_directory();
-        let before = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+        let before = TaskStateDocument::load(state_directory).unwrap();
         let home = fixture.0.join("home");
         fs::write(fixture.0.join("store/source/data"), "replacement").unwrap();
 
@@ -2339,7 +2334,7 @@ mod tests {
             "fixture"
         );
 
-        let state = TaskStateDocument::load_directory_copy(state_directory).unwrap();
+        let state = TaskStateDocument::load(state_directory).unwrap();
         let action = state
             .operation()
             .unwrap()
@@ -2418,7 +2413,7 @@ mod tests {
                     apply_fixture(&fixture, true, &mut issues).unwrap().outcome,
                     Some(MixedApplyOutcome::Applied(_))
                 ));
-                let before = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+                let before = TaskStateDocument::load(state_dir).unwrap();
                 fs::write(fixture.0.join("store/source/data"), "replacement").unwrap();
 
                 let moved = home.join("moved-competing");
@@ -2457,7 +2452,7 @@ mod tests {
                         "{boundary:?}: {issues:?}"
                     );
                 }
-                let stopped = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+                let stopped = TaskStateDocument::load(state_dir).unwrap();
                 assert_eq!(
                     stopped.directory_copy_known().unwrap(),
                     before.directory_copy_known().unwrap(),
@@ -2602,7 +2597,7 @@ mod tests {
         write_environment(&fixture, " {}\n");
         let context = fixture.context();
         let state_dir = context.state_directory();
-        let mut locked = TaskLockedDocument::open_directory_copy(state_dir.clone()).unwrap();
+        let mut locked = TaskLockedDocument::open(state_dir.clone()).unwrap();
         let before = locked.document().directory_copy_known().unwrap();
         let files = locked.document().file_known().unwrap();
         let candidate = fixture.candidate(" {}\n");
@@ -2649,7 +2644,7 @@ mod tests {
             ));
         }
         assert_eq!(
-            TaskStateDocument::load_directory_copy(state_dir)
+            TaskStateDocument::load(state_dir)
                 .unwrap()
                 .directory_copy_known()
                 .unwrap(),
@@ -2663,7 +2658,7 @@ mod tests {
         );
 
         apply_fixture(&fixture, false, &mut issues).unwrap();
-        let durable = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+        let durable = TaskStateDocument::load(state_dir).unwrap();
         assert!(durable.operation().is_none());
         assert!(durable.directory_copy_known().unwrap().is_empty());
         assert_eq!(fs::read_to_string(moved.join("data")).unwrap(), "fixture");
@@ -2708,7 +2703,7 @@ mod tests {
 
             let context = fixture.context();
             let state_dir = context.state_directory();
-            let mut locked = TaskLockedDocument::open_directory_copy(state_dir.clone()).unwrap();
+            let mut locked = TaskLockedDocument::open(state_dir.clone()).unwrap();
             let before = locked.document().directory_copy_known().unwrap();
             let topology = locked.document().topology().unwrap();
             let files = locked.document().file_known().unwrap();
@@ -2836,7 +2831,7 @@ mod tests {
                         && issue.contains(ancestor.to_str().unwrap())),
                 "{issues:?}"
             );
-            let state = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+            let state = TaskStateDocument::load(state_dir).unwrap();
             let action = state
                 .operation()
                 .unwrap()
@@ -2848,7 +2843,7 @@ mod tests {
             assert_eq!(state.topology().unwrap(), topology);
 
             apply_fixture(&fixture, false, &mut issues).unwrap();
-            let durable = TaskStateDocument::load_directory_copy(state_dir).unwrap();
+            let durable = TaskStateDocument::load(state_dir).unwrap();
             assert!(durable.operation().is_none());
             assert!(durable.directory_copy_known().unwrap().is_empty());
             assert!(!recorded_path.exists());

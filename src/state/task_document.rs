@@ -1,5 +1,8 @@
 //! Managed state containing task effects, mixed operations, and resolution history.
 
+mod adoption;
+pub(crate) use adoption::{AdoptionStateError, LockedAdoption};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -75,7 +78,17 @@ fn check_task_schema(bytes: &[u8], expected_schema: u32) -> Result<(), TaskDocum
 }
 
 fn operation_schema_version(state_schema: u32) -> Option<u32> {
-    (state_schema == DIRECTORY_COPY_STATE_SCHEMA).then_some(DIRECTORY_COPY_STATE_SCHEMA)
+    (state_schema >= DIRECTORY_COPY_STATE_SCHEMA).then_some(state_schema)
+}
+
+fn validate_known_origin(
+    origin: TaskKnownOrigin,
+    operation_schema: Option<u32>,
+) -> Result<(), TaskDocumentError> {
+    if origin == TaskKnownOrigin::Adoption && operation_schema != Some(9) {
+        return Err(invalid("adoption provenance requires schema 9"));
+    }
+    Ok(())
 }
 
 fn present_version<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
@@ -479,12 +492,6 @@ impl TaskStateDocument {
         Self::load_generation(state_directory, CURRENT_MANAGED_GENERATION)
     }
 
-    pub(crate) fn load_directory_copy(
-        state_directory: &crate::domain::paths::ResolvedPath,
-    ) -> Result<Self, TaskDocumentError> {
-        Self::load_generation(state_directory, DIRECTORY_COPY_STATE_SCHEMA)
-    }
-
     fn load_generation(
         state_directory: &crate::domain::paths::ResolvedPath,
         generation: u32,
@@ -874,11 +881,11 @@ impl TaskStateDocument {
 
     fn validate_directory_copy_records(&self) -> Result<(), TaskDocumentError> {
         let known = self.directory_copy_known()?;
-        if self.schema_version != DIRECTORY_COPY_STATE_SCHEMA && !known.is_empty() {
-            return Err(invalid("Directory Copy Known requires schema 8"));
+        if self.schema_version < DIRECTORY_COPY_STATE_SCHEMA && !known.is_empty() {
+            return Err(invalid("Directory Copy Known requires a versioned state"));
         }
         let mut claims = BTreeSet::new();
-        if self.schema_version == DIRECTORY_COPY_STATE_SCHEMA {
+        if self.schema_version >= DIRECTORY_COPY_STATE_SCHEMA {
             for resource in self.file_known()?.resources() {
                 claims.insert(FileClaim {
                     resource_id: resource.resource_id().clone(),
@@ -907,7 +914,7 @@ impl TaskStateDocument {
                 &audit.resolution_context.operation_after,
             ] {
                 snapshot.validate_directory_copy_claims(BTreeSet::new(), |_| Ok(()))?;
-                if snapshot.schema_version() == Some(DIRECTORY_COPY_STATE_SCHEMA) {
+                if snapshot.schema_version().is_some() {
                     snapshot.validate_schedule(&snapshot.graph()?)?;
                 }
             }
@@ -1355,7 +1362,9 @@ impl TaskStateDocument {
         for audit in &self.manual_resolutions {
             let context = &audit.resolution_context;
             let version = context.operation_schema_version;
-            if version.is_some() && version != expected {
+            if version.is_some_and(|version| {
+                !(DIRECTORY_COPY_STATE_SCHEMA..=self.schema_version).contains(&version)
+            }) {
                 return Err(invalid("unsupported audit operation schema version"));
             }
             context.operation_before.validate_version(version)?;
@@ -1376,7 +1385,7 @@ impl TaskStateDocument {
     ) -> Result<(), TaskDocumentError> {
         if !matches!(
             self.schema_version,
-            LEGACY_TASK_STATE_SCHEMA | DIRECTORY_COPY_STATE_SCHEMA
+            LEGACY_TASK_STATE_SCHEMA | DIRECTORY_COPY_STATE_SCHEMA | CURRENT_MANAGED_GENERATION
         ) {
             return Err(TaskDocumentError::UnsupportedSchema {
                 actual: self.schema_version,
@@ -1424,6 +1433,10 @@ impl TaskStateDocument {
             .into_iter()
             .flatten()
             {
+                validate_known_origin(
+                    member.effect.origin,
+                    audit.resolution_context.operation_schema_version,
+                )?;
                 member
                     .validate_without_manifest(&audit.resource_id)
                     .map_err(|_| invalid("manual audit Known snapshot is invalid"))?;
@@ -1485,6 +1498,10 @@ impl TaskStateDocument {
                 ),
                 ResourceMember::DirectoryCopy(_) => {}
                 ResourceMember::Task(member) => {
+                    validate_known_origin(
+                        member.effect.origin,
+                        operation_schema_version(self.schema_version),
+                    )?;
                     let selected_missing =
                         resolution_target.is_some_and(|(operation_id, action_id)| {
                             self.active_operation.as_ref().is_some_and(|operation| {
@@ -1765,6 +1782,7 @@ impl TaskLockedDocument {
         Self::open_generation(state_directory, CURRENT_MANAGED_GENERATION)
     }
 
+    #[cfg(test)]
     pub(crate) fn open_directory_copy(
         state_directory: crate::domain::paths::ResolvedPath,
     ) -> Result<Self, TaskDocumentError> {
@@ -1837,8 +1855,10 @@ impl TaskLockedDocument {
         &mut self,
         operation: TaskOperationDocument,
     ) -> Result<(), TaskDocumentError> {
-        if operation.schema_version() != Some(DIRECTORY_COPY_STATE_SCHEMA) {
-            return Err(invalid("Directory Copy operation requires schema 8"));
+        if operation.schema_version() != operation_schema_version(self.document.schema_version) {
+            return Err(invalid(
+                "Directory Copy operation version differs from its state",
+            ));
         }
         operation.validate_pending_actions()?;
         let id = operation.id().to_owned();
@@ -1989,8 +2009,10 @@ impl TaskOperationDocument {
             .actions
             .values()
             .any(|member| matches!(member, RecordedMember::DirectoryCopy(_)));
-        if has_tree_action && self.schema_version() != Some(DIRECTORY_COPY_STATE_SCHEMA) {
-            return Err(invalid("Directory Copy action requires operation schema 8"));
+        if has_tree_action && self.schema_version().is_none() {
+            return Err(invalid(
+                "Directory Copy action requires a versioned operation",
+            ));
         }
         if !has_tree_action && !claims.iter().any(|claim| claim.kind.tree()) {
             return Ok(());
@@ -2063,6 +2085,13 @@ impl TaskOperationDocument {
     fn validate_version(&self, expected: Option<u32>) -> Result<(), TaskDocumentError> {
         if self.schema_version != expected {
             return Err(invalid("operation schema version differs from its context"));
+        }
+        for action in self.actions.values() {
+            if let RecordedMember::Task(action) = action
+                && let Some(old) = &action.old_effect
+            {
+                validate_known_origin(old.origin, expected)?;
+            }
         }
         Ok(())
     }
@@ -2408,7 +2437,6 @@ impl TaskOperationDocument {
     ) -> Result<Self, TaskDocumentError> {
         let mut operation =
             Self::new_mixed(id, desired_hash, file_actions, task_actions, graph.clone())?;
-        operation.schema_version = Some(DIRECTORY_COPY_STATE_SCHEMA);
         for (id, action) in tree_actions {
             if operation
                 .actions
@@ -2481,7 +2509,7 @@ impl TaskOperationDocument {
     ) -> Result<(), TaskDocumentError> {
         let graph = self.graph()?;
         self.validate_schedule(&graph)?;
-        if self.schema_version() == Some(DIRECTORY_COPY_STATE_SCHEMA) {
+        if self.schema_version().is_some() {
             let scheduled = graph
                 .actions
                 .iter()
@@ -2988,7 +3016,7 @@ fn validate_committed_topology(
         )
         .map_err(|_| invalid("committed topology cannot reverse to a valid prior state"))?;
     }
-    if operation.schema_version() == Some(DIRECTORY_COPY_STATE_SCHEMA) {
+    if operation.schema_version().is_some() {
         validate_planned_topology(operation, graph, &projected)?;
     }
     for (node, delta, resolved_audit) in successful {
@@ -3510,7 +3538,7 @@ fn validate_task_graph(
             return Err(invalid("task graph barrier cycle"));
         }
     }
-    if schema_version == Some(DIRECTORY_COPY_STATE_SCHEMA) {
+    if schema_version.is_some() {
         for node in &graph.actions {
             for (phase, previous_after) in published_phases(node) {
                 let output = barriers
@@ -3564,7 +3592,7 @@ fn task_abort_reason(
     use Vertex::{Action, Barrier};
 
     // Schema 7 used one namespace and did not traverse phase outputs into successor phases.
-    let versioned = operation_schema == Some(DIRECTORY_COPY_STATE_SCHEMA);
+    let versioned = operation_schema.is_some();
     let phase_vertex = |id| if versioned { Barrier(id) } else { Action(id) };
     let by_id = versioned.then(|| {
         graph

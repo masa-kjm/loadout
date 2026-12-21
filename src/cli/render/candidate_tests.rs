@@ -87,21 +87,15 @@ fn document(render: impl FnOnce(&mut Vec<u8>)) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-const FORMAT_VERSION: u32 = if crate::schema_generation::CURRENT_MANAGED_GENERATION == 8 {
-    2
-} else {
-    1
-};
+const FORMAT_VERSION: u32 = 3;
 
-fn assert_version_only(current: Value, v2: Value) {
+fn assert_same_report(current: Value, candidate: Value) {
     assert_eq!(current["format_version"], FORMAT_VERSION);
-    let mut expected = current;
-    expected["format_version"] = json!(2);
-    assert_eq!(v2, expected);
+    assert_eq!(current, candidate);
 }
 
 #[test]
-fn version_two_preserves_report_fields_without_directory_copies() {
+fn version_three_preserves_report_fields_without_directory_copies() {
     let profiles = ProfileListReport { profiles: vec![] };
     let config = ConfigurationReport {
         configuration_path: path("config.yaml"),
@@ -129,38 +123,40 @@ fn version_two_preserves_report_fields_without_directory_copies() {
         directory_copies: vec![],
     };
 
-    assert_version_only(
+    assert_same_report(
         document(|out| profile_list(out, &profiles, OutputFormat::Json).unwrap()),
         document(|out| {
-            profile_list_with_version(out, &profiles, OutputFormat::Json, JsonVersion::V2).unwrap()
+            profile_list_with_version(out, &profiles, OutputFormat::Json, JsonVersion::CURRENT)
+                .unwrap()
         }),
     );
-    assert_version_only(
+    assert_same_report(
         document(|out| {
             config_list(out, &config, OutputFormat::Json).unwrap();
         }),
         document(|out| {
-            config_list_with_version(out, &config, OutputFormat::Json, JsonVersion::V2).unwrap();
+            config_list_with_version(out, &config, OutputFormat::Json, JsonVersion::CURRENT)
+                .unwrap();
         }),
     );
-    assert_version_only(
+    assert_same_report(
         document(|out| desired_resources(out, &desired.existing, OutputFormat::Json).unwrap()),
         document(|out| candidate_desired_resources(out, &desired, OutputFormat::Json).unwrap()),
     );
-    assert_version_only(
+    assert_same_report(
         document(|out| known_resources(out, &known.existing, OutputFormat::Json).unwrap()),
         document(|out| candidate_known_resources(out, &known, OutputFormat::Json).unwrap()),
     );
-    assert_version_only(
+    assert_same_report(
         document(|out| {
             plan_json(out, &plan, &[]).unwrap();
         }),
         document(|out| {
-            plan_json_with_version(out, &plan, &[], JsonVersion::V2).unwrap();
+            plan_json_with_version(out, &plan, &[], JsonVersion::CURRENT).unwrap();
         }),
     );
     for diff in [false, true] {
-        assert_version_only(
+        assert_same_report(
             document(|out| {
                 task_inspection(out, &report.existing, diff, json_output(), &[]).unwrap();
             }),
@@ -392,7 +388,7 @@ fn candidate_plan_and_active_operation_share_directory_copy_action_names() {
     };
     let plan = document(|out| {
         assert_eq!(
-            plan_json_with_version(out, &plan, &[], JsonVersion::V2).unwrap(),
+            plan_json_with_version(out, &plan, &[], JsonVersion::CURRENT).unwrap(),
             0
         )
     });
@@ -486,7 +482,7 @@ fn candidate_plan_reports_the_path_of_an_unsafe_tree_entry() {
     };
     let plan = document(|out| {
         assert_eq!(
-            plan_json_with_version(out, &report, &[], JsonVersion::V2).unwrap(),
+            plan_json_with_version(out, &report, &[], JsonVersion::CURRENT).unwrap(),
             2
         )
     });
@@ -653,7 +649,7 @@ stores: { main: { type: local, properties: { path: store } } }
 ",
     )
     .unwrap();
-    fs::write(root.join("profiles/base.yaml"), "schema_version: 8
+    fs::write(root.join("profiles/base.yaml"), "schema_version: 9
 id: base
 resources:
   tree:
@@ -683,32 +679,32 @@ resources:
             out,
             &profiles,
             OutputFormat::Json,
-            JsonVersion::V2
+            JsonVersion::CURRENT
         )
         .unwrap()),
         json!({
-            "format_version": 2, "view": "declarations", "profiles": [{"profile_id": "base"}],
+            "format_version": 3, "view": "declarations", "profiles": [{"profile_id": "base"}],
         })
     );
     let config = directory_copy::configuration_report(context).unwrap();
     let config = document(|out| {
-        config_list_with_version(out, &config, OutputFormat::Json, JsonVersion::V2).unwrap();
+        config_list_with_version(out, &config, OutputFormat::Json, JsonVersion::CURRENT).unwrap();
     });
-    assert_eq!(config["format_version"], 2);
+    assert_eq!(config["format_version"], 3);
     assert_eq!(config["stores"][0]["store_id"], "main");
     let desired = directory_copy::desired_resources(&request).unwrap();
     let desired =
         document(|out| candidate_desired_resources(out, &desired, OutputFormat::Json).unwrap());
-    assert_eq!(desired["format_version"], 2);
+    assert_eq!(desired["format_version"], 3);
     assert_eq!(desired["resources"][0]["kind"], "directory_copy");
     let planned = directory_copy::plan(&request, &approvals, &mut observe).unwrap();
     let planned = document(|out| {
         assert_eq!(
-            plan_json_with_version(out, &planned, &[], JsonVersion::V2).unwrap(),
+            plan_json_with_version(out, &planned, &[], JsonVersion::CURRENT).unwrap(),
             0
         )
     });
-    assert_eq!(planned["format_version"], 2);
+    assert_eq!(planned["format_version"], 3);
     assert_eq!(planned["actions"][0]["kind"], "create_directory_copy");
     assert!(!root.join("state").exists());
     assert!(!root.join("home/target").exists());
@@ -723,7 +719,7 @@ resources:
     .unwrap();
     let known = directory_copy::known_resources(context.state_directory()).unwrap();
     let known = document(|out| candidate_known_resources(out, &known, OutputFormat::Json).unwrap());
-    assert_eq!(known["format_version"], 2);
+    assert_eq!(known["format_version"], 3);
     assert_eq!(
         known["resources"][0]["content_fingerprint"],
         desired["resources"][0]["content_fingerprint"]
@@ -739,7 +735,7 @@ resources:
             0
         )
     });
-    assert_eq!(status["format_version"], 2);
+    assert_eq!(status["format_version"], 3);
     assert_eq!(status["resources"][0]["relationship"], "definitions_match");
     assert_eq!(
         status["resources"][0]["source_changes"],
@@ -773,10 +769,52 @@ resources:
             0
         )
     });
-    assert_eq!(diff["format_version"], 2);
+    assert_eq!(diff["format_version"], 3);
     assert_eq!(
         diff["resources"][0]["target_changes"],
         status["resources"][0]["target_changes"]
     );
     assert!(diff["resources"][0].get("source_changes").is_none());
+}
+
+#[test]
+fn known_reports_show_adoption_without_a_resolution_id() {
+    use crate::state::task_record::TaskKnownMember;
+
+    let member: TaskKnownMember = serde_json::from_value(json!({
+        "definition_hash": "sha256:fixture",
+        "effect": {
+            "kind": "task",
+            "environment_config": "config.yaml",
+            "observe_hash": "sha256:observe",
+            "artifact": {"hash": "sha256:artifact", "path": "resources/fixture"},
+            "removal": {"kind": "persistent"},
+            "managed_data": {},
+            "origin": "adoption"
+        }
+    }))
+    .unwrap();
+    let report = KnownResourcesReport {
+        resources: vec![],
+        tasks: vec![("base/job".into(), member)],
+    };
+    assert_eq!(
+        document(|out| known_resources(out, &report, OutputFormat::Json).unwrap()),
+        json!({
+            "format_version": 3,
+            "view": "known",
+            "resources": [{
+                "resource_id": "base/job",
+                "kind": "task",
+                "definition_hash": "sha256:fixture",
+                "origin": "adoption"
+            }]
+        })
+    );
+    let mut text = Vec::new();
+    known_resources(&mut text, &report, OutputFormat::Text).unwrap();
+    assert_eq!(
+        String::from_utf8(text).unwrap(),
+        "Known resources: 1\nbase/job: task, definition_hash: sha256:fixture, origin: adoption\n"
+    );
 }

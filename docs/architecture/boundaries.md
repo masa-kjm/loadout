@@ -103,6 +103,10 @@ Inspection commands MUST NOT acquire the apply lock; reconcile, close, or modify
 An active operation is reportable state for the commands whose contract reads it, including `status` and `diff`.
 Reporting it does not authorize recovery.
 
+## Adoption Boundary
+
+The [adoption command](../specs/adoption.md) coordinates canonical resolution, no-follow inspection, approved task observation, and pure batch and topology decisions. The CLI presents the validated proposal and obtains observe permission and adoption confirmation separately. The application holds a repository lock session through confirmation and fresh verification. The repository validates the exact Known additions and authorized topology transition and publishes one complete state. Adoption records no active operation or Plan action and grants no execution authority to the CLI.
+
 ## State and Failure Boundaries
 
 The state repository is the only authority that writes durable Known state.

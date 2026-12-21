@@ -1,5 +1,6 @@
 //! Terminal adapter. Selection, resolution, observation and planning stay in core layers.
 
+mod adoption;
 mod apply;
 mod args;
 mod render;
@@ -22,7 +23,7 @@ use std::{
     process::ExitCode,
 };
 
-const SCHEMA_EIGHT: bool = crate::schema_generation::CURRENT_MANAGED_GENERATION == 8;
+const MIXED_STATE: bool = crate::schema_generation::CURRENT_MANAGED_GENERATION >= 8;
 
 pub(crate) fn run() -> ExitCode {
     let mut stdout = io::stdout().lock();
@@ -55,6 +56,11 @@ fn run_with(
             return Ok(error.exit_code() as u8);
         }
     };
+    if matches!(&command, Command::Adopt(_))
+        && !(io::stdin().is_terminal() && io::stderr().is_terminal())
+    {
+        return adoption::nonterminal(err);
+    }
     if let Command::Init { dry_run } = command {
         let current_directory = match std::env::current_dir() {
             Ok(path) => path,
@@ -87,7 +93,7 @@ fn run_with(
             Ok(paths) => paths,
             Err(error) => return load_error(err, error),
         };
-        if SCHEMA_EIGHT {
+        if MIXED_STATE {
             match tree_queries::prepare_diff(&paths.state_directory) {
                 Ok(required) if required.is_empty() => {
                     return render_result(
@@ -107,7 +113,7 @@ fn run_with(
                 Err(error) => return render_result(Err(error), err),
             }
         }
-        if SCHEMA_EIGHT || queries::task_state_present(&paths.state_directory) {
+        if MIXED_STATE || queries::task_state_present(&paths.state_directory) {
             let machine = match MachinePaths::from_environment() {
                 Ok(machine) => machine,
                 Err(error) => return load_error(err, error),
@@ -143,6 +149,16 @@ fn run_command(
 ) -> io::Result<u8> {
     let result = match command {
         Command::Init { .. } => unreachable!("init returns before machine path selection"),
+        Command::Adopt(command) => {
+            return adoption::run(
+                &command,
+                machine,
+                &mut io::stdin().lock(),
+                io::stdin().is_terminal() && io::stderr().is_terminal(),
+                out,
+                err,
+            );
+        }
         Command::Migrate(command) => return run_migration(command, machine, out, err),
         Command::Diff { output, .. } => queries::diff(
             &machine.home,
@@ -158,7 +174,7 @@ fn run_command(
                 context,
                 selection: ValidationSelection::Root(root),
             };
-            let validation = if SCHEMA_EIGHT {
+            let validation = if MIXED_STATE {
                 tree_queries::validate(&request)
             } else {
                 queries::validate_with_tasks(&request)
@@ -180,7 +196,7 @@ fn run_command(
             };
             let request = DeclarationRequest { context, root };
             let uses_tasks = queries::task_command_required(&request);
-            if uses_tasks || (SCHEMA_EIGHT && dry_run) {
+            if uses_tasks || (MIXED_STATE && dry_run) {
                 let mut input = io::stdin().lock();
                 let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
                 return if dry_run {
@@ -214,7 +230,7 @@ fn run_command(
                     )
                 };
             }
-            let run = if SCHEMA_EIGHT {
+            let run = if MIXED_STATE {
                 apply::run_schema_eight_file
             } else {
                 apply::run
@@ -244,7 +260,7 @@ fn run_command(
                 Err(error) => return load_error(err, error),
             };
             let request = DeclarationRequest { context, root };
-            if SCHEMA_EIGHT || queries::task_command_required(&request) {
+            if MIXED_STATE || queries::task_command_required(&request) {
                 return run_task_plan(
                     &request,
                     machine,
@@ -273,7 +289,7 @@ fn run_command(
             };
             let request = DeclarationRequest { context, root };
             let repository = StateRepository::new(machine.state_directory.clone());
-            let uses_tasks = if SCHEMA_EIGHT {
+            let uses_tasks = if MIXED_STATE {
                 true
             } else {
                 match queries::status_task_command_required(&request, &repository) {
@@ -346,7 +362,7 @@ fn run_task_plan(
             verbose,
         } => (args::OutputFormat::Text, verbose, show_task_output),
     };
-    let prepare: fn(&DeclarationRequest) -> _ = if SCHEMA_EIGHT {
+    let prepare: fn(&DeclarationRequest) -> _ = if MIXED_STATE {
         tree_queries::prepare_plan
     } else {
         queries::prepare_task_plan_request
@@ -355,7 +371,7 @@ fn run_task_plan(
         &DeclarationRequest,
         &crate::inspection::task_approval::ApprovalSet,
         &mut crate::inspection::task::ObservationReporter<'_>,
-    ) -> _ = if SCHEMA_EIGHT {
+    ) -> _ = if MIXED_STATE {
         tree_queries::plan
     } else {
         queries::plan_task_request
@@ -437,7 +453,7 @@ fn run_task_status(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<u8> {
-    let required = match if SCHEMA_EIGHT {
+    let required = match if MIXED_STATE {
         tree_queries::prepare_status(request)
     } else {
         queries::prepare_task_status_request(request)
@@ -468,7 +484,7 @@ fn run_task_status(
     let mut observe = |id: &str, source, observed| {
         observations.push(task_observe::ObservationSummary::new(id, source, &observed));
     };
-    let report = if SCHEMA_EIGHT {
+    let report = if MIXED_STATE {
         tree_queries::status(request, &approvals, &mut observe)
             .map(|report| render::candidate_inspection(out, &report, false, output, &observations))
     } else {
@@ -488,7 +504,7 @@ fn run_task_diff(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<u8> {
-    let required = match if SCHEMA_EIGHT {
+    let required = match if MIXED_STATE {
         tree_queries::prepare_diff(&machine.state_directory)
     } else {
         queries::prepare_task_diff_request(&machine.state_directory)
@@ -519,7 +535,7 @@ fn run_task_diff(
     let mut observe = |id: &str, source, observed| {
         observations.push(task_observe::ObservationSummary::new(id, source, &observed));
     };
-    let report = if SCHEMA_EIGHT {
+    let report = if MIXED_STATE {
         tree_queries::diff(
             &machine.home,
             &machine.state_directory,
@@ -642,7 +658,7 @@ fn run_profile(
                 Err(error) => return load_error(err, error),
             };
             render_result(
-                (if SCHEMA_EIGHT {
+                (if MIXED_STATE {
                     tree_queries::profiles(&context)
                 } else {
                     queries::profiles(&context)
@@ -660,7 +676,7 @@ fn run_profile(
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
-            match if SCHEMA_EIGHT {
+            match if MIXED_STATE {
                 tree_queries::profile(&context, &profile_id)
             } else {
                 queries::profile(&context, &profile_id)
@@ -680,7 +696,7 @@ fn run_resource(
     err: &mut impl Write,
 ) -> io::Result<u8> {
     match command {
-        args::ResourceCommand::KnownList { format } if SCHEMA_EIGHT => render_result(
+        args::ResourceCommand::KnownList { format } if MIXED_STATE => render_result(
             tree_queries::known_resources(&machine.state_directory)
                 .map(|report| render::candidate_known_resources(out, &report, format).map(|()| 0)),
             err,
@@ -695,7 +711,7 @@ fn run_resource(
                 Ok(resource_id) => resource_id,
                 Err(error) => return input_error(err, error),
             };
-            let report = if SCHEMA_EIGHT {
+            let report = if MIXED_STATE {
                 tree_queries::known_resources(&machine.state_directory)
                     .map(|report| (report.existing, report.directory_copies))
             } else {
@@ -736,7 +752,7 @@ fn run_resource(
                 Err(error) => return load_error(err, error),
             };
             let request = DeclarationRequest { context, root };
-            let report = if SCHEMA_EIGHT {
+            let report = if MIXED_STATE {
                 tree_queries::desired_resources(&request).map(|report| {
                     render::candidate_desired_resources(out, &report, format).map(|()| 0)
                 })
@@ -760,7 +776,7 @@ fn run_resource(
                 Err(error) => return load_error(err, error),
             };
             let request = DeclarationRequest { context, root };
-            let report = if SCHEMA_EIGHT {
+            let report = if MIXED_STATE {
                 tree_queries::desired_resources(&request)
                     .map(|report| (report.existing, report.directory_copies))
             } else {
@@ -2919,7 +2935,7 @@ resources:
         for (state, exit_code) in [
             ("corrupt", 1),
             (
-                "{\"schema_version\":9,\"resources\":{},\"active_operation\":null}",
+                "{\"schema_version\":10,\"resources\":{},\"active_operation\":null}",
                 2,
             ),
         ] {

@@ -95,6 +95,25 @@ pub(crate) fn publish_task_artifact(
     task: &ResolvedTask,
     proofs: &[TaskSourceProof],
 ) -> Result<ArtifactReference, TaskArtifactError> {
+    prepare_task_artifact(task, proofs)?.publish_with_directory_sync(
+        state_directory,
+        sync_directory,
+        sync_directory,
+    )
+}
+
+/// Exact artifact material prepared without writing to the state directory.
+pub(crate) struct PreparedTaskArtifact {
+    resource_id: FullyQualifiedResourceId,
+    reference: ArtifactReference,
+    manifest_bytes: Vec<u8>,
+    contents: BTreeMap<(String, String), Vec<u8>>,
+}
+
+pub(crate) fn prepare_task_artifact(
+    task: &ResolvedTask,
+    proofs: &[TaskSourceProof],
+) -> Result<PreparedTaskArtifact, TaskArtifactError> {
     let expected = referenced_files(task)?;
     let mut contents = BTreeMap::new();
     for proof in proofs {
@@ -142,43 +161,97 @@ pub(crate) fn publish_task_artifact(
     .map_err(|error| invalid(format!("cannot serialize task manifest: {error}")))?;
     let hash = sha256(&manifest_bytes);
     let reference = reference_for(task.resource_id(), &hash)?;
-    let root = state_directory.join(&reference.path);
-    let parent = root
-        .parent()
-        .ok_or_else(|| invalid("artifact parent is absent"))?;
-    ensure_directory_path(state_directory, parent, true)?;
-    if fs::symlink_metadata(&root).is_ok() {
-        verify_task_artifact(state_directory, task.resource_id(), &reference)?;
-        return Ok(reference);
+    validate_manifest_executions(
+        &serde_json::from_slice(&manifest_bytes)
+            .map_err(|error| invalid(format!("cannot parse task manifest: {error}")))?,
+    )?;
+    Ok(PreparedTaskArtifact {
+        resource_id: task.resource_id().clone(),
+        reference,
+        manifest_bytes,
+        contents,
+    })
+}
+
+impl PreparedTaskArtifact {
+    pub(crate) fn reference(&self) -> &ArtifactReference {
+        &self.reference
     }
 
-    let temporary = unique_temporary(parent)?;
-    fs::create_dir(&temporary).map_err(|source| io_error(&temporary, source))?;
-    let temporary_identity =
-        EntryIdentity::from_path(&temporary).map_err(|source| io_error(&temporary, source))?;
-    let result = (|| {
-        let files_root = temporary.join("files");
-        fs::create_dir(&files_root).map_err(|source| io_error(&files_root, source))?;
-        for ((role, path), bytes) in &contents {
-            let destination = files_root.join(role).join(path);
-            let directory = destination
-                .parent()
-                .ok_or_else(|| invalid("file parent is absent"))?;
-            fs::create_dir_all(directory).map_err(|source| io_error(directory, source))?;
-            write_file(&destination, bytes)?;
-        }
-        write_file(&temporary.join("manifest.json"), &manifest_bytes)?;
-        sync_tree(&temporary)?;
-        verify_bundle(&temporary, &reference.hash)?;
-        publish_without_replacement(&temporary, &root)?;
-        sync_directory(parent)?;
-        verify_task_artifact(state_directory, task.resource_id(), &reference)?;
-        Ok(reference)
-    })();
-    if result.is_err() && temporary_identity.matches_path(&temporary) {
-        let _ = fs::remove_dir_all(&temporary);
+    pub(crate) fn manifest_bytes(&self) -> &[u8] {
+        &self.manifest_bytes
     }
-    result
+
+    pub(crate) fn publish(
+        &self,
+        state_directory: &Path,
+    ) -> Result<ArtifactReference, TaskArtifactError> {
+        #[cfg(not(windows))]
+        let flush = sync_directory;
+        #[cfg(windows)]
+        let flush = |path: &Path| {
+            crate::filesystem::tree::flush_ntfs_directory(path)
+                .map_err(|source| io_error(path, source))
+        };
+        self.publish_with_directory_sync(state_directory, flush, flush)
+    }
+
+    fn publish_with_directory_sync(
+        &self,
+        state_directory: &Path,
+        sync_staged: impl Fn(&Path) -> Result<(), TaskArtifactError>,
+        sync_parent: impl Fn(&Path) -> Result<(), TaskArtifactError>,
+    ) -> Result<ArtifactReference, TaskArtifactError> {
+        let root = state_directory.join(&self.reference.path);
+        let parent = root
+            .parent()
+            .ok_or_else(|| invalid("artifact parent is absent"))?;
+        ensure_directory_path(state_directory, parent, true)?;
+        let sync_ancestry = || {
+            for ancestor in parent.ancestors() {
+                sync_parent(ancestor)?;
+                if ancestor == state_directory {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        if fs::symlink_metadata(&root).is_ok() {
+            verify_task_artifact(state_directory, &self.resource_id, &self.reference)?;
+            // A previous publication may have stopped after a directory entry was installed.
+            sync_ancestry()?;
+            verify_task_artifact(state_directory, &self.resource_id, &self.reference)?;
+            return Ok(self.reference.clone());
+        }
+
+        let temporary = unique_temporary(parent)?;
+        fs::create_dir(&temporary).map_err(|source| io_error(&temporary, source))?;
+        let temporary_identity =
+            EntryIdentity::from_path(&temporary).map_err(|source| io_error(&temporary, source))?;
+        let result = (|| {
+            let files_root = temporary.join("files");
+            fs::create_dir(&files_root).map_err(|source| io_error(&files_root, source))?;
+            for ((role, path), bytes) in &self.contents {
+                let destination = files_root.join(role).join(path);
+                let directory = destination
+                    .parent()
+                    .ok_or_else(|| invalid("file parent is absent"))?;
+                fs::create_dir_all(directory).map_err(|source| io_error(directory, source))?;
+                write_file(&destination, bytes)?;
+            }
+            write_file(&temporary.join("manifest.json"), &self.manifest_bytes)?;
+            sync_tree(&temporary, &sync_staged)?;
+            verify_bundle(&temporary, &self.reference.hash)?;
+            publish_without_replacement(&temporary, &root)?;
+            sync_ancestry()?;
+            verify_task_artifact(state_directory, &self.resource_id, &self.reference)?;
+            Ok(self.reference.clone())
+        })();
+        if result.is_err() && temporary_identity.matches_path(&temporary) {
+            let _ = fs::remove_dir_all(&temporary);
+        }
+        result
+    }
 }
 
 /// Owns a temporary bundle root outside the state repository.
@@ -909,17 +982,20 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), TaskArtifactError> {
         .map_err(|source| io_error(path, source))
 }
 
-fn sync_tree(root: &Path) -> Result<(), TaskArtifactError> {
+fn sync_tree(
+    root: &Path,
+    sync: &impl Fn(&Path) -> Result<(), TaskArtifactError>,
+) -> Result<(), TaskArtifactError> {
     for entry in fs::read_dir(root).map_err(|source| io_error(root, source))? {
         let path = entry.map_err(|source| io_error(root, source))?.path();
         if fs::symlink_metadata(&path)
             .map_err(|source| io_error(&path, source))?
             .is_dir()
         {
-            sync_tree(&path)?;
+            sync_tree(&path, sync)?;
         }
     }
-    sync_directory(root)
+    sync(root)
 }
 
 #[cfg(unix)]
@@ -964,7 +1040,7 @@ fn publish_without_replacement(
     final_path: &Path,
 ) -> Result<(), TaskArtifactError> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     let source = temporary
         .as_os_str()
         .encode_wide()
@@ -976,7 +1052,14 @@ fn publish_without_replacement(
         .chain(Some(0))
         .collect::<Vec<_>>();
     // SAFETY: both nul-terminated path buffers remain valid for this call.
-    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
         return Err(io_error(final_path, io::Error::last_os_error()));
     }
     Ok(())
@@ -1136,6 +1219,52 @@ mod tests {
             reference
         );
         assert_eq!(fs::read_dir(verified.root()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn retry_flushes_the_parent_of_a_bundle_left_after_rename() {
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        let task = fixture.process_task();
+        let prepared = prepare_task_artifact(&task, &[]).unwrap();
+        let root = state.join(&prepared.reference().path);
+        let parent = root.parent().unwrap();
+        assert!(!root.exists());
+        let interrupted = prepared.publish_with_directory_sync(&state, sync_directory, |path| {
+            assert_eq!(path, parent);
+            Err(io_error(
+                path,
+                io::Error::other("injected post-rename flush failure"),
+            ))
+        });
+        assert!(interrupted.is_err());
+        assert!(root.is_dir());
+        let failed_retry = prepared.publish_with_directory_sync(&state, sync_directory, |path| {
+            assert_eq!(path, parent);
+            Err(io_error(
+                path,
+                io::Error::other("injected retry flush failure"),
+            ))
+        });
+        assert!(failed_retry.is_err());
+        let flushed = std::cell::RefCell::new(Vec::new());
+        let reference = prepared
+            .publish_with_directory_sync(&state, sync_directory, |path| {
+                flushed.borrow_mut().push(path.to_path_buf());
+                sync_directory(path)
+            })
+            .unwrap();
+        assert_eq!(reference, *prepared.reference());
+        assert_eq!(
+            flushed.into_inner(),
+            [
+                parent.to_owned(),
+                state.join("resources/root"),
+                state.join("resources"),
+                state.clone()
+            ]
+        );
+        verify_task_artifact(&state, task.resource_id(), &reference).unwrap();
     }
 
     #[test]

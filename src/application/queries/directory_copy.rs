@@ -17,7 +17,7 @@ use crate::resolver::directory_copy::{
 
 use super::*;
 
-const GENERATION: ProfileGeneration = ProfileGeneration::DirectoryCopyCandidate;
+const GENERATION: ProfileGeneration = ProfileGeneration::Current;
 
 #[derive(Debug)]
 pub(crate) struct CandidateDesiredResourcesReport {
@@ -246,7 +246,7 @@ pub(crate) fn known_resources(
 }
 
 fn load_state(path: &ResolvedPath) -> Result<TaskStateDocument, QueryError> {
-    TaskStateDocument::load_directory_copy(path).map_err(QueryError::TaskState)
+    TaskStateDocument::load(path).map_err(QueryError::TaskState)
 }
 
 pub(crate) fn status(

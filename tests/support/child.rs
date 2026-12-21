@@ -172,7 +172,7 @@ impl Terminal {
     }
 }
 
-struct Running {
+pub(super) struct Running {
     child: Child,
     description: String,
     timeout: Duration,
@@ -180,7 +180,7 @@ struct Running {
 }
 
 impl Running {
-    fn start(mut command: Command, timeout: Duration) -> Self {
+    pub(super) fn start(mut command: Command, timeout: Duration) -> Self {
         let description = format!("{command:?}");
         let deadline = Instant::now() + timeout;
         let child = command
@@ -194,7 +194,7 @@ impl Running {
         }
     }
 
-    fn poll(&mut self) -> Option<ExitStatus> {
+    pub(super) fn poll(&mut self) -> Option<ExitStatus> {
         let status = self.child.try_wait().unwrap();
         if status.is_none() {
             assert!(

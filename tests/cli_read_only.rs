@@ -22,11 +22,7 @@ mod child;
 mod schema_generation;
 use schema_generation::CURRENT_MANAGED_GENERATION;
 
-const FORMAT_VERSION: u32 = if CURRENT_MANAGED_GENERATION == 8 {
-    2
-} else {
-    1
-};
+const FORMAT_VERSION: u32 = 3;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -197,7 +193,7 @@ impl Fixture {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                if CURRENT_MANAGED_GENERATION == 8 {
+                if CURRENT_MANAGED_GENERATION >= 8 {
                     operation.insert(
                         "schema_version".to_owned(),
                         json!(CURRENT_MANAGED_GENERATION),
@@ -2780,10 +2776,7 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         serde_yaml::from_slice(&fs::read(probe.path("cwd/.loadout/profiles/base.yaml")).unwrap())
             .unwrap();
     let generation = profile["schema_version"].as_u64().unwrap();
-    assert!(matches!(generation, 7 | 8));
-    if candidate.is_some() {
-        assert_eq!(generation, 8);
-    }
+    assert_eq!(generation, u64::from(CURRENT_MANAGED_GENERATION));
     let write_profile = |fixture: &Fixture, resources: &str| {
         fixture.write(
             "portable/profiles/base.yaml",
@@ -3041,7 +3034,7 @@ fn copy_recovery_keeps_matching_create_uncertain_and_blocks_a_fresh_plan() {
         2,
         &[
             "apply failed during Recovery",
-            if CURRENT_MANAGED_GENERATION == 8 {
+            if CURRENT_MANAGED_GENERATION >= 8 {
                 "unresolved operation uncertain-copy-create"
             } else {
                 "must be recovered"

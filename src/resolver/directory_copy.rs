@@ -15,6 +15,7 @@ use crate::inspection::directory_copy::{TreeObservation, observe_source};
 use crate::inspection::source::PhysicalStoreRoot;
 use std::collections::BTreeMap;
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct DirectoryCopyCandidate {
     pub(crate) existing: ResolvedApplyInput,
     pub(crate) claims: ClaimContext,
@@ -88,7 +89,7 @@ pub(crate) fn validate_candidate_profile_schemas(
         context,
         environment,
         allow_tasks,
-        ProfileGeneration::DirectoryCopyCandidate,
+        ProfileGeneration::Current,
     )
     .map(|_| ())
 }
@@ -101,7 +102,7 @@ fn resolve(
     mode: FileResolutionMode,
     verify_links_for_tasks: bool,
 ) -> Result<DirectoryCopyCandidate, ResolverError> {
-    let generation = ProfileGeneration::DirectoryCopyCandidate;
+    let generation = ProfileGeneration::Current;
     let profiles = discover_profiles_for_generation(context, environment, allow_tasks, generation)?;
     let declarations = bind_declarations(
         context,
@@ -114,7 +115,12 @@ fn resolve(
     let claims = declarations.claim_context(context)?;
     validate_target_claims(&claims)?;
     let (root, resources, tasks, orchestration, checked_instances, exclusions) =
-        resolve_bound_inputs(context, declarations, generation, TaskResolution::Runtime)?;
+        resolve_bound_inputs(
+            context,
+            declarations,
+            super::StoreInventory::ReferencedForDirectoryCopy,
+            TaskResolution::Runtime,
+        )?;
     let mode = if verify_links_for_tasks && !tasks.is_empty() {
         FileResolutionMode::Apply
     } else {

@@ -112,6 +112,10 @@ for sensitivity in false true; do
         cargo test --locked --lib native_directory_copy_apfs_cross_mount -- --ignored --nocapture
       run_probe 9 env TMPDIR="$mountpoint" cargo test --locked --test cli_directory_copy -- \
         --include-ignored --nocapture
+      run_probe 6 env TMPDIR="$mountpoint" cargo test --locked --test cli_adopt_files -- \
+        --include-ignored --nocapture
+      run_probe 4 env TMPDIR="$mountpoint" cargo test --locked --lib cli::adoption::tests -- \
+        --include-ignored --nocapture
     else
       echo "Could not establish disposable nodev APFS fixture with case_sensitive=$sensitivity." >&2
       failed=1

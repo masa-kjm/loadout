@@ -168,6 +168,10 @@ The conservative rebuild set is computed from an undirected graph of recorded di
 
 For old `A → B` and proposed `B → A`, the Plan reports both directions and the recorded component containing `A` and `B` as the minimum conservative rebuild set. If a recorded `C → A` shares the component, `C` is included. The operator removes the entire reported set from Desired, applies its stale removal under recorded order until every member and old ordering fact is gone, then restores the new declarations and replans. An incomplete removal or uncertain operation cannot be presented as completed rebuilding. Stale removal follows only recorded topology, never the contradictory new declaration.
 
+## Explicit Adoption
+
+[Resource Adoption](adoption.md) uses the default Desired and the same no-follow observations and applied ordering model. Its verified selected members authorize current-output topology publication in dependency order, with fresh evidence for all required unchanged Known effects. Adoption has a separate prompt and atomic batch state update. It creates no lifecycle action, apply Plan, or recovery operation.
+
 ## Dry Run
 
 `apply --dry-run` performs resolution, validation, observation, and planning only. Approved task observe processes may have author-controlled external effects.

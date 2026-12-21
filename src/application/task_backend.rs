@@ -2385,7 +2385,7 @@ mod tests {
         )
         .unwrap();
             let profile = format!(
-                "schema_version: 8\nid: base\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: files, path: source }}, target: ~/.item }}\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', 'test -f marker'] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', '{}'] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: 9\nid: base\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: files, path: source }}, target: ~/.item }}\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', 'test -f marker'] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', '{}'] }} }}\n        working_directory: {}\n      persistent: true\n",
                 root.display(),
                 apply_command,
                 root.display()
@@ -3357,7 +3357,7 @@ mod tests {
             graph,
         );
         let wire = serde_json::json!({
-            "schema_version": 8, "resources": known, "active_operation": operation,
+            "schema_version": 9, "resources": known, "active_operation": operation,
             "manual_resolutions": [],
             "applied_lifecycle_topology": {
                 "current": [{"id": "stage/base/group", "members": ["base/a", "base/b", "base/c"], "origin": "stage", "after": []}],
@@ -4423,7 +4423,7 @@ mod tests {
         fs::write(&config,
             "schema_version: 2\ndefault_profile: base\nprofile_discovery: { paths: [profiles] }\nstores: { main: { type: local, properties: { path: missing-store } } }\n").unwrap();
         fs::write(profiles.join("base.yaml"), r#"
-schema_version: 8
+schema_version: 9
 id: base
 resources:
   copy:
@@ -4510,7 +4510,7 @@ resources:
             ));
             assert_eq!(changes, [TaskActionStatusRecord::Failed]);
             assert!(
-                TaskStateDocument::load_directory_copy(&state)
+                TaskStateDocument::load(&state)
                     .unwrap()
                     .operation()
                     .is_none()
@@ -4634,7 +4634,7 @@ stores: { main: { type: local, properties: { path: store } } }
         )
         .unwrap();
         fs::write(root.join("profiles/base.yaml"), r#"
-schema_version: 8
+schema_version: 9
 id: base
 resources:
   current:
@@ -4679,7 +4679,7 @@ resources:
         fs::write(
             root.join("profiles/base.yaml"),
             r#"
-schema_version: 8
+schema_version: 9
 id: base
 resources:
   tree:
@@ -4798,9 +4798,7 @@ resources:
                     fs::read(root.join("home/tree/item")).unwrap(),
                     b"source bytes"
                 );
-                let state =
-                    TaskStateDocument::load_directory_copy(request.context.state_directory())
-                        .unwrap();
+                let state = TaskStateDocument::load(request.context.state_directory()).unwrap();
                 assert!(state.operation().is_none());
                 continue;
             }
@@ -4820,8 +4818,7 @@ resources:
                 b"source bytes"
             );
             assert!(root.join("home/marker").is_file());
-            let state =
-                TaskStateDocument::load_directory_copy(request.context.state_directory()).unwrap();
+            let state = TaskStateDocument::load(request.context.state_directory()).unwrap();
             assert!(state.operation().is_none());
             assert!(state.task_known("base/job").is_some());
             assert_eq!(
@@ -4907,7 +4904,7 @@ resources:
         )
         .unwrap();
         let state = request.context.state_directory();
-        let mut locked = TaskLockedDocument::open_directory_copy(state.clone()).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
         locked.begin_directory_copy_operation(operation).unwrap();
         for progress in [
             Progress::Running,
@@ -4944,7 +4941,7 @@ resources:
             result,
             Err(TaskApplyPreparationError::Unresolved(ref id)) if id == "directory-copy-recovery"
         ));
-        let stored = TaskStateDocument::load_directory_copy(state).unwrap();
+        let stored = TaskStateDocument::load(state).unwrap();
         let operation = stored.operation().unwrap();
         assert_eq!(
             operation
@@ -5104,7 +5101,7 @@ resources:
             )
             .unwrap()
         };
-        let mut locked = TaskLockedDocument::open_directory_copy(state.clone()).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
         let create = RecordedAction::from_action(&PlannedAction::create_link(old)).unwrap();
         locked
             .begin_directory_copy_operation(operation("create", ActionRole::CurrentCreate, create))
@@ -5192,7 +5189,7 @@ resources:
                 (temporary.as_path().to_path_buf(), ClaimIssueKind::Overlap)
             };
             assert_eq!(conflicts, vec![(temporary.clone(), other, kind)]);
-            let stored = TaskStateDocument::load_directory_copy(state).unwrap();
+            let stored = TaskStateDocument::load(state).unwrap();
             assert_eq!(stored.file_known().unwrap(), known);
             let operation = stored.operation().unwrap();
             assert_eq!(
@@ -5324,14 +5321,14 @@ resources:
         let root_profile = profiles.join("base.yaml");
         let profile = |value| {
             format!(
-                "schema_version: 8\nid: base\nincludes: [{{ id: tool, with: {{ value: {value} }} }}]\nresources: {{}}\n"
+                "schema_version: 9\nid: base\nincludes: [{{ id: tool, with: {{ value: {value} }} }}]\nresources: {{}}\n"
             )
         };
         fs::write(&root_profile, profile("valid")).unwrap();
         fs::write(
             profiles.join("tool.yaml"),
             "\
-schema_version: 8
+schema_version: 9
 id: tool
 parameters: { value: string }
 resources:

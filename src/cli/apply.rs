@@ -439,7 +439,7 @@ pub(super) fn run_tasks(
     use crate::application::task_backend;
     use task_backend::MixedApplyError;
 
-    if super::SCHEMA_EIGHT {
+    if super::MIXED_STATE {
         return run_schema_eight_tasks(request, machine, options, input, out, err);
     }
 

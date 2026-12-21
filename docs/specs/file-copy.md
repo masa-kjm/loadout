@@ -4,7 +4,7 @@
 
 This specification defines the current `copy` operation for a `file` resource.
 It copies one regular file from a local store to one regular-file target below the current user's home directory.
-It does not define directory copying, metadata synchronization, remote sources, import, adoption, or migration.
+It does not define directory copying, metadata synchronization, remote sources, import, or migration. [Explicit adoption](adoption.md) uses the equality and ownership rules defined here.
 
 The source and target path syntax, physical containment requirements, no-follow parent checks, Windows path representation, and external filesystem concurrency limits in [File Links](file-link.md) apply to copies unless this specification states otherwise.
 
@@ -59,7 +59,7 @@ Actual inspection first proves target containment and parent safety.
 For a copy whose target parent is safe, Actual observation is one of `missing`, `expected_copy`, `other_regular_file`, `other_entry`, or `unsafe_path`.
 `expected_copy` means a no-follow regular-file observation whose bytes hash to the Known record's `content_fingerprint`.
 `other_regular_file` includes a file that hashes to the desired source content but has no matching Known record.
-It is unmanaged and MUST NOT be adopted.
+It is unmanaged during ordinary planning and execution. [Explicit adoption](adoption.md) may register an exact match after separate verification and confirmation.
 
 Known ownership for a copy consists of its fully qualified resource ID, resolved source and target paths, definition hash, and applied `content_fingerprint`.
 Known state alone never authorizes replacement or removal.

@@ -98,6 +98,8 @@ An absent state file is an empty Known set, as specified in [State and Recovery]
 An unsupported, malformed, unreadable, or invariant-violating state document is an error; the command MUST NOT rewrite, migrate, or otherwise repair it.
 An unknown Known resource ID is an input error.
 
+Report adopted tasks with the `adoption` origin in text provenance and with `"origin": "adoption"` in JSON. The resolution ID is specific to the manual-resolution origin. Inspecting matching unmanaged effects never registers them. [Resource Adoption](adoption.md) is a separate, confirmed state-writing operation.
+
 ## Status
 
 `status` reports one selected root profile's Desired state, all Known state, and the corresponding Actual observations.

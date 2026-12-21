@@ -81,14 +81,14 @@ where
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ProfileGeneration {
     Current,
-    DirectoryCopyCandidate,
+    SchemaEight,
 }
 
 impl ProfileGeneration {
-    fn version(self) -> u32 {
+    pub(crate) fn version(self) -> u32 {
         match self {
             Self::Current => crate::schema_generation::CURRENT_MANAGED_GENERATION,
-            Self::DirectoryCopyCandidate => 8,
+            Self::SchemaEight => 8,
         }
     }
 }

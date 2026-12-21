@@ -558,7 +558,7 @@ mod unix {
                 usize::from(first_succeeds)
             );
             f.write("portable/config.yaml", "invalid");
-            let expected_diagnostics: &[&str] = if CURRENT_MANAGED_GENERATION == 8 {
+            let expected_diagnostics: &[&str] = if CURRENT_MANAGED_GENERATION >= 8 {
                 &["Resolution", "invalid environment configuration"]
             } else {
                 &["Recovery", "operation retained", "Uncertain"]

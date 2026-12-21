@@ -45,6 +45,7 @@ fn write_report(
             format_version: match version {
                 JsonVersion::V1 => 1,
                 JsonVersion::V2 => 2,
+                JsonVersion::V3 => 3,
             },
             body,
         },
@@ -212,6 +213,7 @@ struct TaskFacts<'a> {
 enum TaskOrigin {
     Execution,
     ManualResolution,
+    Adoption,
 }
 
 impl From<TaskKnownOrigin> for TaskOrigin {
@@ -219,6 +221,7 @@ impl From<TaskKnownOrigin> for TaskOrigin {
         match origin {
             TaskKnownOrigin::Execution => Self::Execution,
             TaskKnownOrigin::ManualResolution => Self::ManualResolution,
+            TaskKnownOrigin::Adoption => Self::Adoption,
         }
     }
 }

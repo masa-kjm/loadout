@@ -210,7 +210,7 @@ fn legacy_phase_skip_audit_replays_unchanged_in_both_state_generations() {
 }
 
 #[test]
-fn schema_seven_to_eight_migration_preserves_closed_task_audit_and_artifact() {
+fn adjacent_migrations_preserve_known_topology_artifacts_and_both_audit_generations() {
     use crate::domain::file_link::ResolvedFileLink;
     use crate::domain::known::{AppliedBarrier, KnownFileLink, KnownResource};
     use crate::migration::{MigrationFacade, MigrationRequest};
@@ -273,7 +273,7 @@ fn schema_seven_to_eight_migration_preserves_closed_task_audit_and_artifact() {
         state.clone(),
     )
     .unwrap();
-    let request = MigrationRequest::new(context, 8);
+    let request = MigrationRequest::new(context.clone(), 8);
     assert!(
         MigrationFacade::present(&request)
             .unwrap_err()
@@ -303,9 +303,53 @@ fn schema_seven_to_eight_migration_preserves_closed_task_audit_and_artifact() {
     let presentation = MigrationFacade::present(&request).unwrap();
     MigrationFacade::execute(request, &presentation).unwrap();
     expected["schema_version"] = json!(8);
-    let actual: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let actual: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(actual, expected);
+    assert_eq!(std::fs::read(&artifact).unwrap(), artifact_bytes);
+
+    let mut document = decode(&actual, &state).unwrap();
+    document
+        .set_operation(running_operation(
+            &state,
+            "schema-eight",
+            &["root/eight"],
+            Some(8),
+        ))
+        .unwrap();
+    let current_request = MigrationRequest::new(context, 9);
+    let active = document.snapshot_bytes().unwrap();
+    std::fs::write(&path, &active).unwrap();
+    assert!(
+        MigrationFacade::present(&current_request)
+            .unwrap_err()
+            .to_string()
+            .contains("active operation")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), active);
+
+    forget(&mut document, "schema-eight", "root/eight");
+    let mut expected = serde_json::to_value(&document).unwrap();
+    std::fs::write(
+        directory.0.join("profiles/ahead.yaml"),
+        "schema_version: 9 # keep\nid: ahead\nresources: {}\n",
+    )
+    .unwrap();
+    std::fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+    let presentation = MigrationFacade::present(&current_request).unwrap();
+    MigrationFacade::execute(current_request, &presentation).unwrap();
+    expected["schema_version"] = json!(9);
+    let actual = std::fs::read(path).unwrap();
+    let decoded = TaskStateDocument::decode(&actual, &state).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
     assert_eq!(std::fs::read(artifact).unwrap(), artifact_bytes);
+    assert_eq!(
+        std::fs::read_to_string(directory.0.join("profiles/root.yaml")).unwrap(),
+        "schema_version: 9\nid: root\nresources: {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.0.join("profiles/ahead.yaml")).unwrap(),
+        "schema_version: 9 # keep\nid: ahead\nresources: {}\n"
+    );
 }
 
 #[test]
@@ -616,7 +660,7 @@ fn closed_mixed_audit_replays_tree_skips_and_preserves_staged_facts() {
     strip_versions(&mut legacy["manual_resolutions"][0]["resolution_context"]);
     assert_eq!(
         decode(&legacy, &directory.0).unwrap_err().to_string(),
-        "Directory Copy action requires operation schema 8"
+        "Directory Copy action requires a versioned operation"
     );
     for (field, changed) in [
         ("temporary_cleanup_guard", json!("clear")),
@@ -645,4 +689,119 @@ fn closed_mixed_audit_replays_tree_skips_and_preserves_staged_facts() {
     changed_skip["manual_resolutions"][0]["resolution_context"]["operation_after"]["skip_reasons"]
         ["root/pending"] = json!({"kind": "global_abort", "initiating_action_id": "root/a"});
     assert!(decode(&changed_skip, &directory.0).is_err());
+}
+
+#[test]
+fn adopted_task_provenance_is_limited_to_schema_nine_known_premises() {
+    let directory = Directory::new();
+    let mut document = TaskStateDocument::empty();
+    let mut operation = running_operation(&directory.0, "changing", &["root/a"], Some(9));
+    let action = operation.task_action_mut("root/a").unwrap();
+    let effect = action.final_effect.as_ref().unwrap();
+    let adopted = TaskKnownMember {
+        definition_hash: action.definition_hash.clone(),
+        effect: TaskKnownEffect {
+            kind: effect.kind,
+            environment_config: effect.environment_config.clone(),
+            observe_hash: effect.observe_hash.clone(),
+            observe: Some(effect.observe.clone()),
+            effect_key: effect.effect_key.clone(),
+            artifact: effect.artifact.clone(),
+            removal: effect.removal.clone(),
+            managed_data: BTreeMap::new(),
+            origin: TaskKnownOrigin::Adoption,
+            resolution_id: None,
+        },
+    };
+    document
+        .set_task_known("root/a", Some(adopted.clone()))
+        .unwrap();
+
+    let read =
+        |wire: &Value| TaskStateDocument::decode(&serde_json::to_vec(wire).unwrap(), &directory.0);
+    let known = serde_json::to_value(&document).unwrap();
+    assert!(read(&known).is_ok());
+    for (field, replacement) in [
+        ("managed_data", json!({"unexpected": "value"})),
+        ("resolution_id", json!("manual-only")),
+        ("artifact", json!({"hash": "invalid", "path": "invalid"})),
+    ] {
+        let mut corrupted = known.clone();
+        corrupted["resources"]["root/a"]["effect"][field] = replacement;
+        assert!(read(&corrupted).is_err(), "accepted {field}");
+    }
+    for generation in [7, 8] {
+        let mut historical = known.clone();
+        historical["schema_version"] = json!(generation);
+        assert!(
+            TaskStateDocument::decode_generation(
+                &serde_json::to_vec(&historical).unwrap(),
+                &directory.0,
+                generation
+            )
+            .is_err()
+        );
+    }
+
+    action.old_definition_hash = Some(adopted.definition_hash);
+    action.old_effect = Some(adopted.effect);
+    let mut graph = operation.graph().unwrap();
+    graph.actions[0].role = ActionRole::CurrentChange;
+    operation.graph = PersistedOperationGraph::from_graph(&graph);
+    document.set_operation(operation).unwrap();
+    let active = serde_json::to_value(&document).unwrap();
+    assert!(read(&active).is_ok());
+
+    let mut corrupted = active.clone();
+    corrupted["active_operation"]["schema_version"] = json!(8);
+    assert!(read(&corrupted).is_err());
+
+    let mut corrupted = active.clone();
+    corrupted["active_operation"]["actions"]["root/a"]["final_effect"]["origin"] =
+        json!("adoption");
+    assert!(read(&corrupted).is_err());
+
+    document
+        .resolve_action_with_id(
+            "changing",
+            "root/a",
+            ResolutionChoice::Applied,
+            ResolutionObservation::Satisfied,
+            "applied-after-adoption".into(),
+        )
+        .unwrap();
+    let closed = serde_json::to_value(&document).unwrap();
+    assert_eq!(
+        serde_json::to_value(read(&closed).unwrap()).unwrap(),
+        closed
+    );
+    assert_eq!(
+        closed["manual_resolutions"][0]["known_delta"]["before"]["effect"]["origin"],
+        "adoption"
+    );
+    assert_eq!(
+        closed["manual_resolutions"][0]["known_delta"]["after"]["effect"]["origin"],
+        "manual_resolution"
+    );
+    assert_eq!(
+        closed["manual_resolutions"][0]["resolution_context"]["operation_schema_version"],
+        9
+    );
+    for generation in [7, 8] {
+        let mut corrupted = closed.clone();
+        let context = &mut corrupted["manual_resolutions"][0]["resolution_context"];
+        if generation == 7 {
+            strip_versions(context);
+        } else {
+            context["operation_schema_version"] = json!(8);
+            for snapshot in ["operation_before", "operation_after"] {
+                context[snapshot]["schema_version"] = json!(8);
+            }
+        }
+        assert!(read(&corrupted).is_err());
+    }
+    let mut corrupted = closed.clone();
+    corrupted["manual_resolutions"][0]["known_delta"]["after"]["effect"]["origin"] =
+        json!("adoption");
+    assert!(read(&corrupted).is_err());
 }

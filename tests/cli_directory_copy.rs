@@ -65,7 +65,7 @@ impl Fixture {
         fixture.write("store/tree/data", "original primary bytes\n");
         fixture.write("store/tree/deleted", "will be removed from Source\n");
         fixture.configure_store(true);
-        fixture.literal(8);
+        fixture.literal(9);
         fixture
     }
 
@@ -227,32 +227,23 @@ fn directory_copy_schema_gate_matches_the_public_report_generation() {
         fs::remove_file(fixture.path("store/tree/deleted")).unwrap();
     }
     let diff = report(fixture.read_only(&["diff", "--format", "json"], false), 0);
-    fixture.literal(7);
-    match diff["format_version"].as_u64() {
-        Some(1) => {
-            expect(fixture.read_only(&["validate"], true), 2, &["directory"]);
-            fixture.literal(8);
-            expect(
-                fixture.read_only(&["validate"], true),
-                2,
-                &["unsupported schema_version 8; expected 7"],
-            );
-        }
-        Some(2) => {
-            expect(
-                fixture.read_only(&["validate"], true),
-                2,
-                &["unsupported schema_version 7; expected 8"],
-            );
-            fixture.literal(8);
-            expect(
-                fixture.read_only(&["validate"], true),
-                0,
-                &["valid profile: base"],
-            );
-        }
-        version => panic!("unexpected public report generation: {version:?}"),
+    assert_eq!(diff["format_version"], 3);
+    for generation in [7, 8] {
+        fixture.literal(generation);
+        expect(
+            fixture.read_only(&["validate"], true),
+            2,
+            &[&format!(
+                "unsupported schema_version {generation}; expected 9"
+            )],
+        );
     }
+    fixture.literal(9);
+    expect(
+        fixture.read_only(&["validate"], true),
+        0,
+        &["valid profile: base"],
+    );
 }
 
 #[test]
@@ -265,7 +256,7 @@ fn directory_copy_cutover_preserves_legacy_migration_diagnostics() {
             fixture.read_only(&["validate"], true),
             2,
             &[
-                &format!("unsupported schema_version {schema}; expected 8"),
+                &format!("unsupported schema_version {schema}; expected 9"),
                 "loadout migrate --config",
             ],
         );
@@ -300,11 +291,11 @@ fn directory_copy_cutover_accepts_a_composed_and_bound_declaration() {
     );
     fixture.write(
         PROFILE,
-        "schema_version: 8\nid: base\nincludes: [{ id: template, as: bound, with: { kind: directory, operation: copy } }]\nresources: {}\n",
+        "schema_version: 9\nid: base\nincludes: [{ id: template, as: bound, with: { kind: directory, operation: copy } }]\nresources: {}\n",
     );
     fixture.write(
         "portable/profiles/template.yaml",
-        "schema_version: 8\nid: template\nparameters: { kind: string, operation: string }\nresources:\n  tree:\n    type: file\n    properties: { kind: { parameter: kind }, operation: { parameter: operation }, source: { store: files, path: tree }, target: ~/target }\n",
+        "schema_version: 9\nid: template\nparameters: { kind: string, operation: string }\nresources:\n  tree:\n    type: file\n    properties: { kind: { parameter: kind }, operation: { parameter: operation }, source: { store: files, path: tree }, target: ~/target }\n",
     );
     expect(
         fixture.read_only(&["validate"], true),
@@ -315,7 +306,7 @@ fn directory_copy_cutover_accepts_a_composed_and_bound_declaration() {
         fixture.read_only(&["resource", "list", "--format", "json"], true),
         0,
     );
-    assert_eq!(desired["format_version"], 2);
+    assert_eq!(desired["format_version"], 3);
     assert_eq!(desired["resources"][0]["resource_id"], "base/bound/tree");
     assert_eq!(desired["resources"][0]["kind"], "directory_copy");
     assert!(desired["resources"][0].get("entries").is_none());
@@ -324,13 +315,13 @@ fn directory_copy_cutover_accepts_a_composed_and_bound_declaration() {
         ["profile", "list", "--format", "json"],
     ] {
         let report = report(fixture.read_only(&arguments, true), 0);
-        assert_eq!(report["format_version"], 2, "{arguments:?}");
+        assert_eq!(report["format_version"], 3, "{arguments:?}");
     }
     let known = report(
         fixture.read_only(&["resource", "list", "--known", "--format", "json"], false),
         0,
     );
-    assert_eq!(known["format_version"], 2);
+    assert_eq!(known["format_version"], 3);
     assert!(known["resources"].as_array().unwrap().is_empty());
     expect(
         fixture.read_only(&["resource", "show", "base/bound/tree"], true),
@@ -341,7 +332,7 @@ fn directory_copy_cutover_accepts_a_composed_and_bound_declaration() {
     assert!(
         fs::read_to_string(fixture.path("cwd/.loadout/profiles/base.yaml"))
             .unwrap()
-            .starts_with("schema_version: 8\n")
+            .starts_with("schema_version: 9\n")
     );
     expect(
         fixture.read_only(&["validate", "--config", ".loadout/config.yaml"], false),
@@ -388,7 +379,7 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
     }
     let initial_source = fixture.snapshot(SOURCE);
     let plan = report(fixture.read_only(&["plan", "--format", "json"], true), 0);
-    assert_eq!(plan["format_version"], 2);
+    assert_eq!(plan["format_version"], 3);
     assert_eq!(plan["actions"][0]["kind"], "create_directory_copy");
     assert_eq!(plan["actions"][0]["reason"], "target_missing");
     expect(
@@ -420,7 +411,7 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
     fixture.assert_no_temporary(true);
     assert_eq!(fixture.snapshot(SOURCE), initial_source);
     let before = fixture.state();
-    assert_eq!(before["schema_version"], 8);
+    assert_eq!(before["schema_version"], 9);
     assert_eq!(
         before["resources"]["base/tree"]["effect"]["kind"],
         "directory_copy"
@@ -457,7 +448,7 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
     fs::remove_dir(source.join("empty")).unwrap();
     fs::write(source.join("empty"), b"formerly an empty directory\n").unwrap();
     let changed = report(fixture.read_only(&["status", "--format", "json"], true), 0);
-    assert_eq!(changed["format_version"], 2);
+    assert_eq!(changed["format_version"], 3);
     assert_eq!(
         changed["resources"][0]["source_changes"],
         json!([
@@ -516,7 +507,7 @@ fn directory_copy_ntfs_creates_distinct_missing_target_names() {
         &["café", "cafè", "cafê"],
     ] {
         let fixture = Fixture::new(cutover_binary());
-        let mut profile = String::from("schema_version: 8\nid: base\nresources:\n");
+        let mut profile = String::from("schema_version: 9\nid: base\nresources:\n");
         for (index, target) in targets.iter().enumerate() {
             profile.push_str(&format!(
                 "  tree{index}:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: files, path: tree }}, target: ~/{target} }}\n"
@@ -565,7 +556,7 @@ fn directory_copy_ntfs_blocks_missing_case_and_short_name_collisions_before_writ
     ] {
         let fixture = Fixture::new(cutover_binary());
         fixture.write(PROFILE, &format!(
-            "schema_version: 8\nid: base\nresources:\n  first:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: files, path: tree }}, target: '~/{first}' }}\n  second:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: files, path: tree }}, target: '~/{second}' }}\n"
+            "schema_version: 9\nid: base\nresources:\n  first:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: files, path: tree }}, target: '~/{first}' }}\n  second:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: files, path: tree }}, target: '~/{second}' }}\n"
         ));
         let home = fixture.snapshot("home");
         let source = fixture.snapshot(SOURCE);
@@ -728,7 +719,7 @@ fn directory_copy_cutover_withdraws_and_forgets_without_the_old_store() {
             return;
         }
         fixture.apply("create_directory_copy base/tree", 1);
-        fixture.write(PROFILE, "schema_version: 8\nid: base\nresources: {}\n");
+        fixture.write(PROFILE, "schema_version: 9\nid: base\nresources: {}\n");
         fixture.configure_store(false);
         fs::rename(fixture.path("store"), fixture.path("operator-held-store")).unwrap();
         assert!(!fixture.path(SOURCE).exists());
@@ -770,7 +761,7 @@ fn directory_copy_cutover_blocks_stale_actions_when_the_protected_store_is_unpro
             return;
         }
         fixture.apply("create_directory_copy base/tree", 1);
-        fixture.write(PROFILE, "schema_version: 8\nid: base\nresources: {}\n");
+        fixture.write(PROFILE, "schema_version: 9\nid: base\nresources: {}\n");
         fs::rename(fixture.path("store"), fixture.path("operator-held-store")).unwrap();
         if missing {
             fs::rename(fixture.path(TARGET), fixture.path("operator-held-target")).unwrap();
@@ -852,7 +843,7 @@ fn directory_copy_cutover_blocks_unmanaged_and_drifted_trees() {
     let before_diff = fixture.snapshot("");
     let diff = report(child::run(command, &fixture.root), 0);
     assert_eq!(fixture.snapshot(""), before_diff);
-    assert_eq!(diff["format_version"], 2);
+    assert_eq!(diff["format_version"], 3);
     assert_eq!(
         diff["resources"][0]["target_changes"],
         json!([
@@ -866,7 +857,7 @@ fn directory_copy_cutover_blocks_unmanaged_and_drifted_trees() {
         &["unexpected tree"],
     );
     assert_eq!(fixture.snapshot(""), before);
-    fixture.write(PROFILE, "schema_version: 8\nid: base\nresources: {}\n");
+    fixture.write(PROFILE, "schema_version: 9\nid: base\nresources: {}\n");
     let stale = fixture.snapshot("");
     expect(
         fixture.run(&["apply", "--yes"], true),
@@ -885,14 +876,14 @@ fn directory_copy_cutover_preserves_file_copy_apply() {
     let file = Fixture::new(cutover_binary());
     file.write(
         PROFILE,
-        "schema_version: 8\nid: base\nresources:\n  file:\n    type: file\n    properties: { kind: file, operation: copy, source: { store: files, path: tree/data }, target: ~/target }\n",
+        "schema_version: 9\nid: base\nresources:\n  file:\n    type: file\n    properties: { kind: file, operation: copy, source: { store: files, path: tree/data }, target: ~/target }\n",
     );
     file.apply("create_copy base/file", 1);
     assert_eq!(
         fs::read(file.path(TARGET)).unwrap(),
         b"original primary bytes\n"
     );
-    assert_eq!(file.state()["schema_version"], 8);
+    assert_eq!(file.state()["schema_version"], 9);
     assert_eq!(
         file.state()["resources"]["base/file"]["effect"]["kind"],
         "file_copy"
@@ -906,7 +897,7 @@ fn directory_copy_cutover_preserves_task_only_apply() {
     let task = Fixture::new(cutover_binary());
     task.write(
         PROFILE,
-        "schema_version: 8\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/sh, arguments: [-c, 'test -f effect'] } }\n        working_directory: ~/\n      apply:\n        run: { process: { executable: /bin/sh, arguments: [-c, 'touch effect'] } }\n        working_directory: ~/\n      persistent: true\n",
+        "schema_version: 9\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/sh, arguments: [-c, 'test -f effect'] } }\n        working_directory: ~/\n      apply:\n        run: { process: { executable: /bin/sh, arguments: [-c, 'touch effect'] } }\n        working_directory: ~/\n      persistent: true\n",
     );
     expect(
         task.run(&["apply", "--allow-observe", "--yes"], true),
@@ -914,7 +905,7 @@ fn directory_copy_cutover_preserves_task_only_apply() {
         &["run_task base/job", "apply completed: 1 committed actions"],
     );
     assert!(task.path("home/effect").is_file());
-    assert_eq!(task.state()["schema_version"], 8);
+    assert_eq!(task.state()["schema_version"], 9);
     assert_eq!(
         task.state()["resources"]["base/job"]["effect"]["kind"],
         "task"
@@ -964,19 +955,19 @@ fn directory_copy_cutover_reloads_migrated_and_mixed_task_audits() {
     fixture.write(
         PROFILE,
         &format!(
-            "schema_version: 8\nid: base\nresources:\n{}",
+            "schema_version: 9\nid: base\nresources:\n{}",
             task("legacy", "")
         ),
     );
     let interrupted = apply(&fixture);
-    assert_eq!(interrupted["schema_version"], 8);
+    assert_eq!(interrupted["schema_version"], 9);
     let active = &interrupted["active_operation"];
     let legacy_id = action_id(active, "base/legacy");
     let migrated = resolve(&fixture, active, legacy_id);
     assert_eq!(migrated["manual_resolutions"].as_array().unwrap().len(), 1);
-    assert_eq!(migrated["schema_version"], 8);
+    assert_eq!(migrated["schema_version"], 9);
 
-    fixture.literal(8);
+    fixture.literal(9);
     let tree = fs::read_to_string(fixture.path(PROFILE)).unwrap();
     fixture.write(
         PROFILE,
@@ -1001,7 +992,7 @@ fn directory_copy_cutover_reloads_migrated_and_mixed_task_audits() {
     assert!(fixture.path("home/job-effect").is_file());
     assert!(!fixture.path("home/tail-effect").exists());
     let active = &mixed["active_operation"];
-    assert_eq!(active["schema_version"], 8);
+    assert_eq!(active["schema_version"], 9);
     let tree_id = action_id(active, "base/tree");
     let job_id = action_id(active, "base/job");
     let tail_id = action_id(active, "base/tail");
@@ -1018,7 +1009,7 @@ fn directory_copy_cutover_reloads_migrated_and_mixed_task_audits() {
     assert_eq!(audits.len(), 2);
     assert_eq!(audits[0], migrated["manual_resolutions"][0]);
     let context = &audits[1]["resolution_context"];
-    assert_eq!(context["operation_schema_version"], 8);
+    assert_eq!(context["operation_schema_version"], 9);
     assert_eq!(context["operation_before"], *active);
     assert_eq!(
         context["operation_after"]["actions"][tail_id]["status"],
@@ -1042,7 +1033,7 @@ fn directory_copy_cutover_reloads_migrated_and_mixed_task_audits() {
     );
     assert_eq!(known["resources"][0]["resource_id"], "base/tree");
     let diff = report(fixture.read_only(&["diff", "--format", "json"], false), 0);
-    assert_eq!(diff["format_version"], 2);
+    assert_eq!(diff["format_version"], 3);
     assert_eq!(
         diff["resources"][0]["observations"][0]["result"]["status"],
         "missing"
@@ -1098,7 +1089,7 @@ fn directory_copy_cutover_recovers_an_interrupted_withdrawal() {
         return;
     }
     fixture.apply("create_directory_copy base/tree", 1);
-    fixture.write(PROFILE, "schema_version: 8\nid: base\nresources: {}\n");
+    fixture.write(PROFILE, "schema_version: 9\nid: base\nresources: {}\n");
     fixture.configure_store(false);
     let mut interrupted = fixture.state();
     let known = &interrupted["resources"]["base/tree"];
@@ -1108,7 +1099,7 @@ fn directory_copy_cutover_recovers_an_interrupted_withdrawal() {
 
     // Seed the durable checkpoint immediately before interruption of the withdrawal.
     interrupted["active_operation"] = json!({
-        "schema_version": 8,
+        "schema_version": 9,
         "id": "interrupted-tree-withdrawal",
         "desired_hash": format!("sha256:{}", "0".repeat(64)),
         "actions": {

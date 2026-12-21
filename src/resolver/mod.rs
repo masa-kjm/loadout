@@ -414,12 +414,13 @@ pub(crate) fn validate_directory_copy_migration_inventory(
     declarations: &BTreeMap<ProfileId, (ProfileDeclaration, PathBuf)>,
     default_profile: Option<&str>,
     schema_eight_profiles: &BTreeSet<ProfileId>,
+    target_generation: u32,
 ) -> Result<(), ResolverError> {
     validate_migration_inventory_for_generation(
         context,
         environment,
         declarations,
-        8,
+        target_generation,
         default_profile,
         schema_eight_profiles,
     )
@@ -465,8 +466,12 @@ fn validate_migration_inventory_for_generation(
         }
         let result = (|| -> Result<Vec<ResolvedInstance>, ResolverError> {
             let instances = compose_instances(root, &profiles)?;
-            if target_generation == 8 {
-                let generation = ProfileGeneration::DirectoryCopyCandidate;
+            if target_generation >= 8 {
+                let generation = if target_generation == 8 {
+                    ProfileGeneration::SchemaEight
+                } else {
+                    ProfileGeneration::Current
+                };
                 let declarations = bind_declarations(
                     context,
                     environment,
@@ -480,7 +485,7 @@ fn validate_migration_inventory_for_generation(
                 let (_, resources, _, _, _, _) = resolve_bound_inputs(
                     context,
                     declarations,
-                    generation,
+                    StoreInventory::ReferencedForDirectoryCopy,
                     TaskResolution::Migration,
                 )?;
                 let schema_eight_instances = instances
@@ -1010,7 +1015,17 @@ fn bind_resource_inputs(
         generation,
         false,
     )?;
-    resolve_bound_inputs(context, declarations, generation, TaskResolution::Runtime)
+    resolve_bound_inputs(
+        context,
+        declarations,
+        StoreInventory::All,
+        TaskResolution::Runtime,
+    )
+}
+
+enum StoreInventory {
+    All,
+    ReferencedForDirectoryCopy,
 }
 
 enum TaskResolution {
@@ -1021,7 +1036,7 @@ enum TaskResolution {
 fn resolve_bound_inputs(
     context: &ResolverContext,
     declarations: DeclarationInputs,
-    generation: ProfileGeneration,
+    store_inventory: StoreInventory,
     task_resolution: TaskResolution,
 ) -> Result<ResolvedResourceInputs, ResolverError> {
     let DeclarationInputs {
@@ -1035,7 +1050,7 @@ fn resolve_bound_inputs(
         ..
     } = declarations;
     // Existing file effects and Task artifacts keep exclusions against every configured store.
-    let verify_store_inventory = generation == ProfileGeneration::Current
+    let verify_store_inventory = matches!(store_inventory, StoreInventory::All)
         || !tasks.is_empty()
         || resources
             .iter()
@@ -1233,9 +1248,7 @@ fn bind_declarations(
                 (FileKind::File, FileOperation::Link) => FileEffect::Link,
                 (FileKind::File, FileOperation::Copy) => FileEffect::Copy,
                 (FileKind::Directory, FileOperation::Link) => FileEffect::DirectoryLink,
-                (FileKind::Directory, FileOperation::Copy)
-                    if generation == ProfileGeneration::DirectoryCopyCandidate =>
-                {
+                (FileKind::Directory, FileOperation::Copy) if generation.version() >= 8 => {
                     FileEffect::DirectoryCopy
                 }
                 (FileKind::Directory, FileOperation::Copy) => {
@@ -1415,7 +1428,7 @@ fn discover_profiles_for_generation(
                 })?;
             let declaration = match generation {
                 ProfileGeneration::Current => ProfileDeclaration::parse(&yaml),
-                ProfileGeneration::DirectoryCopyCandidate => {
+                ProfileGeneration::SchemaEight => {
                     ProfileDeclaration::parse_generation(&yaml, generation)
                 }
             }
@@ -3993,7 +4006,7 @@ mod tests {
         workspace.write(
             "profiles/part.yaml",
             r#"
-schema_version: 8
+schema_version: 9
 id: part
 parameters: { kind: string, operation: string, source: string, target: string }
 resources:
@@ -4007,7 +4020,7 @@ resources:
 "#,
         );
         let profile = r#"
-schema_version: 8
+schema_version: 9
 id: root
 stages: { first: { after: [] }, second: { after: [first] } }
 includes:
@@ -4115,7 +4128,7 @@ resource_dependencies: [{ before: before, after: nested/config }]
         let profile = |tree: &str, file: &str| {
             format!(
                 r#"
-schema_version: 8
+schema_version: 9
 id: base
 resources:
   file:
@@ -4161,7 +4174,7 @@ resources:
         let workspace = TestWorkspace::new();
         workspace.write(
             "home/profile-area/profiles/unselected.yaml",
-            "schema_version: 8\nid: unselected\nresources: {}\n",
+            "schema_version: 9\nid: unselected\nresources: {}\n",
         );
         let context = ResolverContext::new(
             workspace.path("home"),
@@ -4179,7 +4192,7 @@ resources:
         let write_profile = |target| {
             workspace.write("home/profiles/base.yaml", &format!(
             r#"
-schema_version: 8
+schema_version: 9
 id: base
 resources:
   tree:
@@ -4233,7 +4246,7 @@ resources:
       source: { store: dotfiles, path: tree }
       target: ~/child
 "#;
-        let candidate = ProfileGeneration::DirectoryCopyCandidate;
+        let candidate = ProfileGeneration::SchemaEight;
         assert!(ProfileDeclaration::parse_generation(yaml, candidate).is_ok());
         for invalid in [
             yaml.replace("schema_version: 8", "schema_version: 7"),

@@ -1491,6 +1491,11 @@ fn production_tree_exposes_only_a_private_facade_edge() {
         "schema_7_to_8",
         &mut violations,
     );
+    assert_private_module(
+        &root.join("migration/mod.rs"),
+        "schema_8_to_9",
+        &mut violations,
+    );
 
     assert!(
         violations.is_empty(),

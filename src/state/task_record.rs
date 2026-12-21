@@ -246,6 +246,7 @@ pub(crate) enum TaskEffectKind {
 pub(crate) enum TaskKnownOrigin {
     Execution,
     ManualResolution,
+    Adoption,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -650,6 +651,9 @@ impl TaskKnownMember {
             })
             || match self.effect.origin {
                 TaskKnownOrigin::Execution => self.effect.resolution_id.is_some(),
+                TaskKnownOrigin::Adoption => {
+                    self.effect.resolution_id.is_some() || !self.effect.managed_data.is_empty()
+                }
                 TaskKnownOrigin::ManualResolution => self
                     .effect
                     .resolution_id
@@ -680,8 +684,12 @@ impl TaskKnownMember {
             || !valid_effect_key(self.effect.effect_key.as_deref())
             || !normalized_environment_config(&self.effect.environment_config)
             || !valid_data(&self.effect.managed_data, manifest.apply.capture.as_ref())
+            || (self.effect.origin == TaskKnownOrigin::Adoption && manifest.apply.capture.is_some())
             || match self.effect.origin {
                 TaskKnownOrigin::Execution => self.effect.resolution_id.is_some(),
+                TaskKnownOrigin::Adoption => {
+                    self.effect.resolution_id.is_some() || !self.effect.managed_data.is_empty()
+                }
                 TaskKnownOrigin::ManualResolution => self
                     .effect
                     .resolution_id
@@ -724,6 +732,8 @@ impl TaskActionRecord {
                 || ObserveHash::parse(&old.observe_hash).is_err()
                 || !normalized_environment_config(&old.environment_config)
                 || !valid_effect_key(old.effect_key.as_deref())
+                || (old.origin == TaskKnownOrigin::Adoption
+                    && (old.resolution_id.is_some() || !old.managed_data.is_empty()))
                 || old
                     .observe
                     .as_ref()
@@ -1290,6 +1300,33 @@ mod tests {
         known.validate("root/item", &manifest).unwrap();
         action.validate(&manifest).unwrap();
         assert_eq!(known.effect.managed_data["token"], "abc");
+    }
+
+    #[test]
+    fn adopted_known_rejects_an_artifact_whose_apply_declares_capture() {
+        let manifest = manifest();
+        let mut record = action(&manifest);
+        record.mark_running().unwrap();
+        record.mark_launch_attempted().unwrap();
+        record
+            .record_verified_outcome(
+                TaskVerifiedOutcome {
+                    exit_code: 0,
+                    post_observation: TaskPostObservation::Satisfied,
+                    managed_data: BTreeMap::from([("token".into(), Value::String("abc".into()))]),
+                },
+                &manifest,
+            )
+            .unwrap();
+        let mut known = record.commit_success().unwrap().unwrap();
+        known.effect.origin = TaskKnownOrigin::Adoption;
+        assert!(known.validate_without_manifest("root/item").is_err());
+        known.effect.managed_data.clear();
+        assert!(known.validate_without_manifest("root/item").is_ok());
+        assert_eq!(
+            known.validate("root/item", &manifest),
+            Err(TaskRecordError::ManagedData)
+        );
     }
 
     #[test]

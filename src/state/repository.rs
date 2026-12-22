@@ -20,6 +20,9 @@ use crate::state::operation::{
     RecordedKnownStateUpdate, SkipReason,
 };
 
+#[cfg(unix)]
+mod state_directory;
+
 const STATE_FILE_NAME: &str = "state.json";
 const LOCK_FILE_NAME: &str = "state.lock";
 const MAX_TEMPORARY_NAME_ATTEMPTS: u64 = 128;
@@ -32,6 +35,8 @@ static NEXT_REPLACEMENT_NONCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MigrationPublicationFault {
     Replace,
+    #[cfg(unix)]
+    StateDirectoryParentFlush,
     TaskDirectoryFlush,
     PostPublicationValidation,
 }
@@ -243,33 +248,12 @@ impl StateRepository {
 
     /// Creates the state directory and holds the exclusive operating-system lock.
     pub(crate) fn acquire_exclusive(&self) -> Result<LockedStateRepository, StateRepositoryError> {
-        #[cfg(test)]
-        crate::test_support::assert_mutation_allowed();
-        fs::create_dir_all(self.state_directory.as_ref()).map_err(|source| {
-            StateRepositoryError::StateDirectoryIo {
-                path: self.state_directory.as_ref().to_path_buf(),
-                source,
-            }
-        })?;
-        let directory_metadata = fs::metadata(self.state_directory.as_ref()).map_err(|source| {
-            StateRepositoryError::StateDirectoryIo {
-                path: self.state_directory.as_ref().to_path_buf(),
-                source,
-            }
-        })?;
-        if !directory_metadata.is_dir() {
-            return Err(StateRepositoryError::StateDirectoryNotDirectory {
-                path: self.state_directory.as_ref().to_path_buf(),
-            });
-        }
-
-        let lock_path = self.lock_file_path();
-        let lock = ExclusiveStateLock::acquire(&lock_path)?;
+        let MigrationLockedStateRepository { repository, _lock } = self.lock_for_state_write()?;
         let state = self.load()?;
         Ok(LockedStateRepository {
-            repository: self.clone(),
+            repository,
             state,
-            _lock: lock,
+            _lock,
             last_closed_operation: None,
             #[cfg(test)]
             next_commit_fault: None,
@@ -287,8 +271,16 @@ impl StateRepository {
     pub(crate) fn acquire_exclusive_for_migration(
         &self,
     ) -> Result<MigrationLockedStateRepository, StateRepositoryError> {
+        self.lock_for_state_write()
+    }
+
+    /// Completes directory setup before granting any state-writing capability.
+    fn lock_for_state_write(&self) -> Result<MigrationLockedStateRepository, StateRepositoryError> {
         #[cfg(test)]
         crate::test_support::assert_mutation_allowed();
+        #[cfg(unix)]
+        state_directory::ensure_durable(self.state_directory.as_ref())?;
+        #[cfg(windows)]
         fs::create_dir_all(self.state_directory.as_ref()).map_err(|source| {
             StateRepositoryError::StateDirectoryIo {
                 path: self.state_directory.as_ref().to_path_buf(),
@@ -316,7 +308,7 @@ impl StateRepository {
     pub(crate) fn acquire_exclusive_for_task(
         &self,
     ) -> Result<MigrationLockedStateRepository, StateRepositoryError> {
-        self.acquire_exclusive_for_migration()
+        self.lock_for_state_write()
     }
 
     fn state_file_path(&self) -> PathBuf {
@@ -2142,6 +2134,11 @@ pub(crate) enum CommitError {
         state_path: PathBuf,
         source: io::Error,
     },
+    #[cfg(unix)]
+    StateDirectoryAncestorFlush {
+        path: PathBuf,
+        source: io::Error,
+    },
     DirectoryFlushAfterReplacement {
         state_directory: PathBuf,
         source: io::Error,
@@ -2254,6 +2251,12 @@ impl fmt::Display for CommitError {
                 state_path.display(),
                 temporary_path.display()
             ),
+            #[cfg(unix)]
+            Self::StateDirectoryAncestorFlush { path, source } => write!(
+                formatter,
+                "cannot flush state directory ancestor {}: {source}",
+                path.display()
+            ),
             Self::DirectoryFlushAfterReplacement {
                 state_directory,
                 source,
@@ -2279,6 +2282,8 @@ impl fmt::Display for CommitError {
 impl std::error::Error for CommitError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            #[cfg(unix)]
+            Self::StateDirectoryAncestorFlush { source, .. } => Some(source),
             Self::Serialize(error) => Some(error),
             Self::Hash(error) => Some(error),
             Self::TemporaryCreate { source, .. }
@@ -2474,6 +2479,35 @@ mod tests {
     impl Drop for TestStateDirectory {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adoption_publication_can_traverse_an_unreadable_existing_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for precreated in [false, true] {
+            let fixture = TestStateDirectory::new();
+            let ancestor = fixture.root.join("traverse");
+            let existing_parent = ancestor.join("existing");
+            let state = existing_parent.join("nested/state");
+            fs::create_dir_all(if precreated { &state } else { &existing_parent }).unwrap();
+            for directory in state
+                .ancestors()
+                .filter(|path| path.starts_with(&fixture.root) && path.exists())
+            {
+                flush_state_directory(directory).unwrap();
+            }
+            fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o111)).unwrap();
+            let result = StateRepository::new(ResolvedPath::new(state.clone()).unwrap())
+                .acquire_exclusive_for_task()
+                .and_then(|session| {
+                    session.publish_adoption_candidate(None, b"candidate", |_| Ok(()))
+                });
+            fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+            result.unwrap();
+            assert_eq!(fs::read(state.join(STATE_FILE_NAME)).unwrap(), b"candidate");
         }
     }
 

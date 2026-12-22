@@ -81,13 +81,19 @@ impl Fixture {
         self.write(PROFILE, &text);
     }
 
-    fn command(&self, subcommand: &str, args: &[&str]) -> Command {
+    fn binary(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_loadout"));
         command
             .current_dir(self.path("cwd"))
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("config"))
-            .env("XDG_STATE_HOME", self.path("state"))
+            .env("XDG_STATE_HOME", self.path("state"));
+        command
+    }
+
+    fn command(&self, subcommand: &str, args: &[&str]) -> Command {
+        let mut command = self.binary();
+        command
             .args([subcommand, "--config", "../portable/config.yaml"])
             .args(args);
         command
@@ -162,6 +168,57 @@ impl Fixture {
     }
 }
 
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "requires a disposable nodev APFS fixture"
+)]
+fn switching_the_default_config_only_invalidates_implicit_adoption() {
+    for explicit in [false, true] {
+        let fixture = Fixture::new();
+        fixture.profile(&[file("first", "file", "copy", "plain", "copied", None)]);
+        fs::copy(fixture.path("store/plain"), fixture.path("home/copied")).unwrap();
+        fixture.write(
+            "portable/other.yaml",
+            "schema_version: 2\ndefault_profile: other\nprofile_discovery: {paths: [profiles]}\nstores: {}\n",
+        );
+        let mut initial = fixture.binary();
+        initial.args(["config", "use", "../portable/config.yaml", "--yes"]);
+        assert_status(&child::run(initial, &fixture.root), 0, "");
+        let mut command = fixture.binary();
+        command.arg("adopt");
+        if explicit {
+            command.args(["--config", "../portable/config.yaml"]);
+        }
+        command.arg("base/first");
+        let mut terminal = child::Terminal::start(command, &fixture.root, true, true);
+        terminal.wait_for_prompt(PROMPT);
+        let mut switch = fixture.binary();
+        switch.args(["config", "use", "../portable/other.yaml", "--yes"]);
+        assert_status(&child::run(switch, &fixture.root), 0, "");
+        terminal.answer(b"yes\n");
+        let (output, transcript) = terminal.finish();
+        if explicit {
+            assert_status(&output, 0, &transcript);
+            assert!(fixture.state()["resources"].get("base/first").is_some());
+        } else {
+            assert_status(&output, 2, &transcript);
+            assert!(transcript.contains("environment configuration selection changed"));
+            assert!(!fixture.path(STATE).exists());
+            let mut plan = fixture.binary();
+            plan.args(["plan", "--format", "json"]);
+            let output = child::run(plan, &fixture.root);
+            assert_status(&output, 0, "");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["actions"], serde_json::json!([]));
+        }
+        assert_eq!(
+            fs::read(fixture.path("home/copied")).unwrap(),
+            b"plain data\n"
+        );
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
@@ -210,6 +267,49 @@ fn assert_status(output: &Output, expected: i32, transcript: &str) {
 
 fn present(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+#[test]
+fn apply_requires_pending_state_directory_entries_to_be_durable() {
+    const MARKER: &str = ".loadout-state-directory-pending";
+    const RECORD: &[u8] = b"loadout.state-directory-pending.v1\n";
+
+    let fixture = Fixture::new();
+    fixture.profile(&[file("first", "file", "copy", "plain", "copied", None)]);
+    fs::create_dir(fixture.path("state/loadout")).unwrap();
+    let parent_marker = fixture.path("state").join(MARKER);
+    let state_marker = fixture.path("state/loadout").join(MARKER);
+    fs::write(&parent_marker, b"invalid pending record").unwrap();
+    fs::write(&state_marker, RECORD).unwrap();
+
+    let blocked = fixture.run("apply", &["--yes"]);
+    assert!(!blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("invalid pending state directory marker"),
+        "{blocked:?}"
+    );
+    for untouched in ["home/copied", STATE, LOCK] {
+        assert!(!fixture.path(untouched).exists());
+    }
+    assert_eq!(fs::read(&parent_marker).unwrap(), b"invalid pending record");
+    assert_eq!(fs::read(&state_marker).unwrap(), RECORD);
+
+    fs::write(&parent_marker, RECORD).unwrap();
+    assert_status(&fixture.run("plan", &[]), 0, "");
+    assert!(parent_marker.exists());
+    assert!(state_marker.exists());
+    assert!(!fixture.path(LOCK).exists());
+
+    assert_status(&fixture.run("apply", &["--yes"]), 0, "");
+    assert!(!parent_marker.exists());
+    assert!(!state_marker.exists());
+    assert_eq!(
+        fs::read(fixture.path("home/copied")).unwrap(),
+        b"plain data\n"
+    );
+    let state = fixture.state();
+    assert!(state["resources"].get("base/first").is_some());
+    assert!(state["active_operation"].is_null());
 }
 
 #[test]

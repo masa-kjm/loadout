@@ -27,7 +27,13 @@ impl LockedAdoption {
     pub(crate) fn open(directory: ResolvedPath) -> Result<Self, AdoptionStateError> {
         let session = StateRepository::new(directory.clone())
             .acquire_exclusive_for_task()
-            .map_err(AdoptionStateError::Lock)?;
+            .map_err(|error| match error {
+                #[cfg(unix)]
+                StateRepositoryError::Commit(CommitError::StateDirectoryAncestorFlush {
+                    ..
+                }) => AdoptionStateError::Publication(error),
+                error => AdoptionStateError::Lock(error),
+            })?;
         let source = session
             .read_task_source()
             .map_err(AdoptionStateError::Read)?;

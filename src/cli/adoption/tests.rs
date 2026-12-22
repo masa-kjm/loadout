@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::domain::paths::ResolvedPath;
-use crate::state::repository::{MigrationPublicationFault, fail_migration_publication_at_for_test};
+use crate::state::repository::{
+    MigrationPublicationFault, fail_migration_publication_after_for_test,
+    fail_migration_publication_at_for_test,
+};
 use crate::state::task_document::{TaskLockedDocument, TaskStateDocument};
 use serde_json::{Value, json};
 
@@ -172,8 +175,55 @@ fn publication_faults_report_the_exact_atomic_aftermath() {
                 assert!(reason.contains("already Known"), "{reason}");
                 assert_eq!(fs::read(fixture.root.join("home/observed")).unwrap(), b"oo");
             }
-            MigrationPublicationFault::PostPublicationValidation => unreachable!(),
+            MigrationPublicationFault::StateDirectoryParentFlush
+            | MigrationPublicationFault::PostPublicationValidation => unreachable!(),
         }
+    }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "requires a disposable nodev APFS fixture"
+)]
+fn directory_creation_sync_failure_leaves_no_state_and_can_be_retried() {
+    for (skip, (ancestor, unflushed)) in [
+        ("", "fresh"),
+        ("fresh", "fresh/nested"),
+        ("fresh/nested", "fresh/nested/state"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut fixture = Fixture::new();
+        let directory = fixture.root.join("fresh/nested/state");
+        fixture.machine.state_directory = ResolvedPath::new(directory.clone()).unwrap();
+        {
+            let _fault = fail_migration_publication_after_for_test(
+                MigrationPublicationFault::StateDirectoryParentFlush,
+                skip,
+            );
+            let (code, _, error) = fixture.invoke(&mut Cursor::new(b"yes\n"), true);
+            assert_eq!(code, 1, "{error}");
+            assert!(error.contains("previous Known and topology remain authoritative"));
+            let ancestor = if ancestor.is_empty() {
+                fixture.root.clone()
+            } else {
+                fixture.root.join(ancestor)
+            };
+            assert!(error.contains(&format!(
+                "cannot flush state directory ancestor {}:",
+                ancestor.display()
+            )));
+            assert!(!directory.join("state.json").exists());
+            assert!(fixture.root.join(unflushed).is_dir());
+            assert!(!fixture.root.join("home/observed").exists());
+            fixture.assert_effect_bytes();
+        }
+        let (code, _, error) = fixture.invoke(&mut Cursor::new(b"yes\n"), true);
+        assert_eq!(code, 0, "{error}");
+        assert!(directory.join("state.json").is_file());
+        fixture.assert_effect_bytes();
     }
 }
 

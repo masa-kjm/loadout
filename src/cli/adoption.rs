@@ -89,13 +89,17 @@ pub(super) fn run(
     }
 
     observations.clear();
-    let outcome = proposal.commit(&approvals, &mut |id, source, observation| {
-        observations.push(super::task_observe::ObservationSummary::new(
-            id,
-            source,
-            &observation,
-        ));
-    });
+    let outcome = proposal.commit(
+        &approvals,
+        || machine.select(command.config.as_deref()),
+        &mut |id, source, observation| {
+            observations.push(super::task_observe::ObservationSummary::new(
+                id,
+                source,
+                &observation,
+            ));
+        },
+    );
     for observation in &observations {
         observation.render_text(err)?;
     }
@@ -276,6 +280,12 @@ fn render_error(err: &mut impl Write, error: AdoptionError) -> io::Result<u8> {
                 ),
                 AdoptionError::Rejected(message) => message,
                 AdoptionError::Changed => "the confirmed adoption premises changed".to_owned(),
+                AdoptionError::SelectionChanged => {
+                    "the environment configuration selection changed".to_owned()
+                }
+                AdoptionError::SelectionUnavailable(error) => {
+                    format!("cannot recheck the environment configuration selection: {error}")
+                }
                 AdoptionError::State(State::Publication(_))
                 | AdoptionError::ArtifactPublication(_) => unreachable!(),
             };

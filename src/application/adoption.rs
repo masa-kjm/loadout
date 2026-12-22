@@ -14,6 +14,7 @@ use crate::inspection::directory_copy::{TreeObservation, observe_target};
 use crate::inspection::path_claims::ClaimIssue;
 use crate::inspection::task::{self, ObservationReporter};
 use crate::inspection::task_approval::ApprovalSet;
+use crate::loader::LoadError;
 use crate::planner::adoption::{
     self, AdoptionObservations, AdoptionProposal, AdoptionRequirements,
 };
@@ -35,6 +36,8 @@ pub(crate) enum AdoptionError {
     Claim(ClaimIssue),
     Rejected(String),
     Changed,
+    SelectionChanged,
+    SelectionUnavailable(LoadError),
     ArtifactPublication(TaskArtifactError),
 }
 
@@ -120,6 +123,7 @@ impl ConfirmableAdoption<'_> {
     pub(crate) fn commit(
         self,
         approvals: &ApprovalSet,
+        select_context: impl Fn() -> Result<ResolverContext, LoadError>,
         report: &mut ObservationReporter<'_>,
     ) -> Result<usize, AdoptionError> {
         let Self { session, proposal } = self;
@@ -129,6 +133,14 @@ impl ConfirmableAdoption<'_> {
             state,
             inputs,
         } = session;
+        let recheck_selection = || {
+            let selected = select_context().map_err(AdoptionError::SelectionUnavailable)?;
+            if &selected != context {
+                return Err(AdoptionError::SelectionChanged);
+            }
+            Ok(())
+        };
+        recheck_selection()?;
         let directory = context.state_directory().as_path();
         for artifact in inputs.artifacts.values() {
             artifact
@@ -153,6 +165,7 @@ impl ConfirmableAdoption<'_> {
             }
         }
         let count = checked.additions().len();
+        recheck_selection()?;
         state.publish(&checked, refreshed.tasks)?;
         Ok(count)
     }

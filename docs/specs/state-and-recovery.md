@@ -372,6 +372,8 @@ Read-only inspection commands also do not acquire it, create a lock file, recove
 
 ## Commit Protocol
 
+On Unix, every state-writing session creates missing state-directory components from the nearest existing parent down. Publish each new directory atomically with the reserved internal marker `.loadout-state-directory-pending`. Flush its containing directory before clearing the marker or using the new component. Every state writer checks existing components for this marker, including on retry after another command stopped immediately after directory publication. Unmarked existing components need only be traversable. An invalid marker or failed flush blocks the write session before a state replacement, operation recovery, or target mutation. Read-only commands leave markers in place.
+
 Every state update, including an operation status transition, MUST be an atomic replacement of the complete state file:
 
 1. Write the complete new state to a unique temporary file in the state directory.

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added interactive `loadout adopt` to register an explicitly selected batch of existing effects that exactly match the default profile. Adoption records ownership and dependency order together without changing the effects. Later `apply` runs can update or remove adopted effects.
+- Added schema 9, JSON v3 reports.
+
 ## v0.11.1
 
 - Fixed Directory Copy on Windows when NTFS entries have kernel-managed extended attributes.

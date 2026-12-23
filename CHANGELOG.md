@@ -4,6 +4,8 @@
 
 - Added interactive `loadout adopt` to register an explicitly selected batch of existing effects that exactly match the default profile. Adoption records ownership and dependency order together without changing the effects. Later `apply` runs can update or remove adopted effects.
 - Added schema 9, JSON v3 reports.
+- Fixed ownership handoffs for managed file and directory symlinks. Renaming an include alias can preserve the existing symlink and its recorded stage order when the resource stays in the same effective stage. Plans that cannot preserve recorded ordering are blocked before applying changes.
+- `loadout apply` now recovers eligible interrupted schema 9 symlink ownership handoffs before planning new changes. When recovery cannot verify the handoff, it retains the operation and reports why it is blocked.
 
 ## v0.11.1
 

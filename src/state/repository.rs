@@ -1838,6 +1838,11 @@ pub(super) fn validate_unfinished_stale_action_known_state(
             continue;
         }
 
+        let mismatch = |handoff_reason| StateDecodeError::ActiveActionKnownMismatch {
+            action_id: action_id.as_str().to_owned(),
+            resource_id: action.resource_id().clone(),
+            handoff_reason,
+        };
         let matches = match action.kind() {
             ActionKind::RemoveLink => match action
                 .known_state_update_after_success()
@@ -1889,29 +1894,28 @@ pub(super) fn validate_unfinished_stale_action_known_state(
                 }),
                 None => false,
             },
-            ActionKind::ReplaceOwnership => match action
-                .known_state_update_after_success()
-                .map_err(StateDecodeError::InvalidOperation)?
-            {
-                RecordedKnownStateUpdate::ReplaceIdentity {
-                    old_resource,
-                    new_resource,
-                } => {
-                    known.get(old_resource.resource_id()) == Some(&old_resource)
-                        && known.get(new_resource.resource_id()).is_none()
+            ActionKind::ReplaceOwnership => {
+                let old_matches = match action
+                    .known_state_update_after_success()
+                    .map_err(StateDecodeError::InvalidOperation)?
+                {
+                    RecordedKnownStateUpdate::ReplaceIdentity { old_resource, .. } => {
+                        known.get(old_resource.resource_id()) == Some(&old_resource)
+                    }
+                    RecordedKnownStateUpdate::ReplaceDirectoryIdentity { old_resource, .. } => {
+                        known.get_variant(old_resource.resource_id())
+                            == Some(&crate::domain::known::KnownResource::DirectoryLink(old_resource))
+                    }
+                    _ => unreachable!("a validated ownership handoff has an identity replacement update"),
+                };
+                if !old_matches {
+                    return Err(mismatch(Some("old Known effect differs from the recorded handoff")));
                 }
-                RecordedKnownStateUpdate::ReplaceDirectoryIdentity {
-                    old_resource,
-                    new_resource,
-                } => {
-                    known.get_variant(old_resource.resource_id())
-                        == Some(&crate::domain::known::KnownResource::DirectoryLink(old_resource))
-                        && known.get_variant(new_resource.resource_id()).is_none()
+                if known.get_variant(action.resource_id()).is_some() {
+                    return Err(mismatch(Some("new resource ID is already registered in Known")));
                 }
-                _ => {
-                    unreachable!("a validated ownership handoff has an identity replacement update")
-                }
-            },
+                true
+            }
             ActionKind::RelocateLink => match action.relocation_facts() {
                 Some(facts) => KnownFileLink::new(
                     action.resource_id().clone(),
@@ -1943,10 +1947,7 @@ pub(super) fn validate_unfinished_stale_action_known_state(
             _ => true,
         };
         if !matches {
-            return Err(StateDecodeError::ActiveActionKnownMismatch {
-                action_id: action_id.as_str().to_owned(),
-                resource_id: action.resource_id().clone(),
-            });
+            return Err(mismatch(None));
         }
     }
     Ok(())

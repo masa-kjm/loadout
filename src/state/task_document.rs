@@ -1,6 +1,7 @@
 //! Managed state containing task effects, mixed operations, and resolution history.
 
 mod adoption;
+mod ownership_recovery;
 pub(crate) use adoption::{AdoptionStateError, LockedAdoption};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +14,7 @@ use crate::domain::directory_copy::KnownDirectoryCopy;
 use crate::domain::hashes::DesiredHash;
 use crate::domain::ids::FullyQualifiedResourceId;
 use crate::domain::known::{
-    AppliedBarrier, AppliedLifecycleTopology, KnownState, TopologyAuthority,
+    AppliedBarrier, AppliedLifecycleTopology, KnownState, KnownStateError, TopologyAuthority,
     TopologyBarrierReplacement, TopologyDelta,
 };
 use crate::domain::path_claims::{FileClaim, FileClaimKind};
@@ -23,7 +24,8 @@ use crate::domain::plan::{
 use crate::schema_generation::CURRENT_MANAGED_GENERATION;
 use crate::state::codec::{
     PersistedKnownResource, PersistedOperationGraph, PersistedRecordedAction, PersistedTopology,
-    PersistedTopologyDelta, decode_schema_version, delta_to_persisted, persisted_to_delta,
+    PersistedTopologyDelta, StateDecodeError, decode_schema_version, delta_to_persisted,
+    persisted_to_delta,
 };
 use crate::state::directory_copy::{
     DirectoryCopyTransition, PersistedDirectoryCopyAction, PersistedDirectoryCopyKnown,
@@ -290,6 +292,7 @@ impl RecordedMember {
 #[derive(Debug)]
 pub(crate) enum TaskDocumentError {
     Invalid(&'static str),
+    InvalidOwnershipHandoff(String),
     UnsupportedSchema { actual: u32 },
     Decode(String),
     Repository(String),
@@ -299,6 +302,7 @@ impl std::fmt::Display for TaskDocumentError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Invalid(message) => formatter.write_str(message),
+            Self::InvalidOwnershipHandoff(message) => formatter.write_str(message),
             Self::UnsupportedSchema { actual } => {
                 write!(formatter, "unsupported task state schema {actual}")
             }
@@ -601,8 +605,35 @@ impl TaskStateDocument {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(KnownState::new(resources)
-            .map_err(|_| invalid("duplicate file Known target"))?
+            .map_err(|error| self.file_known_error(error, "duplicate file Known target"))?
             .with_topology(self.topology()?))
+    }
+
+    fn file_known_error(
+        &self,
+        error: KnownStateError,
+        fallback: &'static str,
+    ) -> TaskDocumentError {
+        if let KnownStateError::DuplicateTarget {
+            first_resource_id,
+            duplicate_resource_id,
+            ..
+        } = error
+            && let Some(operation) = &self.active_operation
+            && let Some(diagnostic) = operation.schedule.iter().find_map(|id| {
+                operation.handoff_validation_error(
+                    id,
+                    "new resource ID is already registered in Known at the same target",
+                    |old, new| {
+                        (old == &first_resource_id && new == &duplicate_resource_id)
+                            || (new == &first_resource_id && old == &duplicate_resource_id)
+                    },
+                )
+            })
+        {
+            return diagnostic;
+        }
+        invalid(fallback)
     }
 
     pub(crate) fn directory_copy_known(
@@ -1203,7 +1234,7 @@ impl TaskStateDocument {
             {
                 return Err(invalid("invalid historical resolution operation"));
             }
-            validate_task_graph(&graph, before.schema_version())?;
+            validate_task_graph(&graph, before)?;
             before.validate_skip_reasons(&graph)?;
             validate_mixed_predecessor_status(before, &graph)?;
             validate_committed_topology(
@@ -1560,26 +1591,36 @@ impl TaskStateDocument {
                 }
             }
         }
-        let file_known =
-            KnownState::new(file_known).map_err(|_| invalid("duplicate file target"))?;
+        let file_known = KnownState::new(file_known)
+            .map_err(|error| self.file_known_error(error, "duplicate file target"))?;
         let topology: AppliedLifecycleTopology = self
             .applied_lifecycle_topology
             .clone()
             .into_topology()
             .map_err(|_| invalid("invalid applied topology"))?;
-        if topology
+        let missing_ids = topology
             .current_direct()
             .iter()
             .chain(topology.historical_direct())
-            .any(|edge| !known_ids.contains(&edge.from) || !known_ids.contains(&edge.to))
-            || topology
-                .current_barriers()
-                .iter()
-                .chain(topology.historical_barriers())
-                .flat_map(|barrier| &barrier.members)
-                .any(|id| !known_ids.contains(id))
-        {
-            return Err(invalid("topology references absent Known"));
+            .flat_map(|edge| [&edge.from, &edge.to])
+            .chain(
+                topology
+                    .current_barriers()
+                    .iter()
+                    .chain(topology.historical_barriers())
+                    .flat_map(|barrier| &barrier.members),
+            )
+            .filter(|id| !known_ids.contains(*id))
+            .collect::<BTreeSet<_>>();
+        if !missing_ids.is_empty() {
+            let reason = "topology references absent Known";
+            let handoff = self.active_operation.as_ref().and_then(|operation| {
+                operation.schedule.iter().find_map(|id| {
+                    operation
+                        .handoff_validation_error(id, reason, |old, _| missing_ids.contains(old))
+                })
+            });
+            return Err(handoff.unwrap_or_else(|| invalid(reason)));
         }
         if let Some(operation) = &self.active_operation {
             operation.validate(
@@ -2000,6 +2041,29 @@ impl TaskLockedDocument {
 }
 
 impl TaskOperationDocument {
+    fn handoff_validation_error(
+        &self,
+        action_id: &str,
+        reason: &'static str,
+        is_affected: impl FnOnce(&FullyQualifiedResourceId, &FullyQualifiedResourceId) -> bool,
+    ) -> Option<TaskDocumentError> {
+        if self.schema_version() != Some(9) {
+            return None;
+        }
+        let action = self.file_action(action_id).ok()??;
+        let old = action.state_only_handoff_old_id()?;
+        if !matches!(
+            action.status(),
+            ActionStatus::Running | ActionStatus::Uncertain
+        ) || !is_affected(old, action.resource_id())
+        {
+            return None;
+        }
+        Some(TaskDocumentError::InvalidOwnershipHandoff(
+            ownership_recovery::diagnostic(self.id(), action_id, old, action.resource_id(), reason),
+        ))
+    }
+
     fn validate_directory_copy_claims(
         &self,
         mut claims: BTreeSet<FileClaim>,
@@ -2537,7 +2601,7 @@ impl TaskOperationDocument {
                 "active operation audit action is absent or unresolved",
             ));
         }
-        validate_task_graph(&graph, self.schema_version())?;
+        validate_task_graph(&graph, self)?;
         validate_mixed_predecessor_status(self, &graph)?;
         validate_committed_topology(self, &graph, topology, audits)?;
         let mut seen_resources = BTreeSet::new();
@@ -2592,6 +2656,23 @@ impl TaskOperationDocument {
                     if non_file_ids.contains(file.resource_id().as_str())
                         || file_update_touches_ids(&update, &non_file_ids)
                     {
+                        let has_non_file_known = |resource_id: &FullyQualifiedResourceId| {
+                            non_file_ids.contains(resource_id.as_str())
+                                && known.ids.contains(resource_id)
+                        };
+                        let occupied = has_non_file_known(file.resource_id());
+                        let reason = if occupied {
+                            "new resource ID is already registered in Known"
+                        } else {
+                            "old Known effect differs from the recorded handoff"
+                        };
+                        if let Some(diagnostic) =
+                            self.handoff_validation_error(id, reason, |old, _| {
+                                occupied || has_non_file_known(old)
+                            })
+                        {
+                            return Err(diagnostic);
+                        }
                         return Err(invalid(
                             "file action collides with another effect's Known identity",
                         ));
@@ -2767,7 +2848,19 @@ impl TaskOperationDocument {
                 known.files,
                 &file_operation,
             )
-            .map_err(|_| invalid("unfinished file action differs from Known"))?;
+            .map_err(|error| {
+                if let StateDecodeError::ActiveActionKnownMismatch {
+                    action_id,
+                    handoff_reason: Some(reason),
+                    ..
+                } = error
+                    && let Some(diagnostic) =
+                        self.handoff_validation_error(&action_id, reason, |_, _| true)
+                {
+                    return diagnostic;
+                }
+                invalid("unfinished file action differs from Known")
+            })?;
         }
         self.validate_skip_reasons(&graph)
     }
@@ -3062,11 +3155,24 @@ fn validate_planned_topology(
         .iter()
         .map(|node| (node.id.as_str(), node))
         .collect::<BTreeMap<_, _>>();
-    let by_resource = graph
+    let mut by_resource = graph
         .actions
         .iter()
         .map(|node| (&node.resource_id, node))
         .collect::<BTreeMap<_, _>>();
+    for node in &graph.actions {
+        for (old, _) in node
+            .topology_delta
+            .replace_current_barriers
+            .iter()
+            .chain(&node.topology_delta.replace_historical_barriers)
+            .filter_map(|change| change.substitution())
+        {
+            if by_resource.insert(old, node).is_some() {
+                return Err(invalid("handoff old identity also has a planned action"));
+            }
+        }
+    }
     let stale = graph
         .actions
         .iter()
@@ -3090,6 +3196,7 @@ fn validate_planned_topology(
         .map(|barrier| (barrier.id.as_str(), barrier))
         .collect::<BTreeMap<_, _>>();
     let mut projected = initial.clone();
+    let mut retired_handoffs = BTreeSet::new();
     for id in &graph.schedule {
         let node = nodes
             .get(id.as_str())
@@ -3117,24 +3224,48 @@ fn validate_planned_topology(
         }
         projected = projected
             .transition(&node.topology_authority, &node.topology_delta)
-            .map_err(|_| invalid("planned topology delta lacks its exact premise"))?;
-        if stale.contains(&node.resource_id) {
-            let id = &node.resource_id;
-            let has_direct = projected
+            .map_err(|_| {
+                let reason = "planned topology delta lacks its exact premise";
+                operation
+                    .handoff_validation_error(id, reason, |_, _| true)
+                    .unwrap_or_else(|| invalid(reason))
+            })?;
+        let handoff = node
+            .topology_delta
+            .replace_current_barriers
+            .iter()
+            .chain(&node.topology_delta.replace_historical_barriers)
+            .find_map(|change| change.substitution().map(|(old, _)| old));
+        if let Some(old) = handoff {
+            if initial
+                .current_direct()
+                .iter()
+                .chain(initial.historical_direct())
+                .any(|edge| &edge.from == old || &edge.to == old)
+            {
+                return Err(invalid("handoff old identity has a recorded direct edge"));
+            }
+            retired_handoffs.insert(old);
+        }
+        let retired = |id: &FullyQualifiedResourceId| {
+            retired_handoffs.contains(id)
+                || (stale.contains(&node.resource_id) && id == &node.resource_id)
+        };
+        if (!retired_handoffs.is_empty() || stale.contains(&node.resource_id))
+            && (projected
                 .current_direct()
                 .iter()
                 .chain(projected.historical_direct())
-                .any(|edge| &edge.from == id || &edge.to == id);
-            let has_barrier = projected
-                .current_barriers()
-                .iter()
-                .chain(projected.historical_barriers())
-                .any(|barrier| barrier.members.contains(id));
-            if has_direct || has_barrier {
-                return Err(invalid(
-                    "stale action does not withdraw its incident topology",
-                ));
-            }
+                .any(|edge| retired(&edge.from) || retired(&edge.to))
+                || projected
+                    .current_barriers()
+                    .iter()
+                    .chain(projected.historical_barriers())
+                    .any(|barrier| barrier.members.iter().any(retired)))
+        {
+            return Err(invalid(
+                "action does not withdraw topology for the removed identity",
+            ));
         }
     }
     Ok(())
@@ -3152,6 +3283,14 @@ fn published_phases(node: &GraphAction) -> impl Iterator<Item = (&AppliedBarrier
                 .iter()
                 .chain(&delta.advance_historical_barriers)
                 .map(|advance| (&advance.after, advance.before.after.as_slice())),
+        )
+        .chain(
+            delta
+                .replace_current_barriers
+                .iter()
+                .chain(&delta.replace_historical_barriers)
+                .filter(|change| change.substitution().is_some())
+                .map(|change| (&change.after, change.before.after.as_slice())),
         )
 }
 
@@ -3348,8 +3487,9 @@ fn validate_started_predecessor_status(
 
 fn validate_task_graph(
     graph: &PlannedActionGraph,
-    schema_version: Option<u32>,
+    operation: &TaskOperationDocument,
 ) -> Result<(), TaskDocumentError> {
+    let schema_version = operation.schema_version();
     let nodes = graph
         .actions
         .iter()
@@ -3378,12 +3518,28 @@ fn validate_task_graph(
     let mut available = graph.stale_topology_snapshot.clone();
     for id in &graph.schedule {
         let node = nodes[id.as_str()];
+        let handoff = if node.role == ActionRole::CurrentHandoff
+            && schema_version == Some(9)
+            && (!node.topology_delta.replace_current_barriers.is_empty()
+                || !node.topology_delta.replace_historical_barriers.is_empty())
+        {
+            operation.file_action(id)?
+        } else {
+            None
+        };
         if node.topology_authority.validate().is_err()
             || node
                 .topology_delta
                 .validate(&node.topology_authority)
                 .is_err()
             || !topology_belongs_to_node(node, &available)
+            || !super::operation::handoff_substitution_matches(
+                node,
+                graph,
+                handoff
+                    .as_ref()
+                    .and_then(RecordedAction::state_only_handoff_old_id),
+            )
         {
             return Err(invalid("task graph topology authority is invalid"));
         }

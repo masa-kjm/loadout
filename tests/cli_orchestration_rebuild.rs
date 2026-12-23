@@ -396,7 +396,7 @@ fn recorded_order_rebuild_removes_every_member_and_old_fact_before_reapplying() 
             "recorded order base/first-item -> base/second-item",
             "proposed order base/second-item -> base/first-item",
             "rebuild set: base/first-item, base/second-item",
-            "remove the entire rebuild set from Desired",
+            "remove these resources from Desired temporarily",
         ],
     );
     assert!(conflict.contains("stage/base/"));

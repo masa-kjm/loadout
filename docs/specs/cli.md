@@ -74,7 +74,7 @@ loadout migrate --config <path> [--to-schema <N>] [--yes]
 ```
 
 This single explicit authoring command migrates state and profiles together.
-`--to-schema` selects managed-document generation 4, 5, 6, 7, or 8 and defaults to the binary's latest generation, 8.
+`--to-schema` selects managed-document generation 4, 5, 6, 7, 8, or 9 and defaults to the binary's latest generation, 9.
 It does not select a release version or change runtime or environment configuration schemas.
 The former `migrate state` and `migrate profiles` forms are argument errors that identify the new syntax and change no document.
 Before confirmation it presents all discovered documents, their current and target generations, routes or no-change status, the write set, and whether normal commands can use the completed inventory.
@@ -407,7 +407,8 @@ The closed `reason` values are `target_missing`, `source_changed`, `target_chang
 | `ordering_blocked` | `resource_id` (string), `reason` (order block reason string) |
 | `unsupported_resource_effect` | `resource_id` (string), `target_path` (path), `effect` (string enum, `directory_link` or `directory_copy`) |
 | `identity_handoff_precondition` | `old_resource_id`, `new_resource_id` (strings), `target_path` (path), `observation` (file observation result without the target path) |
-| `recorded_order_conflict` | `recorded`, `proposed` (direction objects), `rebuild_set` (array of resource ID strings) |
+| `identity_handoff_topology` | `old_resource_id`, `new_resource_id` (strings), `fact` (stage ID or direct edge description) |
+| `recorded_order_conflict` | `recorded`, `proposed` (direction objects), `rebuild_set` (array of recorded resource ID strings), `rebuild_desired` (array of objects with string `recorded_resource_id` and `desired_resource_id`) |
 | `task_effect_key_collision` | `effect_key` (string), `resource_ids` (array of strings) |
 | `task_blocked` | `resource_id` (string), `reason` (task block reason string). When `reason` is `inspection_error`, `inspection_error` is required and uses the [task inspection error enum](#task-observations). Omit `inspection_error` for every other block reason. |
 
@@ -415,8 +416,9 @@ Order block reasons are `unsupported_action_roles`, `unproved_predecessor`, `unp
 Task block reasons are `invalid_known_task`, `mixed_effect`, `missing_observation`, `unobserved`, `inspection_error`, `existing_effect_without_known`, `definition_changed`, and `stale_remove_unproven`.
 
 Each direction object has string `before`, string `after`, and `sources`, an array of strings in the order reported by the planner, containing the grounds for that direction.
-`rebuild_set` contains the full conservative set to remove under recorded ordering before restoring the new declarations and replanning.
-The recorded-order diagnostic contains both directions, their sources, and the rebuild set even when `actions` is empty.
+`rebuild_set` contains the full conservative set of recorded resources to remove under recorded ordering before restoring the new declarations and replanning.
+`rebuild_desired` maps each recorded resource that still has a corresponding declaration to the current Desired ID to remove temporarily. Entries are ordered by recorded ID. A recorded resource already absent from Desired has no entry.
+The recorded-order diagnostic contains both directions, their sources, and both rebuild fields even when `actions` is empty.
 
 #### Status and Diff Reports
 

@@ -885,6 +885,12 @@ fn render_task_preparation_error(
             )?;
             Ok(super::task_state_exit_code(&error))
         }
+        TaskApplyPreparationError::Recovery(
+            crate::application::task_backend::TaskRecoveryError::OwnershipBlocked(message),
+        ) => {
+            writeln!(err, "apply blocked during recovery: {message}")?;
+            Ok(2)
+        }
         TaskApplyPreparationError::Recovery(error) => {
             writeln!(err, "prior operation recovery failed: {error:?}")?;
             Ok(1)

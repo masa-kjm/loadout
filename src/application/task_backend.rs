@@ -37,6 +37,7 @@ pub(crate) enum TaskRecoveryError {
     State(TaskDocumentError),
     Execute(crate::application::task::TaskCoordinatorError<TaskDocumentError>),
     DirectoryCopy(String),
+    OwnershipBlocked(String),
 }
 
 /// Reconciles only recorded task facts; a caller must plan again after any retained operation.
@@ -185,7 +186,7 @@ pub(crate) fn recover_active_mixed_operation(
 
 #[allow(clippy::too_many_arguments)]
 fn recover_locked_mixed_operation(
-    locked: TaskLockedDocument,
+    mut locked: TaskLockedDocument,
     state_directory: &Path,
     home_directory: &Path,
     approvals: ApprovalSet,
@@ -201,6 +202,68 @@ fn recover_locked_mixed_operation(
     let Some(operation) = locked.document().operation() else {
         return Ok((locked, false));
     };
+    if let Some(recovery) = locked
+        .document()
+        .prepare_ownership_recovery()
+        .map_err(TaskRecoveryError::State)?
+        .map_err(TaskRecoveryError::OwnershipBlocked)?
+    {
+        let decision = crate::inspection::file_link::FileLinkInspector::new(home_directory)
+            .ok()
+            .and_then(|inspector| {
+                super::apply::recovery_decision(&inspector, &recovery.action).ok()
+            });
+        if decision != Some(RecoveryDecision::Succeeded) {
+            return Err(TaskRecoveryError::OwnershipBlocked(recovery.diagnostic(
+                "the recorded shared target effect could not be verified safely",
+            )));
+        }
+        let effects = operation
+            .action_summaries()
+            .map_err(TaskRecoveryError::State)?
+            .into_iter()
+            .filter_map(|summary| {
+                let to = if summary.id == recovery.action_id {
+                    TaskActionStatusRecord::Succeeded
+                } else if summary.status == TaskActionStatusRecord::Pending {
+                    TaskActionStatusRecord::Skipped
+                } else {
+                    return None;
+                };
+                Some(MixedRecoveryEffect {
+                    action_id: summary.id,
+                    resource_id: summary.resource_id,
+                    from: summary.status,
+                    to,
+                    temporary_cleaned: false,
+                })
+            })
+            .collect();
+        let report = MixedRecoveryReport {
+            operation_id: recovery.operation_id.clone(),
+            effects,
+        };
+        let mut expected = None;
+        let publication = locked.transition(|document| {
+            document.close_recovered_ownership(recovery)?;
+            expected = Some(document.snapshot_bytes()?);
+            Ok(())
+        });
+        if let Err(error) = publication {
+            if expected.is_some_and(|expected| {
+                locked
+                    .document()
+                    .snapshot_bytes()
+                    .is_ok_and(|actual| actual == expected)
+            }) {
+                report_recovery(&report);
+            }
+            return Err(TaskRecoveryError::State(error));
+        }
+        let _ = locked.collect_orphan_artifacts();
+        report_recovery(&report);
+        return Ok((locked, false));
+    }
     let graph = operation.graph().map_err(TaskRecoveryError::State)?;
     for action in operation.task_actions() {
         if action.kind == TaskActionKindRecord::Release
@@ -3397,6 +3460,601 @@ mod tests {
         let closed = TaskStateDocument::load(&state).unwrap();
         assert!(closed.operation().is_none());
         assert!(closed.topology().unwrap().current_barriers().is_empty());
+    }
+
+    #[test]
+    fn mixed_ownership_success_commits_identity_topology_and_status_together() {
+        use crate::domain::{
+            file_link::ResolvedFileLink,
+            hashes::definition_hash,
+            known::{AppliedBarrier, KnownFileLink, TopologyBarrierReplacement},
+            plan::{GraphBarrier, PlannedAction},
+        };
+        use std::os::unix::fs::MetadataExt;
+
+        let root = Fixture::new();
+        let source = root.path().join("source");
+        std::fs::write(&source, "fixture").unwrap();
+        let resolved = |id: &str, name: &str| {
+            ResolvedFileLink::new(
+                FullyQualifiedResourceId::parse(id).unwrap(),
+                ResolvedPath::new(&source).unwrap(),
+                ResolvedPath::new(root.path().join(name)).unwrap(),
+            )
+            .unwrap()
+        };
+        let old_a = resolved("base/old-a", "a");
+        let old_b = resolved("base/old-b", "b");
+        let stays = resolved("base/stays", "stays");
+        let new_a = resolved("base/new-a", "a");
+        let new_b = resolved("base/new-b", "b");
+        let mut resources = serde_json::Map::new();
+        let mut inodes = Vec::new();
+        for old in [&old_a, &old_b, &stays] {
+            let target = old.target_path().as_path();
+            std::os::unix::fs::symlink(&source, target).unwrap();
+            inodes.push(std::fs::symlink_metadata(target).unwrap().ino());
+            resources.insert(
+                old.resource_id().as_str().into(),
+                serde_json::json!({
+                    "definition_hash": definition_hash(old).unwrap().as_str(),
+                    "effect": {
+                        "kind": "file_link",
+                        "source_path": source,
+                        "target_path": target,
+                        "link_target": source
+                    }
+                }),
+            );
+        }
+        let stage = "stage/base/shared";
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        std::fs::create_dir(state.as_path()).unwrap();
+        let state_file = state.as_path().join("state.json");
+        std::fs::write(
+            &state_file,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": crate::schema_generation::CURRENT_MANAGED_GENERATION,
+                "resources": resources,
+                "applied_lifecycle_topology": {
+                    "current": [{
+                        "id": stage,
+                        "members": ["base/old-a", "base/old-b", "base/stays"],
+                        "origin": "stage",
+                        "after": []
+                    }],
+                    "historical": []
+                },
+                "active_operation": null,
+                "manual_resolutions": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        let topology = locked.document().topology().unwrap();
+        let before = topology.current_barriers()[0].clone();
+        let record = |old: &ResolvedFileLink, new: &ResolvedFileLink, before: AppliedBarrier| {
+            let id = new.resource_id().as_str().to_owned();
+            let replacement = TopologyBarrierReplacement::substitute(
+                before.clone(),
+                old.resource_id(),
+                new.resource_id(),
+            )
+            .unwrap();
+            let next = replacement.after.clone();
+            let action = RecordedAction::replace_ownership(
+                &PlannedAction::replace_ownership(new.clone(), KnownFileLink::from_resolved(old))
+                    .unwrap(),
+                None,
+            )
+            .unwrap();
+            let node = GraphAction {
+                id: id.clone(),
+                resource_id: new.resource_id().clone(),
+                role: ActionRole::CurrentHandoff,
+                topology_authority: TopologyAuthority {
+                    current_barriers: vec![before],
+                    ..Default::default()
+                },
+                topology_delta: TopologyDelta {
+                    replace_current_barriers: vec![replacement],
+                    ..Default::default()
+                },
+            };
+            ((id, action), node, next)
+        };
+        let (first_file, first, after_first) = record(&old_a, &new_a, before);
+        let (second_file, second, after_second) = record(&old_b, &new_b, after_first.clone());
+        let ids = vec![first.id.clone(), second.id.clone()];
+        let operation = TaskOperationDocument::new_mixed(
+            "atomic-handoffs".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([first_file, second_file]),
+            BTreeMap::new(),
+            PlannedActionGraph {
+                actions: vec![first, second],
+                barriers: vec![GraphBarrier {
+                    id: stage.into(),
+                    after: vec![],
+                    input: vec![],
+                    output: ids.clone(),
+                    provenance: vec![stage.into()],
+                }],
+                schedule: ids,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        locked
+            .transition(|doc| doc.set_operation(operation))
+            .unwrap();
+        locked
+            .transition(|doc| doc.mark_file_running("base/new-a"))
+            .unwrap();
+        locked
+            .transition(|doc| doc.commit_file_success("base/new-a"))
+            .unwrap();
+        locked
+            .transition(|doc| doc.mark_file_running("base/new-b"))
+            .unwrap();
+        let running_bytes = std::fs::read(&state_file).unwrap();
+
+        let tampered_state = ResolvedPath::new(root.path().join("tampered")).unwrap();
+        std::fs::create_dir(tampered_state.as_path()).unwrap();
+        let mut tampered: serde_json::Value = serde_json::from_slice(&running_bytes).unwrap();
+        tampered["active_operation"]["graph"]["actions"][1]["topology_delta"]["replace_current_barriers"]
+            [0]["after"]["members"] = serde_json::json!(["base/new-a", "base/new-b", "base/old-b"]);
+        std::fs::write(
+            tampered_state.as_path().join("state.json"),
+            serde_json::to_vec(&tampered).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            TaskStateDocument::load(&tampered_state),
+            Err(TaskDocumentError::Invalid(
+                "task graph topology authority is invalid"
+            ))
+        ));
+
+        let fault = fail_migration_publication_at_for_test(MigrationPublicationFault::Replace);
+        assert!(
+            locked
+                .transition(|doc| doc.commit_file_success("base/new-b"))
+                .is_err()
+        );
+        drop(fault);
+        assert_eq!(std::fs::read(&state_file).unwrap(), running_bytes);
+        let reopened = TaskStateDocument::load(&state).unwrap();
+        assert_eq!(
+            reopened.topology().unwrap().current_barriers(),
+            &[after_first]
+        );
+        assert_eq!(
+            reopened
+                .operation()
+                .unwrap()
+                .action_summaries()
+                .unwrap()
+                .iter()
+                .map(|action| action.status)
+                .collect::<Vec<_>>(),
+            [
+                TaskActionStatusRecord::Succeeded,
+                TaskActionStatusRecord::Running
+            ],
+        );
+        let known = reopened.file_known().unwrap();
+        let known_ids = || [&old_a, &old_b, &new_a, &new_b, &stays];
+        assert_eq!(
+            known_ids().map(|effect| known.get_variant(effect.resource_id()).is_some()),
+            [false, true, true, false, true]
+        );
+
+        let fault =
+            fail_migration_publication_at_for_test(MigrationPublicationFault::TaskDirectoryFlush);
+        assert!(
+            locked
+                .transition(|doc| doc.commit_file_success("base/new-b"))
+                .is_err()
+        );
+        drop(fault);
+        let reopened = TaskStateDocument::load(&state).unwrap();
+        assert_eq!(
+            reopened.topology().unwrap().current_barriers(),
+            &[after_second]
+        );
+        let known = reopened.file_known().unwrap();
+        assert_eq!(
+            known_ids().map(|effect| known.get_variant(effect.resource_id()).is_some()),
+            [false, false, true, true, true]
+        );
+        assert!(reopened.operation().unwrap().all_actions_terminal());
+        locked.transition(|doc| doc.close_operation()).unwrap();
+        assert!(
+            TaskStateDocument::load(&state)
+                .unwrap()
+                .operation()
+                .is_none()
+        );
+        for (effect, inode) in [&new_a, &new_b, &stays].into_iter().zip(inodes) {
+            let target = effect.target_path().as_path();
+            assert_eq!(std::fs::symlink_metadata(target).unwrap().ino(), inode);
+            assert_eq!(std::fs::read_link(target).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn mixed_recovery_closes_legacy_ownership_with_pending_barrier_premise() {
+        use crate::domain::{
+            file_link::ResolvedFileLink,
+            known::{AppliedBarrier, KnownFileLink, TopologyBarrierAdvance},
+            plan::{GraphBarrier, PlannedAction},
+        };
+        use std::os::unix::fs::MetadataExt;
+
+        let root = Fixture::new();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        std::fs::write(&source, "fixture").unwrap();
+        std::os::unix::fs::symlink(&source, &target).unwrap();
+        let resolved = |id: &str, target: &Path| {
+            ResolvedFileLink::new(
+                FullyQualifiedResourceId::parse(id).unwrap(),
+                ResolvedPath::new(&source).unwrap(),
+                ResolvedPath::new(target).unwrap(),
+            )
+            .unwrap()
+        };
+        let old = resolved("base/old", &target);
+        let new = resolved("base/new", &target);
+        let later = resolved("base/later", &root.path().join("later"));
+        let independent = resolved("base/independent", &root.path().join("independent"));
+        let earlier = resolved("base/earlier", &root.path().join("earlier"));
+        std::os::unix::fs::symlink(&source, earlier.target_path().as_path()).unwrap();
+        let stage_id = "stage/base/config";
+        let barrier = |outputs: Vec<String>| GraphBarrier {
+            id: stage_id.into(),
+            after: vec![],
+            input: vec![],
+            output: outputs,
+            provenance: vec![stage_id.into()],
+        };
+        let before = AppliedBarrier {
+            id: stage_id.into(),
+            after: vec![],
+            members: vec![old.resource_id().clone()],
+            origin: "stage",
+        };
+        let node = |effect: &ResolvedFileLink, role, authority, delta| GraphAction {
+            id: effect.resource_id().as_str().into(),
+            resource_id: effect.resource_id().clone(),
+            role,
+            topology_authority: authority,
+            topology_delta: delta,
+        };
+        let seed = TaskOperationDocument::new_mixed(
+            "seed".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([(
+                "base/old".into(),
+                RecordedAction::from_action(&PlannedAction::create_link(old.clone())).unwrap(),
+            )]),
+            BTreeMap::new(),
+            PlannedActionGraph {
+                actions: vec![node(
+                    &old,
+                    ActionRole::CurrentCreate,
+                    TopologyAuthority {
+                        current_barriers: vec![before.clone()],
+                        ..Default::default()
+                    },
+                    TopologyDelta {
+                        add_current_barriers: vec![before.clone()],
+                        ..Default::default()
+                    },
+                )],
+                barriers: vec![barrier(vec!["base/old".into()])],
+                schedule: vec!["base/old".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let state = ResolvedPath::new(root.path().join("state")).unwrap();
+        let mut locked = TaskLockedDocument::open(state.clone()).unwrap();
+        locked.transition(|doc| doc.set_operation(seed)).unwrap();
+        locked
+            .transition(|doc| doc.mark_file_running("base/old"))
+            .unwrap();
+        locked
+            .transition(|doc| doc.commit_file_success("base/old"))
+            .unwrap();
+        locked.transition(|doc| doc.close_operation()).unwrap();
+
+        let mut appended = before.clone();
+        appended.members.insert(0, new.resource_id().clone());
+        let mut after_later = appended.clone();
+        after_later.members.insert(0, later.resource_id().clone());
+        let advance = |effect: &ResolvedFileLink, role, before: AppliedBarrier, after| {
+            node(
+                effect,
+                role,
+                TopologyAuthority {
+                    current_barriers: vec![before.clone()],
+                    ..Default::default()
+                },
+                TopologyDelta {
+                    advance_current_barriers: vec![
+                        TopologyBarrierAdvance::new(before, after).unwrap(),
+                    ],
+                    ..Default::default()
+                },
+            )
+        };
+        let legacy = TaskOperationDocument::new_mixed(
+            "legacy".into(),
+            format!("sha256:{}", "0".repeat(64)),
+            BTreeMap::from([
+                (
+                    "base/new".into(),
+                    RecordedAction::replace_ownership(
+                        &PlannedAction::replace_ownership(
+                            new.clone(),
+                            KnownFileLink::from_resolved(&old),
+                        )
+                        .unwrap(),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "base/later".into(),
+                    RecordedAction::from_action(&PlannedAction::create_link(later.clone()))
+                        .unwrap(),
+                ),
+                (
+                    "base/independent".into(),
+                    RecordedAction::from_action(&PlannedAction::create_link(independent.clone()))
+                        .unwrap(),
+                ),
+                (
+                    "base/earlier".into(),
+                    RecordedAction::from_action(&PlannedAction::create_link(earlier.clone()))
+                        .unwrap(),
+                ),
+            ]),
+            BTreeMap::new(),
+            PlannedActionGraph {
+                actions: vec![
+                    node(
+                        &earlier,
+                        ActionRole::CurrentCreate,
+                        Default::default(),
+                        Default::default(),
+                    ),
+                    node(
+                        &independent,
+                        ActionRole::CurrentCreate,
+                        Default::default(),
+                        Default::default(),
+                    ),
+                    advance(
+                        &later,
+                        ActionRole::CurrentCreate,
+                        appended.clone(),
+                        after_later,
+                    ),
+                    advance(&new, ActionRole::CurrentHandoff, before, appended),
+                ],
+                barriers: vec![barrier(vec!["base/later".into(), "base/new".into()])],
+                schedule: vec![
+                    "base/earlier".into(),
+                    "base/new".into(),
+                    "base/later".into(),
+                    "base/independent".into(),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        locked.transition(|doc| doc.set_operation(legacy)).unwrap();
+        locked
+            .transition(|doc| doc.mark_file_running("base/earlier"))
+            .unwrap();
+        locked
+            .transition(|doc| doc.commit_file_success("base/earlier"))
+            .unwrap();
+        locked
+            .transition(|doc| doc.mark_file_running("base/new"))
+            .unwrap();
+        drop(locked);
+
+        let state_file = state.as_path().join("state.json");
+        let state_before = std::fs::read(&state_file).unwrap();
+        let inode = std::fs::symlink_metadata(&target).unwrap().ino();
+        for reason in [
+            "topology references absent Known",
+            "planned topology delta lacks its exact premise",
+        ] {
+            let mut broken: serde_json::Value = serde_json::from_slice(&state_before).unwrap();
+            if reason == "topology references absent Known" {
+                broken["resources"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("base/old");
+            } else {
+                broken["applied_lifecycle_topology"]["current"][0]["members"] =
+                    serde_json::json!(["base/earlier", "base/old"]);
+            }
+            let bytes = serde_json::to_vec(&broken).unwrap();
+            std::fs::write(&state_file, &bytes).unwrap();
+            let Err(TaskRecoveryError::State(error)) =
+                recover_active_mixed_operation(state.clone(), root.path(), ApprovalSet::new(&[]))
+            else {
+                panic!("expected state validation to reject {reason}");
+            };
+            let message = error.to_string();
+            assert!(message.contains(reason), "{message}");
+            assert!(
+                message.contains("operation legacy, action base/new"),
+                "{message}"
+            );
+            assert!(message.contains("base/old -> base/new"), "{message}");
+            assert!(
+                message.contains("Preserve the state and target"),
+                "{message}"
+            );
+            assert_eq!(std::fs::read(&state_file).unwrap(), bytes);
+            assert_eq!(std::fs::symlink_metadata(&target).unwrap().ino(), inode);
+            assert_eq!(std::fs::read_link(&target).unwrap(), source);
+        }
+        std::fs::write(&state_file, &state_before).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        let result =
+            recover_active_mixed_operation(state.clone(), root.path(), ApprovalSet::new(&[]));
+        assert!(
+            matches!(result, Err(TaskRecoveryError::OwnershipBlocked(message))
+            if message.contains("legacy") && message.contains("base/old -> base/new"))
+        );
+        assert_eq!(
+            std::fs::read(state.as_path().join("state.json")).unwrap(),
+            state_before
+        );
+        assert!(std::fs::symlink_metadata(&target).is_err());
+
+        std::os::unix::fs::symlink(&source, &target).unwrap();
+        let inode = std::fs::symlink_metadata(&target).unwrap().ino();
+        let fault = fail_migration_publication_at_for_test(MigrationPublicationFault::Replace);
+        assert!(matches!(
+            recover_active_mixed_operation(state.clone(), root.path(), ApprovalSet::new(&[])),
+            Err(TaskRecoveryError::State(_))
+        ));
+        drop(fault);
+        assert_eq!(
+            std::fs::read(state.as_path().join("state.json")).unwrap(),
+            state_before
+        );
+        let mut report = None;
+        let (locked, unresolved) = recover_locked_mixed_operation(
+            TaskLockedDocument::open(state.clone()).unwrap(),
+            state.as_path(),
+            root.path(),
+            ApprovalSet::new(&[]),
+            super::super::directory_copy::RecoveryCleanup::Legacy,
+            &mut |recovery| {
+                report = Some(
+                    recovery
+                        .effects
+                        .iter()
+                        .map(|effect| (effect.action_id.clone(), effect.to))
+                        .collect::<Vec<_>>(),
+                );
+            },
+            &mut |_, _, _| {},
+            &mut |_| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(!unresolved);
+        assert_eq!(
+            report.unwrap(),
+            [
+                ("base/new".into(), TaskActionStatusRecord::Succeeded),
+                ("base/later".into(), TaskActionStatusRecord::Skipped),
+                ("base/independent".into(), TaskActionStatusRecord::Skipped),
+            ]
+        );
+        drop(locked);
+        let closed = TaskStateDocument::load(&state).unwrap();
+        assert!(closed.operation().is_none());
+        let known = closed.file_known().unwrap();
+        assert!(known.get_variant(old.resource_id()).is_none());
+        assert!(known.get_variant(new.resource_id()).is_some());
+        assert!(known.get_variant(earlier.resource_id()).is_some());
+        assert_eq!(
+            closed.topology().unwrap().current_barriers()[0].members,
+            [new.resource_id().clone()],
+        );
+        assert_eq!(std::fs::symlink_metadata(&target).unwrap().ino(), inode);
+        assert_eq!(std::fs::read_link(&target).unwrap(), source);
+        assert!(std::fs::symlink_metadata(later.target_path().as_path()).is_err());
+        assert!(std::fs::symlink_metadata(independent.target_path().as_path()).is_err());
+        assert!(
+            !recover_active_mixed_operation(state.clone(), root.path(), ApprovalSet::new(&[]))
+                .unwrap()
+        );
+
+        let retry_state = ResolvedPath::new(root.path().join("state-with-skips")).unwrap();
+        std::fs::create_dir(retry_state.as_path()).unwrap();
+        std::fs::write(retry_state.as_path().join("state.json"), state_before).unwrap();
+        let mut locked = TaskLockedDocument::open(retry_state.clone()).unwrap();
+        locked
+            .transition(|document| {
+                document.mark_file_without_known("base/new", ActionStatus::Uncertain)?;
+                document
+                    .operation_mut()
+                    .unwrap()
+                    .skip_pending_after_action("base/new")
+            })
+            .unwrap();
+        let summaries = locked
+            .document()
+            .operation()
+            .unwrap()
+            .action_summaries()
+            .unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .filter(|summary| summary.skip_reason.is_some())
+                .count(),
+            2
+        );
+        drop(locked);
+        let fault =
+            fail_migration_publication_at_for_test(MigrationPublicationFault::TaskDirectoryFlush);
+        let mut report = None;
+        let result = recover_locked_mixed_operation(
+            TaskLockedDocument::open(retry_state.clone()).unwrap(),
+            retry_state.as_path(),
+            root.path(),
+            ApprovalSet::new(&[]),
+            super::super::directory_copy::RecoveryCleanup::Legacy,
+            &mut |recovery| {
+                assert_eq!(recovery.effects.len(), 1);
+                let effect = &recovery.effects[0];
+                report = Some((effect.action_id.clone(), effect.from, effect.to));
+            },
+            &mut |_, _, _| {},
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(
+            matches!(result, Err(TaskRecoveryError::State(error)) if error.to_string().contains("flush"))
+        );
+        assert_eq!(
+            report,
+            Some((
+                "base/new".into(),
+                TaskActionStatusRecord::Uncertain,
+                TaskActionStatusRecord::Succeeded
+            )),
+        );
+        drop(fault);
+        let closed = TaskStateDocument::load(&retry_state).unwrap();
+        assert!(closed.operation().is_none());
+        assert!(
+            closed
+                .file_known()
+                .unwrap()
+                .get_variant(new.resource_id())
+                .is_some()
+        );
+        assert!(
+            !recover_active_mixed_operation(retry_state, root.path(), ApprovalSet::new(&[]))
+                .unwrap()
+        );
     }
 
     #[test]

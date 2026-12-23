@@ -110,6 +110,11 @@ enum PlanDiagnostic<'a> {
         resource_id: &'a str,
         reason: &'static str,
     },
+    IdentityHandoffTopology {
+        old_resource_id: &'a str,
+        new_resource_id: &'a str,
+        fact: &'a str,
+    },
     UnsupportedResourceEffect {
         resource_id: &'a str,
         target_path: ReportPath<'a>,
@@ -125,6 +130,7 @@ enum PlanDiagnostic<'a> {
         recorded: Direction<'a>,
         proposed: Direction<'a>,
         rebuild_set: Vec<&'a str>,
+        rebuild_desired: Vec<RebuildDesired<'a>>,
     },
     TaskEffectKeyCollision {
         effect_key: &'a str,
@@ -143,6 +149,12 @@ struct Direction<'a> {
     before: &'a str,
     after: &'a str,
     sources: &'a [String],
+}
+
+#[derive(Serialize)]
+struct RebuildDesired<'a> {
+    recorded_resource_id: &'a str,
+    desired_resource_id: &'a str,
 }
 
 fn sorted_ids(ids: &[FullyQualifiedResourceId]) -> Vec<&str> {
@@ -272,6 +284,15 @@ impl<'a> From<&'a Diagnostic> for PlanDiagnostic<'a> {
                     OrderingBlockReason::Cycle => "cycle",
                 },
             },
+            Diagnostic::IdentityHandoffTopology {
+                old_resource_id,
+                new_resource_id,
+                fact,
+            } => Self::IdentityHandoffTopology {
+                old_resource_id: old_resource_id.as_str(),
+                new_resource_id: new_resource_id.as_str(),
+                fact,
+            },
             Diagnostic::UnsupportedResourceEffect {
                 resource_id,
                 target_path,
@@ -300,6 +321,7 @@ impl<'a> From<&'a Diagnostic> for PlanDiagnostic<'a> {
                 proposed_after,
                 proposed_sources,
                 rebuild_set,
+                rebuild_desired,
             } => Self::RecordedOrderConflict {
                 recorded: Direction {
                     before: old_before.as_str(),
@@ -312,6 +334,13 @@ impl<'a> From<&'a Diagnostic> for PlanDiagnostic<'a> {
                     sources: proposed_sources,
                 },
                 rebuild_set: sorted_ids(rebuild_set),
+                rebuild_desired: rebuild_desired
+                    .iter()
+                    .map(|(recorded, desired)| RebuildDesired {
+                        recorded_resource_id: recorded.as_str(),
+                        desired_resource_id: desired.as_str(),
+                    })
+                    .collect(),
             },
             Diagnostic::TaskEffectKeyCollision {
                 effect_key,

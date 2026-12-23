@@ -14,7 +14,7 @@ use crate::domain::known::{
 };
 use crate::domain::plan::{
     ActionRole, GraphAction, GraphBarrier, GraphDirectEdge, PlannedActionGraph,
-    PlannedResourceAction,
+    PlannedResourceAction, ResourceKnownStateUpdate,
 };
 use crate::domain::task::KnownTask;
 
@@ -104,6 +104,9 @@ enum PhaseProof {
     Adoption,
 }
 
+type IdentityChanges = BTreeMap<FullyQualifiedResourceId, (FullyQualifiedResourceId, bool)>;
+type Substitutions = BTreeMap<FullyQualifiedResourceId, FullyQualifiedResourceId>;
+
 fn schedule_with_phase_proof<'a>(
     desired: &ResolvedDesired,
     known: &KnownState,
@@ -119,11 +122,26 @@ fn schedule_with_phase_proof<'a>(
                 .map(|role| (action.resource_id().clone(), role))
         })
         .collect::<BTreeMap<_, _>>();
+    let identity_changes = actions
+        .iter()
+        .filter_map(|action| {
+            let ResourceKnownStateUpdate::ReplaceIdentity {
+                old_resource_id, ..
+            } = action.known_state_update()?
+            else {
+                return None;
+            };
+            let state_only = action.kind() == crate::domain::plan::ActionKind::ReplaceOwnership
+                && action.preconditions() == action.postconditions();
+            Some((action.resource_id().clone(), (old_resource_id, state_only)))
+        })
+        .collect();
     schedule_roles(
         desired,
         known,
         additional_known.into_iter().cloned().collect(),
         roles,
+        &identity_changes,
         if order_published_phase_members {
             PhaseProof::Published
         } else {
@@ -149,6 +167,7 @@ pub(super) fn schedule_adoption(
         known,
         additional_known_ids,
         roles,
+        &BTreeMap::new(),
         PhaseProof::Adoption,
     )
 }
@@ -158,6 +177,7 @@ fn schedule_roles(
     known: &KnownState,
     additional_known_ids: BTreeSet<FullyQualifiedResourceId>,
     roles: BTreeMap<FullyQualifiedResourceId, ActionRole>,
+    identity_changes: &IdentityChanges,
     phase_proof: PhaseProof,
 ) -> ActionGraph {
     let mut result = ActionGraph::default();
@@ -179,10 +199,31 @@ fn schedule_roles(
         .iter()
         .map(|fact| (fact.resource_id().clone(), fact))
         .collect::<BTreeMap<_, _>>();
+    let mut substitutions = Substitutions::new();
+    for (new, (old, state_only)) in identity_changes {
+        let stage = resources.get(new).and_then(|resource| resource.stage());
+        let (barriers, edges) = incident_topology(known.topology(), old);
+        if let Some(edge) = edges.into_iter().next() {
+            result
+                .diagnostics
+                .push(handoff_block(old, new, direct_fact_name(edge)));
+        } else if let Some(barrier) = barriers
+            .iter()
+            .find(|barrier| !state_only || stage != Some(barrier.id.as_str()))
+        {
+            result
+                .diagnostics
+                .push(handoff_block(old, new, barrier.id.clone()));
+        } else if !barriers.is_empty() {
+            substitutions.insert(old.clone(), new.clone());
+        }
+    }
     result.diagnostics.extend(recorded_order_conflicts(
         desired,
         known,
         &additional_known_ids,
+        &substitutions,
+        identity_changes,
     ));
     let mut direct_edges = BTreeSet::<(FullyQualifiedResourceId, FullyQualifiedResourceId)>::new();
     let mut satisfied_direct =
@@ -281,6 +322,7 @@ fn schedule_roles(
         &additional_known_ids,
         &resources,
         &roles,
+        &substitutions,
     ));
     result
         .graph
@@ -310,22 +352,20 @@ fn schedule_roles(
             orchestration,
             &resources,
             known,
+            &additional_known_ids,
+            identity_changes,
         );
         let added_inputs = match phase_proof {
             PhaseProof::Declared => false,
             PhaseProof::Published => {
-                attach_published_phase_inputs(&mut result.graph, known, &roles)
+                attach_published_phase_inputs(&mut result.graph, known, &roles, &substitutions)
             }
             PhaseProof::Adoption => attach_adoption_phase_inputs(&mut result.graph, known),
         };
         if added_inputs {
             continue;
         }
-        result.diagnostics.extend(
-            publication_blocks
-                .iter()
-                .map(|id| blocking(id, OrderingBlockReason::UnprovedTopologyPublication)),
-        );
+        result.diagnostics.extend(publication_blocks);
         break;
     }
     result
@@ -336,6 +376,7 @@ fn attach_published_phase_inputs(
     graph: &mut PlannedActionGraph,
     known: &KnownState,
     roles: &BTreeMap<FullyQualifiedResourceId, ActionRole>,
+    substitutions: &Substitutions,
 ) -> bool {
     let recorded = known
         .topology()
@@ -369,6 +410,7 @@ fn attach_published_phase_inputs(
                     .map(|barrier| barrier.output.as_slice())
                     .unwrap_or_default();
                 for member in &fact.members {
+                    let member = substitutions.get(member).unwrap_or(member);
                     if roles.get(member).is_some_and(|role| is_current(*role))
                         && scheduled_outputs
                             .binary_search_by(|id| id.as_str().cmp(member.as_str()))
@@ -470,6 +512,7 @@ fn attach_recorded_order_constraints(
         &crate::domain::desired::ResolvedResourceOrchestration,
     >,
     roles: &BTreeMap<FullyQualifiedResourceId, ActionRole>,
+    substitutions: &Substitutions,
 ) -> Vec<Diagnostic> {
     let recorded = known
         .topology()
@@ -522,6 +565,7 @@ fn attach_recorded_order_constraints(
             output.provenance.push(id);
             pending.extend(predecessor.after.iter().cloned());
             for member in &predecessor.members {
+                let member = substitutions.get(member).unwrap_or(member);
                 match roles.get(member) {
                     Some(role) if is_current(*role) => {
                         output.input.push(member.as_str().to_owned());
@@ -557,6 +601,8 @@ fn recorded_order_conflicts(
     desired: &ResolvedDesired,
     known: &KnownState,
     additional_known_ids: &BTreeSet<FullyQualifiedResourceId>,
+    substitutions: &Substitutions,
+    identity_changes: &IdentityChanges,
 ) -> Vec<Diagnostic> {
     let mut recorded = OrderingEdges::new();
     let topology = known.topology();
@@ -593,8 +639,8 @@ fn recorded_order_conflicts(
                 for to in &barrier.members {
                     add_ordering_edge(
                         &mut recorded,
-                        from.as_str(),
-                        to.as_str(),
+                        substitutions.get(from).unwrap_or(from).as_str(),
+                        substitutions.get(to).unwrap_or(to).as_str(),
                         format!(
                             "recorded {input_array} phase {} -> {array} phase {}",
                             input.id, barrier.id
@@ -680,10 +726,26 @@ fn recorded_order_conflicts(
 
     let known_ids = known
         .variants()
-        .map(|resource| resource.resource_id().as_str().to_owned())
+        .map(|resource| {
+            let id = resource.resource_id();
+            substitutions.get(id).unwrap_or(id).as_str().to_owned()
+        })
         .chain(additional_known_ids.iter().map(|id| id.as_str().to_owned()))
         .collect::<BTreeSet<_>>();
     let rebuild_graph = recorded_rebuild_graph(topology);
+    let original_ids = substitutions
+        .iter()
+        .map(|(old, new)| (new.as_str(), old.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    let desired_ids = orchestration
+        .resources()
+        .iter()
+        .map(|resource| resource.resource_id())
+        .collect::<BTreeSet<_>>();
+    let replacement_ids = identity_changes
+        .iter()
+        .map(|(new, (old, _))| (old, new))
+        .collect::<BTreeMap<_, _>>();
     let mut conflicts = Vec::new();
     for old_before in &known_ids {
         for old_after in &known_ids {
@@ -696,26 +758,44 @@ fn recorded_order_conflicts(
             ) else {
                 continue;
             };
-            let mut rebuild = rebuild_component(&rebuild_graph, old_before);
-            rebuild.extend(rebuild_component(&rebuild_graph, old_after));
+            let original = |id: &str| original_ids.get(id).copied();
+            let mut rebuild =
+                rebuild_component(&rebuild_graph, original(old_before).unwrap_or(old_before));
+            rebuild.extend(rebuild_component(
+                &rebuild_graph,
+                original(old_after).unwrap_or(old_after),
+            ));
+            let rebuild_set = rebuild
+                .iter()
+                .filter_map(|node| node.strip_prefix("resource:"))
+                .map(|id| FullyQualifiedResourceId::parse(id).expect("recorded ID is canonical"))
+                .collect::<Vec<_>>();
+            let rebuild_desired = rebuild_set
+                .iter()
+                .filter_map(|recorded| {
+                    let current = replacement_ids.get(recorded).copied().unwrap_or(recorded);
+                    desired_ids
+                        .contains(current)
+                        .then(|| (recorded.clone(), current.clone()))
+                })
+                .collect();
             conflicts.push(Diagnostic::RecordedOrderConflict {
-                old_before: FullyQualifiedResourceId::parse(old_before)
-                    .expect("Known ID is canonical"),
-                old_after: FullyQualifiedResourceId::parse(old_after)
-                    .expect("Known ID is canonical"),
+                old_before: FullyQualifiedResourceId::parse(
+                    original(old_before).unwrap_or(old_before),
+                )
+                .expect("Known ID is canonical"),
+                old_after: FullyQualifiedResourceId::parse(
+                    original(old_after).unwrap_or(old_after),
+                )
+                .expect("Known ID is canonical"),
                 old_sources,
                 proposed_before: FullyQualifiedResourceId::parse(old_after)
                     .expect("Known ID is canonical"),
                 proposed_after: FullyQualifiedResourceId::parse(old_before)
                     .expect("Known ID is canonical"),
                 proposed_sources,
-                rebuild_set: rebuild
-                    .into_iter()
-                    .filter_map(|node| node.strip_prefix("resource:").map(ToOwned::to_owned))
-                    .map(|id| {
-                        FullyQualifiedResourceId::parse(&id).expect("recorded ID is canonical")
-                    })
-                    .collect(),
+                rebuild_set,
+                rebuild_desired,
             });
         }
     }
@@ -843,7 +923,9 @@ fn select_topology_publication(
         &crate::domain::desired::ResolvedResourceOrchestration,
     >,
     known: &KnownState,
-) -> Vec<FullyQualifiedResourceId> {
+    additional_known_ids: &BTreeSet<FullyQualifiedResourceId>,
+    identity_changes: &IdentityChanges,
+) -> Vec<Diagnostic> {
     let direct_facts = graph
         .direct_edges
         .iter()
@@ -864,6 +946,11 @@ fn select_topology_publication(
         .collect::<BTreeMap<_, _>>();
     let snapshot = graph.stale_topology_snapshot.clone();
     let mut projected = known.topology().clone();
+    let mut known_ids = known
+        .variants()
+        .map(|resource| resource.resource_id().clone())
+        .chain(additional_known_ids.iter().cloned())
+        .collect::<BTreeSet<_>>();
     let mut blocked = Vec::new();
     for action_id in graph.schedule.clone() {
         let Some(node) = graph.actions.iter_mut().find(|node| node.id == action_id) else {
@@ -871,6 +958,10 @@ fn select_topology_publication(
         };
         node.topology_authority = Default::default();
         node.topology_delta = Default::default();
+        let identity_change = identity_changes.get(&node.resource_id);
+        let old = identity_change
+            .filter(|(_, state_only)| *state_only)
+            .map(|(old, _)| old);
         if is_current(node.role) {
             for (from, to) in direct_facts
                 .iter()
@@ -888,19 +979,119 @@ fn select_topology_publication(
                     node.topology_delta.add_current_direct.push(fact);
                 }
             }
-            if !select_stage_topology_publication(node, orchestration, resources, &projected) {
-                blocked.push(node.resource_id.clone());
-                continue;
+            if !select_stage_topology_publication(node, orchestration, resources, &projected, old) {
+                let diagnostic = match (
+                    old,
+                    resources
+                        .get(&node.resource_id)
+                        .and_then(|resource| resource.stage()),
+                ) {
+                    (Some(old), Some(stage)) => {
+                        handoff_block(old, &node.resource_id, stage.to_owned())
+                    }
+                    _ => blocking(
+                        &node.resource_id,
+                        OrderingBlockReason::UnprovedTopologyPublication,
+                    ),
+                };
+                blocked.push(diagnostic);
+                break;
             }
         } else {
             select_stale_topology_publication(node, &snapshot, &projected, &roles);
         }
-        match projected.transition(&node.topology_authority, &node.topology_delta) {
-            Ok(next) => projected = next,
-            Err(_) => blocked.push(node.resource_id.clone()),
+        let Ok(next) = projected.transition(&node.topology_authority, &node.topology_delta) else {
+            blocked.push(blocking(
+                &node.resource_id,
+                OrderingBlockReason::UnprovedTopologyPublication,
+            ));
+            break;
+        };
+        if is_current(node.role) {
+            if let Some((old, _)) = identity_change {
+                known_ids.remove(old);
+            }
+            known_ids.insert(node.resource_id.clone());
+        } else {
+            known_ids.remove(&node.resource_id);
         }
+        if let Some((missing, fact)) = dangling_fact(&next, &known_ids) {
+            blocked.push(match identity_change {
+                Some((old, _)) if missing == old => handoff_block(old, &node.resource_id, fact),
+                _ => blocking(
+                    &node.resource_id,
+                    OrderingBlockReason::UnprovedTopologyPublication,
+                ),
+            });
+            break;
+        }
+        projected = next;
     }
     blocked
+}
+
+fn incident_topology<'a>(
+    topology: &'a crate::domain::known::AppliedLifecycleTopology,
+    id: &FullyQualifiedResourceId,
+) -> (Vec<&'a AppliedBarrier>, Vec<&'a AppliedDirectEdge>) {
+    let barriers = topology
+        .current_barriers()
+        .iter()
+        .chain(topology.historical_barriers())
+        .filter(|barrier| barrier.members.contains(id))
+        .collect();
+    let edges = topology
+        .current_direct()
+        .iter()
+        .chain(topology.historical_direct())
+        .filter(|edge| &edge.from == id || &edge.to == id)
+        .collect();
+    (barriers, edges)
+}
+
+fn direct_fact_name(edge: &AppliedDirectEdge) -> String {
+    format!("direct edge {} -> {}", edge.from, edge.to)
+}
+
+fn dangling_fact<'a>(
+    topology: &'a crate::domain::known::AppliedLifecycleTopology,
+    known: &BTreeSet<FullyQualifiedResourceId>,
+) -> Option<(&'a FullyQualifiedResourceId, String)> {
+    topology
+        .current_direct()
+        .iter()
+        .chain(topology.historical_direct())
+        .find_map(|edge| {
+            [&edge.from, &edge.to]
+                .into_iter()
+                .find(|id| !known.contains(*id))
+                .map(|id| (id, direct_fact_name(edge)))
+        })
+        .or_else(|| {
+            topology
+                .current_barriers()
+                .iter()
+                .chain(topology.historical_barriers())
+                .find_map(|barrier| {
+                    barrier
+                        .members
+                        .iter()
+                        .find(|member| !known.contains(*member))
+                        .map(|id| (id, barrier.id.clone()))
+                })
+        })
+}
+
+fn handoff_block(
+    old: &FullyQualifiedResourceId,
+    new: &FullyQualifiedResourceId,
+    fact: String,
+) -> Diagnostic {
+    Diagnostic::IdentityHandoffTopology {
+        old_resource_id: old.clone(),
+        new_resource_id: new.clone(),
+        fact,
+    }
 }
 
 /// Publishes stage facts only from actions that verified a member of that stage.
@@ -912,6 +1103,7 @@ fn select_stage_topology_publication(
         &crate::domain::desired::ResolvedResourceOrchestration,
     >,
     projected: &crate::domain::known::AppliedLifecycleTopology,
+    old: Option<&FullyQualifiedResourceId>,
 ) -> bool {
     let resource_id = &node.resource_id;
     let Some(stage_id) = resources
@@ -999,6 +1191,34 @@ fn select_stage_topology_publication(
         .as_ref()
         .map(|(_, fact)| fact.members.clone())
         .unwrap_or_default();
+    if let (Some(old), Some((is_current_array, previous))) = (old, &before)
+        && previous.members.contains(old)
+    {
+        if after.iter().ne(previous.after.iter()) {
+            return false;
+        }
+        let Ok(replacement) =
+            TopologyBarrierReplacement::substitute(previous.clone(), old, resource_id)
+        else {
+            return false;
+        };
+        if *is_current_array {
+            node.topology_authority
+                .current_barriers
+                .push(previous.clone());
+            node.topology_delta
+                .replace_current_barriers
+                .push(replacement);
+        } else {
+            node.topology_authority
+                .historical_barriers
+                .push(previous.clone());
+            node.topology_delta
+                .replace_historical_barriers
+                .push(replacement);
+        }
+        return true;
+    }
     if !members.contains(resource_id) {
         members.push(resource_id.clone());
         members.sort();
@@ -3318,7 +3538,7 @@ mod tests {
         let result = schedule(&desired, &known, &[]);
         assert!(
             matches!(result.diagnostics(), [Diagnostic::RecordedOrderConflict {
-            old_before, old_after, proposed_before, proposed_after, old_sources, proposed_sources, rebuild_set,
+            old_before, old_after, proposed_before, proposed_after, old_sources, proposed_sources, rebuild_set, ..
         }] if old_before.as_str() == "root/a" && old_after.as_str() == "root/b"
             && proposed_before.as_str() == "root/b" && proposed_after.as_str() == "root/a"
             && old_sources[0].contains("recorded current direct")

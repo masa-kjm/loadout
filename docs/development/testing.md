@@ -78,6 +78,10 @@ State-decoder tests prove exact schema-9 effect, operation-graph, topology, audi
 They table-drive every DirectoryLink operation-record shape, including ordinary and superseding create, remove, forget, relocate, state-only handoff, source-changing handoff, and replacement, and reject every missing, extra, or forbidden field before recovery.
 Replacement fixtures prove the nested temporary predicate and compound postcondition have the exact recorded target paths and link targets, including the required equality between the temporary record and its missing postcondition and between the temporary link target and final effect link target.
 
+For a staged identity handoff, cover exact current and historical barrier substitution, inherited order, and rejection with a dangling direct edge or stage member. Verify each success prefix, including interruption before the second handoff commits. Compiled CLI coverage compares the links and state before and after apply, checks blocked text and JSON plans and dry run, and proves a blocked plan creates no new operation.
+
+Recovery fixtures include affected append-only records with a pending action whose before fact still names both IDs, a changed target, unsupported schemas, and an interrupted atomic close. Verify exact preservation of prior successes, unstarted effects, and unrelated audits.
+
 ## Filesystem Contract Tests
 
 Filesystem contract tests run in a fresh temporary home, state directory, configuration directory, and local store.

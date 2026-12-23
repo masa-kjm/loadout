@@ -1658,6 +1658,24 @@ impl RecordedAction {
         }
     }
 
+    pub(crate) fn state_only_handoff_old_id(&self) -> Option<&FullyQualifiedResourceId> {
+        if self.kind() != ActionKind::ReplaceOwnership
+            || self.temporary_path().is_some()
+            || self.precondition() != self.postcondition()
+        {
+            return None;
+        }
+        match &self.facts {
+            ActionFacts::ReplaceOwnership {
+                old_resource_id, ..
+            } => Some(old_resource_id),
+            ActionFacts::DirectoryLink { old_effect, .. } => {
+                old_effect.as_ref().map(KnownDirectoryLink::resource_id)
+            }
+            _ => None,
+        }
+    }
+
     /// Relocation-specific facts are inaccessible to other action kinds.
     pub(crate) fn relocation_facts(&self) -> Option<RelocationFacts> {
         match &self.facts {
@@ -2251,6 +2269,7 @@ impl OperationRecord {
             };
             if node.resource_id != *action.resource_id()
                 || !role_matches(node.role, action.kind())
+                || !handoff_substitution_matches(node, graph, action.state_only_handoff_old_id())
                 || node.topology_authority.validate().is_err()
                 || node
                     .topology_delta
@@ -3287,6 +3306,19 @@ pub(super) fn topology_belongs_to_node(
                 advance.before == *fact && advance.after.members.contains(&node.resource_id)
             })
     };
+    let replaced_by_handoff = |fact: &crate::domain::known::AppliedBarrier| {
+        node.role == ActionRole::CurrentHandoff
+            && delta
+                .replace_current_barriers
+                .iter()
+                .chain(&delta.replace_historical_barriers)
+                .any(|replacement| {
+                    replacement.before == *fact
+                        && replacement
+                            .substitution()
+                            .is_some_and(|(_, new)| new == &node.resource_id)
+                })
+    };
     let advance_predecessor = |fact: &crate::domain::known::AppliedBarrier| {
         delta
             .advance_current_barriers
@@ -3327,6 +3359,7 @@ pub(super) fn topology_belongs_to_node(
                     && !stale_cleanup(fact)
                     && !advanced_by_node(fact)
                     && !advance_predecessor(fact)
+                    && !replaced_by_handoff(fact)
             })
     {
         return false;
@@ -3345,8 +3378,7 @@ pub(super) fn topology_belongs_to_node(
             && (!delta.advance_current_barriers.is_empty()
                 || !delta.advance_historical_barriers.is_empty()))
         || (current
-            && (!delta.replace_current_barriers.is_empty()
-                || !delta.replace_historical_barriers.is_empty()))
+            && delta.replace_current_barriers.len() + delta.replace_historical_barriers.len() > 1)
     {
         return false;
     }
@@ -3372,6 +3404,15 @@ pub(super) fn topology_belongs_to_node(
         .iter()
         .chain(&delta.replace_historical_barriers)
     {
+        if current {
+            if !replaced_by_handoff(&replacement.before) {
+                return false;
+            }
+            continue;
+        }
+        if replacement.substitution().is_some() {
+            return false;
+        }
         if replacement
             .before
             .members
@@ -3420,6 +3461,7 @@ pub(super) fn topology_belongs_to_node(
             .any(|replacement| {
                 (!owns_barrier(&replacement.before) || !owns_barrier(&replacement.after))
                     && !stale_cleanup(&replacement.before)
+                    && !replaced_by_handoff(&replacement.before)
             })
     {
         return false;
@@ -3449,7 +3491,30 @@ pub(super) fn topology_belongs_to_node(
             .replace_current_barriers
             .iter()
             .chain(&delta.replace_historical_barriers)
-            .all(|replacement| stale_barriers.contains(&&replacement.before))
+            .all(|replacement| {
+                replaced_by_handoff(&replacement.before)
+                    || stale_barriers.contains(&&replacement.before)
+            })
+}
+
+pub(super) fn handoff_substitution_matches(
+    node: &GraphAction,
+    graph: &PlannedActionGraph,
+    old_id: Option<&FullyQualifiedResourceId>,
+) -> bool {
+    node.topology_delta
+        .replace_current_barriers
+        .iter()
+        .chain(&node.topology_delta.replace_historical_barriers)
+        .all(|change| {
+            change.substitution().is_none_or(|(old, new)| {
+                Some(old) == old_id
+                    && new == &node.resource_id
+                    && graph.barriers.iter().any(|barrier| {
+                        barrier.id == change.before.id && barrier.output.contains(&node.id)
+                    })
+            })
+        })
 }
 
 pub(super) fn apply_projected_facts(

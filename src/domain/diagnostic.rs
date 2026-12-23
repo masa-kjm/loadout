@@ -35,6 +35,11 @@ pub(crate) enum Diagnostic {
         resource_id: FullyQualifiedResourceId,
         reason: OrderingBlockReason,
     },
+    IdentityHandoffTopology {
+        old_resource_id: FullyQualifiedResourceId,
+        new_resource_id: FullyQualifiedResourceId,
+        fact: String,
+    },
     UnsupportedResourceEffect {
         resource_id: FullyQualifiedResourceId,
         target_path: ResolvedPath,
@@ -54,6 +59,7 @@ pub(crate) enum Diagnostic {
         proposed_after: FullyQualifiedResourceId,
         proposed_sources: Vec<String>,
         rebuild_set: Vec<FullyQualifiedResourceId>,
+        rebuild_desired: Vec<(FullyQualifiedResourceId, FullyQualifiedResourceId)>,
     },
     DirectoryCopyBlocked {
         resource_id: FullyQualifiedResourceId,

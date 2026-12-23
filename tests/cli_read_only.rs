@@ -680,6 +680,539 @@ fn selected_root_reports_phase_and_dependency_provenance_without_mutation() {
     );
 }
 
+#[cfg(any(unix, windows))]
+fn ownership_handoff_root(
+    fixture: &Fixture,
+    runtime: &str,
+    editor: &str,
+    editor_after: &str,
+    extra: &str,
+) {
+    let alias = |profile, instance| {
+        if profile == instance {
+            String::new()
+        } else {
+            format!(", as: {instance}")
+        }
+    };
+    let runtime_alias = alias("mise", runtime);
+    let editor_alias = alias("neovim", editor);
+    fixture.write_current_profile(
+        "portable/profiles/base.yaml",
+        &format!(
+            "id: base\nstages:\n  runtime-manager: {{after: []}}\n  editor: {{after: [{editor_after}]}}\nincludes:\n  - {{id: mise{runtime_alias}, stage: runtime-manager}}\n  - {{id: neovim{editor_alias}, stage: editor}}\n{extra}"
+        ),
+    );
+}
+
+#[cfg(any(unix, windows))]
+fn ownership_handoff_profiles(fixture: &Fixture) {
+    fixture.profile("mise", "tools", "~/mise");
+    fixture.write("store/nvim/config", "nvim content");
+    fixture.write_current_profile(
+        "portable/profiles/neovim.yaml",
+        "id: neovim\nresources:\n  nvim:\n    type: file\n    properties:\n      kind: directory\n      operation: link\n      source: {store: files, path: nvim}\n      target: ~/nvim\n",
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn staged_alias_ownership_handoff_preserves_order_and_link_entries() {
+    verify_staged_alias_ownership_handoff("runtime-manager");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn staged_alias_ownership_handoff_preserves_a_recorded_only_predecessor() {
+    verify_staged_alias_ownership_handoff("");
+}
+
+#[cfg(any(unix, windows))]
+fn verify_staged_alias_ownership_handoff(declared_predecessor: &str) {
+    let fixture = Fixture::new();
+    let config = "../portable/config.yaml";
+    ownership_handoff_profiles(&fixture);
+    ownership_handoff_root(
+        &fixture,
+        "mise",
+        "neovim",
+        "runtime-manager",
+        "resources: {}\n",
+    );
+    expect(
+        fixture
+            .command()
+            .args(["apply", "--config", config, "--yes"])
+            .output()
+            .unwrap(),
+        0,
+        &["apply completed: 2 committed actions"],
+    );
+
+    let topology = |runtime, editor| {
+        json!({
+            "current": [
+                {"id":"stage/base/editor","after":["stage/base/runtime-manager"],"members":[editor],"origin":"stage"},
+                {"id":"stage/base/runtime-manager","after":[],"members":[runtime],"origin":"stage"},
+            ],
+            "historical": []
+        })
+    };
+    let old_state = state(&fixture);
+    assert_eq!(
+        old_state["applied_lifecycle_topology"],
+        topology("base/mise/tools", "base/neovim/nvim")
+    );
+    let targets = [fixture.path("home/mise"), fixture.path("home/nvim")];
+    let before_links = targets.each_ref().map(|path| fs::read_link(path).unwrap());
+    #[cfg(unix)]
+    let entry_id = |path: &Path| {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::symlink_metadata(path).unwrap();
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(unix)]
+    let before_entries = targets.each_ref().map(|path| entry_id(path));
+
+    ownership_handoff_root(
+        &fixture,
+        "z-mise-config",
+        "neovim-config",
+        declared_predecessor,
+        "resources: {}\n",
+    );
+    let args = ["plan", "--config", config, "--format", "json"];
+    let plan = json_report(fixture.run(&args), 0);
+    assert_eq!(plan["executable"], true, "{plan}");
+    let actions = plan["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 2, "{plan}");
+    for (action, old, new) in [
+        (&actions[0], "base/mise/tools", "base/z-mise-config/tools"),
+        (&actions[1], "base/neovim/nvim", "base/neovim-config/nvim"),
+    ] {
+        assert_eq!(action["kind"], "replace_ownership", "{action}");
+        assert_eq!(action["resource_id"], new, "{action}");
+        assert_eq!(action["replaced_resource_id"], old, "{action}");
+    }
+
+    let before_apply = fixture.snapshot();
+    expect(
+        fixture
+            .command()
+            .args(["apply", "--config", config, "--yes"])
+            .output()
+            .unwrap(),
+        0,
+        &["apply completed: 2 committed actions"],
+    );
+    let final_state = state(&fixture);
+    assert_eq!(
+        final_state["applied_lifecycle_topology"],
+        topology("base/z-mise-config/tools", "base/neovim-config/nvim")
+    );
+    assert_eq!(
+        final_state["resources"],
+        json!({
+            "base/z-mise-config/tools": old_state["resources"]["base/mise/tools"],
+            "base/neovim-config/nvim": old_state["resources"]["base/neovim/nvim"],
+        })
+    );
+    assert!(final_state["active_operation"].is_null());
+    assert_eq!(
+        targets.each_ref().map(|path| fs::read_link(path).unwrap()),
+        before_links
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        targets.each_ref().map(|path| entry_id(path)),
+        before_entries
+    );
+    let unchanged_paths = |mut snapshot: BTreeMap<PathBuf, Vec<u8>>| {
+        snapshot.retain(|path, _| !path.starts_with(fixture.path("state")));
+        snapshot
+    };
+    assert_eq!(
+        unchanged_paths(fixture.snapshot()),
+        unchanged_paths(before_apply)
+    );
+    let next = json_report(fixture.run(&args), 0);
+    assert_eq!(next["executable"], true);
+    assert!(
+        next["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|action| action["kind"] == "noop"),
+        "{next}"
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn ownership_handoff_preserves_other_members_of_a_historical_barrier() {
+    let fixture = Fixture::new();
+    let config = "../portable/config.yaml";
+    ownership_handoff_profiles(&fixture);
+    let write_profile = |alias| {
+        fixture.write_current_profile(
+            "portable/profiles/base.yaml",
+            &format!(
+                "id: base\nstages: {{managed: {{after: []}}}}\nincludes: [{{id: mise, as: {alias}, stage: managed}}, {{id: neovim, stage: managed}}]\nresources: {{}}\n"
+            ),
+        );
+    };
+    write_profile("mise");
+    let apply = || {
+        fixture
+            .command()
+            .args(["apply", "--config", config, "--yes"])
+            .output()
+            .unwrap()
+    };
+    expect(apply(), 0, &["apply completed: 2 committed actions"]);
+    let mut old_state = state(&fixture);
+    let mut barrier = old_state["applied_lifecycle_topology"]["current"][0].clone();
+    assert_eq!(
+        barrier["members"],
+        json!(["base/mise/tools", "base/neovim/nvim"])
+    );
+    old_state["applied_lifecycle_topology"] =
+        json!({"current": [], "historical": [barrier.clone()]});
+    fixture.write("state/loadout/state.json", &old_state.to_string());
+
+    write_profile("mise-config");
+    expect(apply(), 0, &["apply completed: 1 committed actions"]);
+    let final_state = state(&fixture);
+    barrier["members"] = json!(["base/mise-config/tools", "base/neovim/nvim"]);
+    assert_eq!(
+        final_state["applied_lifecycle_topology"],
+        json!({"current": [], "historical": [barrier]})
+    );
+    assert_eq!(
+        final_state["resources"],
+        json!({
+            "base/mise-config/tools": old_state["resources"]["base/mise/tools"],
+            "base/neovim/nvim": old_state["resources"]["base/neovim/nvim"],
+        })
+    );
+    assert!(final_state["active_operation"].is_null());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn ownership_handoff_with_incident_direct_dependency_blocks_the_whole_plan() {
+    let fixture = Fixture::new();
+    let config = "../portable/config.yaml";
+    let old = "base/mise/tools";
+    let new = "base/mise-config/tools";
+    let dependent = "base/neovim/nvim";
+    ownership_handoff_profiles(&fixture);
+    ownership_handoff_root(
+        &fixture,
+        "mise",
+        "neovim",
+        "runtime-manager",
+        "resource_dependencies: [{before: mise/tools, after: neovim/nvim}]\nresources: {}\n",
+    );
+    expect(
+        fixture
+            .command()
+            .args(["apply", "--config", config, "--yes"])
+            .output()
+            .unwrap(),
+        0,
+        &["apply completed: 2 committed actions"],
+    );
+    assert!(
+        state(&fixture)["applied_lifecycle_topology"]["current"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"from":old,"to":dependent,"origin":"depends_on"}))
+    );
+    ownership_handoff_root(
+        &fixture,
+        "mise-config",
+        "neovim",
+        "runtime-manager",
+        "resources:\n  independent:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source: {store: files, path: source}\n      target: ~/independent\n",
+    );
+    expect(
+        fixture.run(&["plan", "--config", config]),
+        2,
+        &[old, new, dependent],
+    );
+    let plan = json_report(
+        fixture.run(&["plan", "--config", config, "--format", "json"]),
+        2,
+    );
+    assert_eq!(plan["executable"], false);
+    assert_eq!(plan["actions"], json!([]));
+    let diagnostic = plan["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["kind"] == "identity_handoff_topology")
+        .unwrap_or_else(|| panic!("missing handoff topology diagnostic in {plan}"));
+    assert_eq!(diagnostic["old_resource_id"], old, "{diagnostic}");
+    assert_eq!(diagnostic["new_resource_id"], new, "{diagnostic}");
+    assert!(diagnostic["fact"].as_str().unwrap().contains(dependent));
+    expect(
+        fixture.run(&["apply", "--config", config, "--dry-run"]),
+        2,
+        &[old, new, dependent],
+    );
+    let before_apply = fixture.snapshot();
+    let output = fixture
+        .command()
+        .args(["apply", "--config", config, "--yes"])
+        .output()
+        .unwrap();
+    expect(output, 2, &[old, new, dependent]);
+    assert_eq!(fixture.snapshot(), before_apply);
+    assert!(state(&fixture)["active_operation"].is_null());
+
+    // Removing the dependent later would withdraw the edge after the handoff's commit.
+    fixture.write_current_profile(
+        "portable/profiles/base.yaml",
+        "id: base\nstages:\n  runtime-manager: {after: []}\n  editor: {after: [runtime-manager]}\nincludes:\n  - {id: mise, as: mise-config, stage: runtime-manager}\nresources: {}\n",
+    );
+    let before_apply = fixture.snapshot();
+    expect(
+        fixture
+            .command()
+            .args(["apply", "--config", config, "--yes"])
+            .output()
+            .unwrap(),
+        2,
+        &[old, new, dependent],
+    );
+    assert_eq!(fixture.snapshot(), before_apply);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn ownership_handoff_reverse_order_reports_desired_ids_to_rebuild() {
+    let fixture = Fixture::new();
+    let config = "../portable/config.yaml";
+    ownership_handoff_profiles(&fixture);
+    ownership_handoff_root(
+        &fixture,
+        "mise",
+        "neovim",
+        "runtime-manager",
+        "resources: {}\n",
+    );
+    let apply = || {
+        fixture
+            .command()
+            .args(["apply", "--config", config, "--yes"])
+            .output()
+            .unwrap()
+    };
+    expect(apply(), 0, &["apply completed: 2 committed actions"]);
+
+    let reversed_stages =
+        "id: base\nstages:\n  runtime-manager: {after: [editor]}\n  editor: {after: []}\n";
+    let profile = "portable/profiles/base.yaml";
+    let reversed = format!(
+        "{reversed_stages}includes:\n  - {{id: mise, as: mise-config, stage: runtime-manager}}\n  - {{id: neovim, as: neovim-config, stage: editor}}\nresources: {{}}\n"
+    );
+    fixture.write_current_profile(profile, &reversed);
+    expect(
+        fixture.run(&["plan", "--config", config]),
+        2,
+        &[
+            "recorded order base/mise/tools -> base/neovim/nvim",
+            "proposed order base/neovim-config/nvim -> base/mise-config/tools",
+            "remove these resources from Desired temporarily",
+            "base/mise/tools -> base/mise-config/tools",
+            "base/neovim/nvim -> base/neovim-config/nvim",
+        ],
+    );
+    let plan = json_report(
+        fixture.run(&["plan", "--config", config, "--format", "json"]),
+        2,
+    );
+    assert_eq!(plan["actions"], json!([]));
+    let diagnostic = plan["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["kind"] == "recorded_order_conflict")
+        .unwrap();
+    assert_eq!(
+        diagnostic["rebuild_set"],
+        json!(["base/mise/tools", "base/neovim/nvim"])
+    );
+    assert_eq!(
+        diagnostic["rebuild_desired"],
+        json!([
+            {"recorded_resource_id": "base/mise/tools", "desired_resource_id": "base/mise-config/tools"},
+            {"recorded_resource_id": "base/neovim/nvim", "desired_resource_id": "base/neovim-config/nvim"},
+        ])
+    );
+
+    fixture.write_current_profile(profile, &format!("{reversed_stages}resources: {{}}\n"));
+    expect(apply(), 0, &["apply completed: 2 committed actions"]);
+    assert_eq!(state(&fixture)["resources"], json!({}));
+    assert_eq!(
+        state(&fixture)["applied_lifecycle_topology"]["current"],
+        json!([])
+    );
+    fixture.write_current_profile(profile, &reversed);
+    let plan = json_report(
+        fixture.run(&["plan", "--config", config, "--format", "json"]),
+        0,
+    );
+    let actions = plan["actions"].as_array().unwrap();
+    assert_eq!(actions[0]["resource_id"], "base/neovim-config/nvim");
+    assert_eq!(actions[1]["resource_id"], "base/mise-config/tools");
+    expect(apply(), 0, &["apply completed: 2 committed actions"]);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn legacy_ownership_handoff_reports_conflicting_known_before_recovery() {
+    let fixture = Fixture::new();
+    let config = "../portable/config.yaml";
+    let old = "base/item";
+    let new = "base/renamed";
+    let apply = || {
+        fixture
+            .command()
+            .args(["apply", "--config", config, "--yes"])
+            .output()
+            .unwrap()
+    };
+    expect(apply(), 0, &["apply completed: 1 committed actions"]);
+    fixture.profile("base", "renamed", "~/target");
+
+    let predicate = json!({"target": "expected_link", "link_target": fixture.path("store/source")});
+    fixture.state(
+        json!({old: fixture.known("target")}),
+        json!({
+            "id": "legacy-operation",
+            "desired_hash": format!("sha256:{}", "a".repeat(64)),
+            "actions": {
+                "a1": {
+                    "kind": "replace_ownership",
+                    "resource_id": new,
+                    "old_resource_id": old,
+                    "target_path": fixture.path("home/target"),
+                    "precondition": predicate,
+                    "postcondition": predicate,
+                    "status": "running",
+                },
+            },
+        }),
+    );
+    let before =
+        json!({"id": "stage/base/config", "after": [], "members": [old], "origin": "stage"});
+    let mut legacy = state(&fixture);
+    legacy["applied_lifecycle_topology"]["current"] = json!([before]);
+    let graph = &mut legacy["active_operation"]["graph"];
+    graph["barriers"] = json!([{
+        "id": "stage/base/config", "after": [], "input": [], "output": ["a1"],
+        "provenance": ["stage/base/config"],
+    }]);
+    graph["actions"][0]["topology_authority"]["current"] = json!([before]);
+    let mut after = before.clone();
+    after["members"] = json!([old, new]);
+    graph["actions"][0]["topology_delta"]["advance_current_barriers"] =
+        json!([{"before": before, "after": after}]);
+
+    for (id, conflicting_known, reason) in [
+        (
+            old,
+            fixture.known("other"),
+            "old Known effect differs from the recorded handoff",
+        ),
+        (
+            new,
+            fixture.known("other"),
+            "new resource ID is already registered in Known",
+        ),
+        (
+            new,
+            fixture.known("target"),
+            "new resource ID is already registered in Known at the same target",
+        ),
+        (
+            new,
+            fixture.known_copy("other", b"other"),
+            "new resource ID is already registered in Known",
+        ),
+    ] {
+        let mut rejected = legacy.clone();
+        rejected["resources"][id] = conflicting_known;
+        fixture.write("state/loadout/state.json", &rejected.to_string());
+        let snapshot = fixture.snapshot();
+        expect(
+            apply(),
+            1,
+            &[
+                "operation legacy-operation, action a1",
+                "base/item -> base/renamed",
+                reason,
+                "Preserve the state and target and report the failure with the Loadout version",
+            ],
+        );
+        assert_eq!(fixture.snapshot(), snapshot);
+    }
+
+    let mut unrelated = legacy;
+    unrelated["resources"]["base/another"] = fixture.known("other");
+    unrelated["resources"]["base/unrelated"] = fixture.known("other");
+    fixture.write("state/loadout/state.json", &unrelated.to_string());
+    let snapshot = fixture.snapshot();
+    let output = apply();
+    assert!(!text(&output).contains("ownership handoff"));
+    expect(output, 1, &["duplicate file"]);
+    assert_eq!(fixture.snapshot(), snapshot);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn ownership_handoff_to_a_different_stage_is_blocked() {
+    let fixture = Fixture::new();
+    let config = "../portable/config.yaml";
+    fixture.profile("mise", "tools", "~/mise");
+    let write_profile = |alias, stage| {
+        fixture.write_current_profile(
+            "portable/profiles/base.yaml",
+            &format!(
+                "id: base\nstages: {{early: {{after: []}}, late: {{after: [early]}}}}\nincludes: [{{id: mise, as: {alias}, stage: {stage}}}]\nresources: {{}}\n"
+            ),
+        );
+    };
+    write_profile("mise", "early");
+    expect(
+        fixture
+            .command()
+            .args(["apply", "--config", config, "--yes"])
+            .output()
+            .unwrap(),
+        0,
+        &["apply completed: 1 committed actions"],
+    );
+    write_profile("mise-config", "late");
+    let plan = json_report(
+        fixture.run(&["plan", "--config", config, "--format", "json"]),
+        2,
+    );
+    assert_eq!(plan["executable"], false);
+    assert_eq!(plan["actions"], json!([]));
+    assert!(
+        plan["diagnostics"].as_array().unwrap().contains(&json!({
+            "kind": "identity_handoff_topology",
+            "old_resource_id": "base/mise/tools",
+            "new_resource_id": "base/mise-config/tools",
+            "fact": "stage/base/early",
+        })),
+        "{plan}"
+    );
+}
+
 #[test]
 fn plan_conflict_and_runtime_state_error_have_distinct_exit_status() {
     let f = Fixture::new();
@@ -787,6 +1320,35 @@ fn migration_hint_identifies_legacy_state_before_decoding_the_body() {
             expect(output, 2, &["unsupported"]);
         }
     }
+}
+
+#[test]
+fn schema_seven_active_state_refuses_lifecycle_and_migration_without_writes() {
+    let fixture = Fixture::new();
+    let config = "../portable/config.yaml";
+    fixture.write("home/target", "preserve target");
+    // The schema gate must refuse to interpret the older operation body.
+    fixture.write_state(7, json!({}), json!({"id": "opaque-schema-seven-operation"}));
+    for args in [
+        &["plan", "--config", config][..],
+        &["apply", "--config", config, "--yes"],
+    ] {
+        let output = fixture.run(args);
+        assert!(!text(&output).contains("opaque-schema-seven-operation"));
+        expect(output, 2, &["unsupported"]);
+    }
+
+    fixture.write(
+        "portable/profiles/base.yaml",
+        "schema_version: 7\nid: base\nresources: {}\n",
+    );
+    let output = fixture.run(&["migrate", "--config", config, "--yes"]);
+    assert_ne!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(
+        text(&output).contains("active operation"),
+        "{}",
+        text(&output)
+    );
 }
 
 #[test]

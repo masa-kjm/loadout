@@ -929,6 +929,14 @@ pub(super) fn planned(
                 };
                 writeln!(err, "blocked: {resource_id}: {detail}")?;
             }
+            Diagnostic::IdentityHandoffTopology {
+                old_resource_id,
+                new_resource_id,
+                fact,
+            } => writeln!(
+                err,
+                "blocked: cannot preserve {fact} for ownership handoff {old_resource_id} -> {new_resource_id}"
+            )?,
             Diagnostic::UnsupportedResourceEffect {
                 resource_id,
                 target_path,
@@ -955,6 +963,7 @@ pub(super) fn planned(
                 proposed_after,
                 proposed_sources,
                 rebuild_set,
+                rebuild_desired,
             } => {
                 writeln!(
                     err,
@@ -971,9 +980,30 @@ pub(super) fn planned(
                         .collect::<Vec<_>>()
                         .join(", ")
                 )?;
+                if !rebuild_desired.is_empty() {
+                    writeln!(
+                        err,
+                        "remove these resources from Desired temporarily (recorded ID -> Desired ID for aliases): {}",
+                        rebuild_desired
+                            .iter()
+                            .map(|(recorded, desired)| {
+                                if recorded == desired {
+                                    desired.to_string()
+                                } else {
+                                    format!("{recorded} -> {desired}")
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )?;
+                    writeln!(
+                        err,
+                        "remove any declaration references to those resources temporarily as well"
+                    )?;
+                }
                 writeln!(
                     err,
-                    "remove the entire rebuild set from Desired, apply stale removal under recorded order until every member and old ordering fact is gone, then restore the new declarations and run plan and apply under the new order; recover or retry any failed or uncertain removal before treating the rebuild as complete"
+                    "apply stale removal under recorded order until every member of the rebuild set and its old ordering facts are gone, then restore the new declarations and run plan and apply under the new order; recover or retry any failed or uncertain removal before treating the rebuild as complete"
                 )?;
             }
         }
@@ -1017,15 +1047,26 @@ pub(super) fn state_error(error: &StateRepositoryError) -> String {
         StateRepositoryError::InvalidState {
             source: StateDecodeError::UnsupportedSchemaVersion { actual },
             ..
-        } => schema_error(error, *actual),
+        } => state_schema_error(error, *actual),
         _ => error.to_string(),
     }
 }
 
 pub(super) fn task_state_error(error: &TaskDocumentError) -> String {
     match error {
-        TaskDocumentError::UnsupportedSchema { actual } => schema_error(error, *actual),
+        TaskDocumentError::UnsupportedSchema { actual } => state_schema_error(error, *actual),
         _ => error.to_string(),
+    }
+}
+
+fn state_schema_error(error: &impl std::fmt::Display, actual: u32) -> String {
+    let message = schema_error(error, actual);
+    if actual == 7 {
+        format!(
+            "{message}\nMigration requires a closed operation. If a schema-7 ownership handoff is stuck, preserve the state and targets and report the failure with the Loadout version."
+        )
+    } else {
+        message
     }
 }
 
@@ -1247,6 +1288,7 @@ mod tests {
             proposed_after: id("root/a"),
             proposed_sources: vec!["profile=root; resource=a".to_owned()],
             rebuild_set: vec![id("root/a"), id("root/b"), id("root/c")],
+            rebuild_desired: vec![(id("root/a"), id("root/a")), (id("root/b"), id("root/b"))],
         };
         let plan = Plan::new([], [conflict]).unwrap();
         let mut output = Vec::new();
@@ -1260,7 +1302,11 @@ mod tests {
         assert!(errors.contains("recorded order root/a -> root/b (recorded direct"));
         assert!(errors.contains("proposed order root/b -> root/a (profile=root"));
         assert!(errors.contains("rebuild set: root/a, root/b, root/c"));
-        assert!(errors.contains("until every member and old ordering fact is gone"));
+        assert!(
+            errors.contains(
+                "until every member of the rebuild set and its old ordering facts are gone"
+            )
+        );
     }
 
     #[test]

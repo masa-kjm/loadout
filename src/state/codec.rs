@@ -998,10 +998,11 @@ pub(super) fn persisted_to_delta(
         values
             .into_iter()
             .map(|value| {
-                TopologyBarrierReplacement::new(value.before.try_into()?, value.after.try_into()?)
-                    .map_err(|_| {
-                        StateDecodeError::InvalidOperation(OperationRecordError::InvalidGraph)
-                    })
+                TopologyBarrierReplacement::from_facts(
+                    value.before.try_into()?,
+                    value.after.try_into()?,
+                )
+                .map_err(|_| StateDecodeError::InvalidOperation(OperationRecordError::InvalidGraph))
             })
             .collect::<Result<Vec<_>, _>>()
     };
@@ -2096,6 +2097,7 @@ pub(crate) enum StateDecodeError {
     ActiveActionKnownMismatch {
         action_id: String,
         resource_id: FullyQualifiedResourceId,
+        handoff_reason: Option<&'static str>,
     },
 }
 
@@ -2169,6 +2171,7 @@ impl fmt::Display for StateDecodeError {
             Self::ActiveActionKnownMismatch {
                 action_id,
                 resource_id,
+                ..
             } => write!(
                 formatter,
                 "active action {action_id} does not retain its required Known resource {resource_id}"

@@ -250,6 +250,57 @@ impl AppliedLifecycleTopology {
 }
 
 impl TopologyBarrierReplacement {
+    pub(crate) fn substitute(
+        before: AppliedBarrier,
+        old: &FullyQualifiedResourceId,
+        new: &FullyQualifiedResourceId,
+    ) -> Result<Self, TopologyTransitionError> {
+        let mut after = before.clone();
+        let index = after
+            .members
+            .binary_search(old)
+            .map_err(|_| TopologyTransitionError::UnauthorizedFact)?;
+        after.members[index] = new.clone();
+        after.members.sort();
+        let replacement = Self { before, after };
+        if replacement.substitution() != Some((old, new)) {
+            return Err(TopologyTransitionError::UnauthorizedFact);
+        }
+        replacement.validate()?;
+        Ok(replacement)
+    }
+
+    pub(crate) fn substitution(
+        &self,
+    ) -> Option<(&FullyQualifiedResourceId, &FullyQualifiedResourceId)> {
+        if self.before.members.len() != self.after.members.len()
+            || self.before.after != self.after.after
+        {
+            return None;
+        }
+        let mut removed = self
+            .before
+            .members
+            .iter()
+            .filter(|id| self.after.members.binary_search(id).is_err());
+        let mut added = self
+            .after
+            .members
+            .iter()
+            .filter(|id| self.before.members.binary_search(id).is_err());
+        let pair = (removed.next()?, added.next()?);
+        (removed.next().is_none() && added.next().is_none()).then_some(pair)
+    }
+
+    pub(crate) fn from_facts(
+        before: AppliedBarrier,
+        after: AppliedBarrier,
+    ) -> Result<Self, TopologyTransitionError> {
+        let replacement = Self { before, after };
+        replacement.validate()?;
+        Ok(replacement)
+    }
+
     /// Creates one exact stale projection that only shrinks members or predecessor references.
     pub(crate) fn new(
         before: AppliedBarrier,
@@ -279,6 +330,16 @@ impl TopologyBarrierReplacement {
     }
 
     fn validate(&self) -> Result<(), TopologyTransitionError> {
+        if self.substitution().is_some() {
+            if self.before.id != self.after.id {
+                return Err(TopologyTransitionError::ReplacementChangesBarrierId);
+            }
+            if self.before.origin != self.after.origin {
+                return Err(TopologyTransitionError::ReplacementChangesBarrierOrigin);
+            }
+            validate_barrier(&self.before)?;
+            return validate_barrier(&self.after);
+        }
         Self::new(self.before.clone(), self.after.clone()).map(|_| ())
     }
 }

@@ -107,6 +107,10 @@ Reporting it does not authorize recovery.
 
 The [adoption command](../specs/adoption.md) coordinates canonical resolution, no-follow inspection, approved task observation, and pure batch and topology decisions. The CLI presents the validated proposal and obtains observe permission and adoption confirmation separately. The application holds a repository lock session through confirmation and fresh verification. The repository validates the exact Known additions and authorized topology transition and publishes one complete state. Adoption records no active operation or Plan action and grants no execution authority to the CLI.
 
+## Managed Task Update Boundary
+
+The [update command](../specs/update.md) uses a pure planner for candidate eligibility, prerequisite reachability, and execution order. Its application holds the state lock during confirmation and execution and uses the normal observation and task runner boundaries. The repository validates update records and commits progress with exact Known and applied topology retention. Ordinary apply alone owns automatic recovery of a prior update.
+
 ## State and Failure Boundaries
 
 The state repository is the only authority that writes durable Known state.

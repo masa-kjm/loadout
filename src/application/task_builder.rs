@@ -202,6 +202,8 @@ pub(crate) fn build_task_action_with_run_root(
         old_effect,
         final_effect,
         artifact: artifact.clone(),
+        update_artifact: None,
+        update_prerequisites: None,
         execution,
         capture,
         precondition,

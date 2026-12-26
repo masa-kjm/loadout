@@ -2,9 +2,10 @@
 
 use super::{
     EnvironmentConfig, FileEffect, FileResolutionMode, ProfileGeneration, ProtectedPaths,
-    ResolvedApplyInput, ResolvedPath, ResolverContext, ResolverError, TaskResolution,
-    bind_declarations, bind_target_below, build_apply_input, discover_profiles_for_generation,
-    resolve_bound_inputs, resolve_file_resource, resolve_home_alias,
+    ResolvedApplyInput, ResolvedPath, ResolvedResourceInputs, ResolverContext, ResolverError,
+    TaskResolution, bind_declarations, bind_target_below, build_apply_input,
+    discover_profiles_for_generation, resolve_bound_inputs, resolve_file_resource,
+    resolve_home_alias,
 };
 use crate::domain::desired::ResolvedDesiredError;
 use crate::domain::directory_copy::{DirectoryCopyDefinition, ResolvedDirectoryCopy};
@@ -13,7 +14,7 @@ use crate::domain::ids::FullyQualifiedResourceId;
 use crate::domain::path_claims::ClaimContext;
 use crate::inspection::directory_copy::{TreeObservation, observe_source};
 use crate::inspection::source::PhysicalStoreRoot;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct DirectoryCopyCandidate {
@@ -102,6 +103,74 @@ fn resolve(
     mode: FileResolutionMode,
     verify_links_for_tasks: bool,
 ) -> Result<DirectoryCopyCandidate, ResolverError> {
+    let (inputs, claims) = bind_candidate(context, environment, selected_root, allow_tasks)?;
+    let (_, _, tasks, ..) = &inputs;
+    let mode = if verify_links_for_tasks && !tasks.is_empty() {
+        FileResolutionMode::Apply
+    } else {
+        mode
+    };
+    materialize_candidate(inputs, claims, mode)
+}
+
+pub(crate) struct BoundUpdateInputs {
+    inputs: ResolvedResourceInputs,
+    claims: ClaimContext,
+}
+
+pub(crate) fn bind_update_inputs(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+) -> Result<BoundUpdateInputs, ResolverError> {
+    let (inputs, claims) = bind_candidate(context, environment, None, true)?;
+    Ok(BoundUpdateInputs { inputs, claims })
+}
+
+impl BoundUpdateInputs {
+    pub(crate) fn candidate_ids(&self) -> impl Iterator<Item = &FullyQualifiedResourceId> {
+        let (_, _, tasks, ..) = &self.inputs;
+        tasks
+            .iter()
+            .filter(|task| task.update.is_some())
+            .map(|task| task.resource.resource_id())
+    }
+
+    pub(crate) fn orchestration(&self) -> &crate::domain::desired::ResolvedOrchestration {
+        let (_, _, _, orchestration, ..) = &self.inputs;
+        orchestration
+    }
+
+    pub(crate) fn desired_hash(&self) -> Result<DesiredHash, CanonicalHashError> {
+        let (_, files, tasks, ..) = &self.inputs;
+        crate::domain::hashes::desired_hash_from_bound_files(
+            tasks.iter().map(|task| &task.resource),
+            files.iter().map(|file| {
+                (
+                    &file.resource_id,
+                    file.effect,
+                    &file.source_path,
+                    &file.target_path,
+                )
+            }),
+        )
+    }
+
+    pub(crate) fn resolve_required_files(
+        mut self,
+        required: &BTreeSet<FullyQualifiedResourceId>,
+    ) -> Result<DirectoryCopyCandidate, ResolverError> {
+        let (_, files, ..) = &mut self.inputs;
+        files.retain(|file| required.contains(&file.resource_id));
+        materialize_candidate(self.inputs, self.claims, FileResolutionMode::Apply)
+    }
+}
+
+fn bind_candidate(
+    context: &ResolverContext,
+    environment: &EnvironmentConfig,
+    selected_root: Option<&str>,
+    allow_tasks: bool,
+) -> Result<(ResolvedResourceInputs, ClaimContext), ResolverError> {
     let generation = ProfileGeneration::Current;
     let profiles = discover_profiles_for_generation(context, environment, allow_tasks, generation)?;
     let declarations = bind_declarations(
@@ -114,18 +183,20 @@ fn resolve(
     )?;
     let claims = declarations.claim_context(context)?;
     validate_target_claims(&claims)?;
-    let (root, resources, tasks, orchestration, checked_instances, exclusions) =
-        resolve_bound_inputs(
-            context,
-            declarations,
-            super::StoreInventory::ReferencedForDirectoryCopy,
-            TaskResolution::Runtime,
-        )?;
-    let mode = if verify_links_for_tasks && !tasks.is_empty() {
-        FileResolutionMode::Apply
-    } else {
-        mode
-    };
+    let inputs = resolve_bound_inputs(
+        context,
+        declarations,
+        super::StoreInventory::ReferencedForDirectoryCopy,
+        TaskResolution::Runtime,
+    )?;
+    Ok((inputs, claims))
+}
+
+fn materialize_candidate(
+    (root, resources, tasks, orchestration, checked_instances, exclusions): ResolvedResourceInputs,
+    claims: ClaimContext,
+    mode: FileResolutionMode,
+) -> Result<DirectoryCopyCandidate, ResolverError> {
     let mut existing = Vec::new();
     let mut directory_copies = Vec::new();
     let mut store_roots = BTreeMap::new();

@@ -1,4 +1,4 @@
-//! Closed schema-7 task declarations before path and store resolution.
+//! Closed task declarations before path and store resolution.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,6 +43,7 @@ enum TaskResourceType {
 pub(crate) struct TaskProperties {
     pub(crate) observe: TaskExecution,
     pub(crate) apply: TaskExecution,
+    pub(crate) update: Option<TaskExecution>,
     pub(crate) removal: TaskRemoval,
     pub(crate) effect_key: Option<TaskEffectKey>,
 }
@@ -52,6 +53,8 @@ pub(crate) struct TaskProperties {
 struct RawTaskProperties {
     observe: TaskExecution,
     apply: TaskExecution,
+    #[serde(default, deserialize_with = "optional_nonnull")]
+    update: Option<TaskExecution>,
     #[serde(default, deserialize_with = "optional_nonnull")]
     remove: Option<TaskExecution>,
     #[serde(default, deserialize_with = "optional_nonnull")]
@@ -112,12 +115,16 @@ impl TryFrom<RawTaskProperties> for TaskProperties {
         };
         raw.observe.validate(ExecutionRole::Observe, None)?;
         raw.apply.validate(ExecutionRole::Apply, None)?;
+        if let Some(update) = &raw.update {
+            update.validate(ExecutionRole::Update, None)?;
+        }
         if let TaskRemoval::Remove(remove) = &removal {
             remove.validate(ExecutionRole::Remove, raw.apply.capture.as_ref())?;
         }
         Ok(Self {
             observe: raw.observe,
             apply: raw.apply,
+            update: raw.update,
             removal,
             effect_key: raw.effect_key,
         })
@@ -335,6 +342,7 @@ enum ExecutionRole {
     Observe,
     Apply,
     Remove,
+    Update,
 }
 
 impl TaskExecution {
@@ -634,6 +642,53 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn update_accepts_execution_forms_and_rejects_capture_and_managed_data() {
+        let shell = "run: { shell: { executable: /bin/sh, arguments: [-c], command: 'exit 0' } }\nworking_directory: /work";
+        let script = "run: { script: { source: { store: scripts, path: refresh.sh }, helpers: [], interpreter: { executable: /bin/sh, arguments: [] }, arguments: [{ parameter: version }] } }\nworking_directory: /work";
+        for execution in [APPLY, shell, script] {
+            let update = format!(
+                "  update:\n    {}\n    stdin: inherit\n    timeout_seconds: 86400\n  persistent: true\n",
+                execution.replace('\n', "\n    ")
+            );
+            let resource: TaskResourceDeclaration =
+                serde_yaml::from_str(&declaration(OBSERVE, APPLY, &update)).unwrap();
+            assert_eq!(
+                resource.properties().update.as_ref().unwrap().stdin,
+                TaskStdin::Inherit
+            );
+        }
+
+        for update in [
+            "  update: null\n".to_owned(),
+            format!(
+                "  update:\n    {}\n    capture: {{}}\n",
+                APPLY.replace('\n', "\n    ")
+            ),
+            format!(
+                "  update:\n    {}\n",
+                APPLY
+                    .replace("[install]", "[{ managed_data: token }]")
+                    .replace('\n', "\n    ")
+            ),
+            format!(
+                "  update:\n    {}\n    unknown: true\n",
+                APPLY.replace('\n', "\n    ")
+            ),
+        ] {
+            let properties = format!("{update}  persistent: true\n");
+            assert!(
+                serde_yaml::from_str::<TaskResourceDeclaration>(&declaration(
+                    OBSERVE,
+                    APPLY,
+                    &properties
+                ))
+                .is_err(),
+                "{properties}"
+            );
+        }
     }
 
     #[test]

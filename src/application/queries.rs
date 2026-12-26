@@ -1455,7 +1455,8 @@ fn collect_task_observes(
         .into_iter()
         .flat_map(TaskOperationDocument::task_actions)
         .filter(|action| {
-            action.status == TaskActionStatusRecord::Running
+            action.kind != TaskActionKindRecord::Update
+                && action.status == TaskActionStatusRecord::Running
                 && (action.kind == TaskActionKindRecord::Release
                     || action.verified_outcome.is_some())
         })

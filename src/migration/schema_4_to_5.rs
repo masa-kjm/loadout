@@ -79,7 +79,7 @@ pub(super) fn profile_facts_continuous(
             return Err(MigrationError::InvalidLegacyProfile);
         }
     }
-    let candidate = replace_root_schema_version(source, '4', '5')?;
+    let candidate = replace_root_schema_version(source, 4, 5)?;
     let (id, includes) = super::schema_5_to_6::profile::profile_facts(&candidate)
         .map_err(|_| MigrationError::InvalidLegacyProfile)?;
     if let Some(parameters) = mapping.get(YamlValue::String("parameters".to_owned())) {
@@ -129,7 +129,7 @@ pub(super) fn profile_facts_continuous(
 /// Converts a schema-4 document for a fully validated continuous inventory.
 pub(super) fn convert_profile_continuous(source: &str) -> Result<String, MigrationError> {
     profile_facts_continuous(source)?;
-    replace_root_schema_version(source, '4', '5')
+    replace_root_schema_version(source, 4, 5)
 }
 
 /// Converts a complete inactive schema-4 state document after preserving its facts byte-for-byte.
@@ -219,12 +219,12 @@ fn require_yaml_keys(mapping: &YamlMapping, allowed: &[&str]) -> Result<(), Migr
 
 pub(super) fn replace_root_schema_version(
     source: &str,
-    from: char,
-    to: char,
+    from: u32,
+    to: u32,
 ) -> Result<String, MigrationError> {
     let edit_error = || MigrationError::InvalidSchemaVersionEdit;
-    let from = u64::from(from.to_digit(10).ok_or_else(edit_error)?);
-    let to = u64::from(to.to_digit(10).ok_or_else(edit_error)?);
+    let from = u64::from(from);
+    let to = u64::from(to);
     let mut expected: YamlValue = serde_yaml::from_str(source).map_err(MigrationError::Profile)?;
     if expected.get("schema_version").and_then(YamlValue::as_u64) != Some(from) {
         return Err(edit_error());
@@ -325,7 +325,7 @@ fn version_digits(value: &str, from: u64, to: u64) -> Option<(Range<usize>, Stri
         2 => format!("{to:0width$b}"),
         8 => format!("{to:0width$o}"),
         16 => format!("{to:0width$x}"),
-        _ => format!("{to:0width$}"),
+        _ => to.to_string(),
     };
     let start = value.len() - digits.len();
     Some((start..start + width, new_digits))

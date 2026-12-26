@@ -439,6 +439,30 @@ impl MigrationLockedStateRepository {
         self.publish_mixed_candidate(expected_source, candidate, validate, flush_state_directory)
     }
 
+    pub(super) fn preflight_update_writable(&self) -> Result<(), StateRepositoryError> {
+        self.preflight_task_writable()?;
+        #[cfg(windows)]
+        crate::filesystem::tree::flush_ntfs_directory(self.repository.state_directory.as_ref())
+            .map_err(|source| StateRepositoryError::StateWritePreflight {
+                state_directory: self.repository.state_directory.as_ref().to_path_buf(),
+                source,
+            })?;
+        Ok(())
+    }
+
+    pub(super) fn publish_update_candidate(
+        &self,
+        expected_source: Option<&[u8]>,
+        candidate: &[u8],
+        validate: impl Fn(&[u8]) -> Result<(), String>,
+    ) -> Result<(), StateRepositoryError> {
+        #[cfg(unix)]
+        let flush = flush_state_directory;
+        #[cfg(windows)]
+        let flush = crate::filesystem::tree::flush_ntfs_directory;
+        self.publish_mixed_candidate(expected_source, candidate, validate, flush)
+    }
+
     pub(super) fn publish_adoption_candidate(
         &self,
         expected_source: Option<&[u8]>,

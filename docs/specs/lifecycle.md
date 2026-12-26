@@ -123,6 +123,8 @@ A non-dry-run apply MUST perform this sequence:
 11. Atomically commit the authorized Known-state update and resource progress.
 12. Close the operation record when every action has a final status.
 
+When the old operation contains a running update with complete durable verification, finalize that recorded result under the lock before collecting approval for the fresh plan. Recovery needs no observe for this update and publishes progress while preserving Known. After closing the operation, derive the fresh approval set from retained Known and current Desired. Approval denial leaves the completed recovery durable. See [Managed Task Updates](update.md#durable-results-and-recovery).
+
 Apply MUST NOT resume a prior plan by its stored action sequence.
 After recovery, it always plans from current Resolved Desired, Known, and Actual state.
 If recovery retains any `uncertain` action, it MUST stop before observation for a fresh plan, preflight, confirmation, a new operation record, or any new planned target mutation. The prior declaration resolution in step 2 supplies claim inputs and authorizes no execution.

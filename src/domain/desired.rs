@@ -10,6 +10,14 @@ use crate::domain::ids::{FullyQualifiedResourceId, ProfileId};
 use crate::domain::paths::ResolvedPath;
 use crate::domain::task::ResolvedTask;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FileEffect {
+    Link,
+    Copy,
+    DirectoryLink,
+    DirectoryCopy,
+}
+
 /// The complete, canonical resource set selected by one root profile.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResolvedDesired {

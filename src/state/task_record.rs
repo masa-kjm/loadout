@@ -278,6 +278,8 @@ pub(crate) enum TaskActionKindRecord {
     Remove,
     #[serde(rename = "release_task")]
     Release,
+    #[serde(rename = "update_task")]
+    Update,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -359,6 +361,18 @@ pub(crate) struct TaskActionRecord {
     pub(crate) final_effect: Option<TaskEffectTemplate>,
     #[serde(deserialize_with = "strict_json::object")]
     pub(crate) artifact: TaskArtifactReference,
+    #[serde(
+        default,
+        deserialize_with = "strict_json::present_object",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) update_artifact: Option<TaskArtifactReference>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) update_prerequisites: Option<Vec<String>>,
     #[serde(
         default,
         deserialize_with = "strict_json::present_object",
@@ -711,6 +725,39 @@ fn removal_mode(removal: &TaskRemovalRecord) -> TaskRemovalModeRecord {
 }
 
 impl TaskActionRecord {
+    fn valid_update_shape(&self) -> bool {
+        let satisfied = observation(
+            TaskObservationSourceRecord::Old,
+            TaskObservationResultRecord::Satisfied,
+        );
+        self.old_effect.as_ref().is_some_and(|effect| {
+            effect.artifact == self.artifact
+                && effect.observe.is_some()
+                && effect.managed_data.is_empty()
+        }) && self.final_effect.is_none()
+            && self.capture.is_none()
+            && self.execution.as_ref().is_some_and(|execution| {
+                execution.validate(false).is_ok()
+                    && valid_role_arguments(execution, TaskArtifactRoleRecord::Apply, None)
+            })
+            && self.update_artifact.as_ref().is_some_and(|reference| {
+                reference != &self.artifact && reference.validate(&self.resource_id).is_ok()
+            })
+            && self.update_prerequisites.as_ref().is_some_and(|ids| {
+                ids.windows(2).all(|pair| pair[0] < pair[1])
+                    && ids.iter().all(|id| {
+                        id != &self.resource_id && FullyQualifiedResourceId::parse(id).is_ok()
+                    })
+            })
+            && self.precondition == satisfied
+            && self.postcondition == satisfied
+    }
+
+    fn has_foreign_update_fields(&self) -> bool {
+        self.kind != TaskActionKindRecord::Update
+            && (self.update_artifact.is_some() || self.update_prerequisites.is_some())
+    }
+
     /// Validates the record's intrinsic facts when a selected historical bundle is physically absent.
     pub(crate) fn validate_without_manifest(&self) -> Result<(), TaskRecordError> {
         DefinitionHash::parse(&self.definition_hash)
@@ -723,6 +770,7 @@ impl TaskActionRecord {
             || (self.kind != TaskActionKindRecord::Run
                 && self.old_definition_hash.as_ref() != Some(&self.definition_hash))
             || !normalized_environment_config(&self.environment_config)
+            || self.has_foreign_update_fields()
             || self.artifact.validate(&self.resource_id).is_err()
         {
             return Err(TaskRecordError::ActionShape);
@@ -742,6 +790,7 @@ impl TaskActionRecord {
             return Err(TaskRecordError::ActionShape);
         }
         let valid_shape = match self.kind {
+            TaskActionKindRecord::Update => self.valid_update_shape(),
             TaskActionKindRecord::Run => {
                 self.final_effect.as_ref().is_some_and(|effect| {
                     effect.artifact == self.artifact
@@ -819,7 +868,9 @@ impl TaskActionRecord {
                 || !valid_data(&outcome.managed_data, self.capture.as_ref())
                 || outcome.post_observation
                     != match self.kind {
-                        TaskActionKindRecord::Run => TaskPostObservation::Satisfied,
+                        TaskActionKindRecord::Run | TaskActionKindRecord::Update => {
+                            TaskPostObservation::Satisfied
+                        }
                         TaskActionKindRecord::Remove => TaskPostObservation::Unsatisfied,
                         TaskActionKindRecord::Release => return true,
                     }
@@ -835,6 +886,9 @@ impl TaskActionRecord {
                 | TaskActionStatusRecord::Skipped
                 | TaskActionStatusRecord::Failed => {
                     !self.launch_attempted && self.verified_outcome.is_none()
+                }
+                TaskActionStatusRecord::Resolved if self.kind == TaskActionKindRecord::Update => {
+                    self.launch_attempted && self.verified_outcome.is_none()
                 }
                 TaskActionStatusRecord::Running | TaskActionStatusRecord::Resolved => true,
                 TaskActionStatusRecord::Uncertain => {
@@ -892,12 +946,19 @@ impl TaskActionRecord {
         {
             return Err(TaskRecordError::DefinitionHash);
         }
+        if self.has_foreign_update_fields() {
+            return Err(TaskRecordError::ActionShape);
+        }
         self.artifact.validate(&self.resource_id)?;
         manifest.validate()?;
         if self.artifact.hash != manifest_hash(manifest) {
             return Err(TaskRecordError::ArtifactManifest);
         }
         let shape_ok = match self.kind {
+            TaskActionKindRecord::Update => {
+                self.validate_without_manifest()?;
+                manifest.apply.capture.is_none()
+            }
             TaskActionKindRecord::Run => {
                 self.final_effect.as_ref().is_some_and(|effect| {
                     effect.artifact == self.artifact
@@ -982,7 +1043,9 @@ impl TaskActionRecord {
                 || !valid_data(&outcome.managed_data, self.capture.as_ref())
                 || outcome.post_observation
                     != match self.kind {
-                        TaskActionKindRecord::Run => TaskPostObservation::Satisfied,
+                        TaskActionKindRecord::Run | TaskActionKindRecord::Update => {
+                            TaskPostObservation::Satisfied
+                        }
                         TaskActionKindRecord::Remove => TaskPostObservation::Unsatisfied,
                         TaskActionKindRecord::Release => {
                             return Err(TaskRecordError::ActionProgress);
@@ -1000,6 +1063,9 @@ impl TaskActionRecord {
                 | TaskActionStatusRecord::Skipped
                 | TaskActionStatusRecord::Failed => {
                     !self.launch_attempted && self.verified_outcome.is_none()
+                }
+                TaskActionStatusRecord::Resolved if self.kind == TaskActionKindRecord::Update => {
+                    self.launch_attempted && self.verified_outcome.is_none()
                 }
                 TaskActionStatusRecord::Running | TaskActionStatusRecord::Resolved => true,
                 TaskActionStatusRecord::Uncertain => {
@@ -1122,6 +1188,13 @@ impl TaskActionRecord {
                     return Err(TaskRecordError::Transition);
                 }
                 None
+            }
+            TaskActionKindRecord::Update => {
+                self.validate_without_manifest()?;
+                self.old_effect.clone().map(|effect| TaskKnownMember {
+                    definition_hash: self.definition_hash.clone(),
+                    effect,
+                })
             }
             TaskActionKindRecord::Release => None,
         };
@@ -1261,6 +1334,8 @@ mod tests {
                 removal: removal_mode(&manifest.removal),
             }),
             artifact,
+            update_artifact: None,
+            update_prerequisites: None,
             execution: Some(manifest.apply.execution.clone()),
             capture: manifest.apply.capture.clone(),
             precondition: observation(
@@ -1485,6 +1560,8 @@ mod tests {
             old_definition_hash: Some(known.definition_hash.clone()),
             old_effect: Some(known.effect),
             final_effect: None,
+            update_artifact: None,
+            update_prerequisites: None,
             execution: None,
             capture: None,
             precondition: observation(
@@ -1568,6 +1645,8 @@ mod tests {
             old_definition_hash: Some(run.definition_hash.clone()),
             old_effect: Some(old),
             final_effect: None,
+            update_artifact: None,
+            update_prerequisites: None,
             execution: Some(removal_execution),
             capture: None,
             precondition: observation(

@@ -19,13 +19,14 @@ use crate::domain::task::{
     TaskCaptureType, TaskExecution, TaskInterpreter, TaskProcess, TaskRemoval, TaskRun, TaskScript,
     TaskShell, TaskStdin,
 };
-use crate::inspection::source::{VerifiedSource, verify_regular_source};
+use crate::inspection::source::{PhysicalStoreRoot, VerifiedSource, verify_regular_source};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum TaskSourceRole {
     Observe,
     Apply,
     Remove,
+    Update,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,13 +40,52 @@ pub(crate) struct TaskSourceProof {
 pub(super) struct ResolvedTaskInput {
     pub(super) resource: ResolvedTask,
     pub(super) proofs: Vec<TaskSourceProof>,
+    pub(super) update: Option<BoundTaskUpdate>,
 }
 
-type TaskStoreLookup<'a> = dyn FnMut(
-        &StoreId,
-        &FullyQualifiedResourceId,
-    ) -> Result<crate::inspection::source::PhysicalStoreRoot, ResolverError>
-    + 'a;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct BoundTaskUpdate {
+    declaration: DeclaredExecution,
+    arguments: Vec<TaskArgument>,
+    working_directory: String,
+    stores: BTreeMap<StoreId, PhysicalStoreRoot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PinnedTaskUpdate {
+    pub(crate) execution: TaskExecution,
+    pub(crate) proofs: Vec<TaskSourceProof>,
+}
+
+impl BoundTaskUpdate {
+    pub(super) fn pin(
+        &self,
+        resource_id: &FullyQualifiedResourceId,
+    ) -> Result<PinnedTaskUpdate, ResolverError> {
+        let mut proofs = Vec::new();
+        let execution = normalize_execution(
+            resource_id,
+            &self.declaration,
+            TaskSourceRole::Update,
+            self.arguments.clone(),
+            self.working_directory.clone(),
+            &mut |id, resource_id| {
+                self.stores
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| ResolverError::MissingStore {
+                        resource_id: resource_id.clone(),
+                        store_id: id.clone(),
+                    })
+            },
+            &mut proofs,
+        )?;
+        Ok(PinnedTaskUpdate { execution, proofs })
+    }
+}
+
+type TaskStoreLookup<'a> =
+    dyn FnMut(&StoreId, &FullyQualifiedResourceId) -> Result<PhysicalStoreRoot, ResolverError> + 'a;
 
 pub(super) fn resolve_task(
     resource_id: FullyQualifiedResourceId,
@@ -75,6 +115,11 @@ pub(super) fn resolve_task(
             resolve_arguments(&resource_id, execution, TaskSourceRole::Remove, instance)?,
         )),
     };
+    let update = properties
+        .update
+        .as_ref()
+        .map(|execution| bind_task_update(&resource_id, execution, instance, context, store))
+        .transpose()?;
 
     let mut proofs = Vec::new();
     let observe = normalize_execution(
@@ -82,7 +127,7 @@ pub(super) fn resolve_task(
         &properties.observe,
         TaskSourceRole::Observe,
         observe_arguments,
-        context,
+        bind_working_directory(&resource_id, &properties.observe, context)?,
         store,
         &mut proofs,
     )?;
@@ -91,7 +136,7 @@ pub(super) fn resolve_task(
         &properties.apply,
         TaskSourceRole::Apply,
         apply_arguments,
-        context,
+        bind_working_directory(&resource_id, &properties.apply, context)?,
         store,
         &mut proofs,
     )?;
@@ -130,7 +175,7 @@ pub(super) fn resolve_task(
                 execution,
                 TaskSourceRole::Remove,
                 arguments,
-                context,
+                bind_working_directory(&resource_id, execution, context)?,
                 store,
                 &mut proofs,
             )?),
@@ -139,6 +184,35 @@ pub(super) fn resolve_task(
     Ok(ResolvedTaskInput {
         resource: ResolvedTask::new(resource_id, effect_key, observe, apply, removal),
         proofs,
+        update,
+    })
+}
+
+fn bind_task_update(
+    resource_id: &FullyQualifiedResourceId,
+    declaration: &DeclaredExecution,
+    instance: &ResolvedInstance,
+    context: &ResolverContext,
+    store: &mut TaskStoreLookup<'_>,
+) -> Result<BoundTaskUpdate, ResolverError> {
+    let arguments = resolve_arguments(resource_id, declaration, TaskSourceRole::Update, instance)?;
+    let working_directory = bind_working_directory(resource_id, declaration, context)?;
+    let mut stores = BTreeMap::new();
+    if let DeclaredRun::Script(script) = &declaration.run {
+        for file in std::iter::once(&script.script.source).chain(&script.script.helpers) {
+            let (root, path) = bind_script_source(resource_id, file, &mut |id, resource_id| {
+                let root = store(id, resource_id)?;
+                stores.insert(id.clone(), root.clone());
+                Ok(root)
+            })?;
+            super::bind_source_path(&root, &path)?;
+        }
+    }
+    Ok(BoundTaskUpdate {
+        declaration: declaration.clone(),
+        arguments,
+        working_directory,
+        stores,
     })
 }
 
@@ -147,11 +221,10 @@ fn normalize_execution(
     declaration: &DeclaredExecution,
     role: TaskSourceRole,
     arguments: Vec<TaskArgument>,
-    context: &ResolverContext,
+    working_directory: String,
     store: &mut TaskStoreLookup<'_>,
     proofs: &mut Vec<TaskSourceProof>,
 ) -> Result<TaskExecution, ResolverError> {
-    let working_directory = bind_working_directory(resource_id, declaration, context)?;
     let metadata = fs::metadata(&working_directory).map_err(|error| {
         invalid(
             resource_id,
@@ -214,7 +287,9 @@ fn normalize_execution(
         },
         timeout_seconds: match role {
             TaskSourceRole::Observe => Some(declaration.timeout_seconds.unwrap_or(15)),
-            TaskSourceRole::Apply | TaskSourceRole::Remove => declaration.timeout_seconds,
+            TaskSourceRole::Apply | TaskSourceRole::Remove | TaskSourceRole::Update => {
+                declaration.timeout_seconds
+            }
         },
     })
 }
@@ -285,7 +360,12 @@ pub(super) fn validate_migration_task(
     ]
     .into_iter()
     .chain(removal)
-    {
+    .chain(
+        properties
+            .update
+            .as_ref()
+            .map(|execution| (TaskSourceRole::Update, execution)),
+    ) {
         resolve_arguments(resource_id, execution, role, instance)?;
         bind_working_directory(resource_id, execution, context)?;
         if let DeclaredRun::Script(script) = &execution.run {
@@ -302,13 +382,7 @@ fn bind_script_source(
     resource_id: &FullyQualifiedResourceId,
     declaration: &ScriptSource,
     store: &mut TaskStoreLookup<'_>,
-) -> Result<
-    (
-        crate::inspection::source::PhysicalStoreRoot,
-        SourceRelativePath,
-    ),
-    ResolverError,
-> {
+) -> Result<(PhysicalStoreRoot, SourceRelativePath), ResolverError> {
     let store_id = StoreId::parse(declaration.store.clone())
         .map_err(|error| invalid(resource_id, format!("invalid script store ID: {error}")))?;
     let store = store(&store_id, resource_id)?;
@@ -392,6 +466,10 @@ fn resolve_arguments(
             "properties.remove.run.process.arguments",
             "properties.remove.run.script.arguments",
         ),
+        TaskSourceRole::Update => (
+            "properties.update.run.process.arguments",
+            "properties.update.run.script.arguments",
+        ),
     };
     let (arguments, field) = match &execution.run {
         DeclaredRun::Process(run) => (&run.process.arguments, process_field),
@@ -444,7 +522,9 @@ mod tests {
     use crate::declaration::environment_config::EnvironmentConfig;
     use crate::declaration::profile::ProfileDeclaration;
     use crate::domain::desired::ResolvedResource;
-    use crate::domain::hashes::{definition_hash, task_definition_hash, task_observe_hash};
+    use crate::domain::hashes::{
+        definition_hash, desired_hash, task_definition_hash, task_observe_hash,
+    };
     use crate::resolver::{
         ResolvedApplyInput, resolve_for_apply, resolve_with_tasks, validate_migration_inventory,
     };
@@ -597,6 +677,107 @@ resources:
             panic!("expected one resolved task");
         };
         task
+    }
+
+    #[test]
+    fn task_update_pins_inputs_only_on_request_and_preserves_management_hashes() {
+        let (fixture, tool) = parameter_fixture(false);
+        let baseline = fixture.resolve().unwrap();
+        let id = only_task(&baseline).resource_id();
+        assert!(baseline.task_update_ids().next().is_none());
+        let update = "      update:
+        run:
+          script:
+            source: { store: scripts, path: scripts/refresh tools.sh }
+            helpers: [{ store: scripts, path: scripts/helper.sh }]
+            interpreter: { executable: /bin/sh, arguments: [fixed] }
+            arguments: [first, { parameter: installation }]
+        working_directory: ~/work
+        inherit_env: [Z_LAST, A_FIRST]
+";
+        let hashes = |input: &ResolvedApplyInput| {
+            (
+                desired_hash(input.desired()).unwrap(),
+                task_definition_hash(only_task(input)),
+                task_observe_hash(only_task(input)),
+            )
+        };
+        let declared = format!("{tool}{update}");
+        fixture.write_tool(&declared);
+        let resolved = fixture.resolve().unwrap();
+        assert_eq!(resolved.task_update_ids().collect::<Vec<_>>(), [id]);
+        assert_eq!(hashes(&resolved), hashes(&baseline));
+        assert!(
+            resolved.verified_task_sources()[id]
+                .iter()
+                .all(|proof| proof.role != TaskSourceRole::Update)
+        );
+        assert!(matches!(
+            resolved.pin_task_update(id),
+            Err(ResolverError::SourceVerification { .. })
+        ));
+
+        let path = fixture.root.join("store/scripts/refresh tools.sh");
+        fs::write(&path, b"refresh\n").unwrap();
+        let pinned = resolved.pin_task_update(id).unwrap().unwrap();
+        assert_eq!(pinned.execution.inherit_env, ["A_FIRST", "Z_LAST"]);
+        let TaskRun::Script(script) = &pinned.execution.run else {
+            panic!("expected script update");
+        };
+        assert_eq!(script.source.path, "scripts/refresh tools.sh");
+        assert_eq!(script.interpreter.arguments, ["fixed"]);
+        assert_eq!(
+            script.arguments,
+            ["first", "apply value"].map(|arg| TaskArgument::Literal(arg.to_owned()))
+        );
+        assert_eq!(pinned.proofs.len(), 2);
+        assert!(
+            pinned
+                .proofs
+                .iter()
+                .all(|proof| proof.role == TaskSourceRole::Update)
+        );
+
+        fs::write(&path, b"new script bytes\n").unwrap();
+        let changed_script = resolved.pin_task_update(id).unwrap().unwrap();
+        assert_ne!(pinned.execution, changed_script.execution);
+        fixture.write_tool(&format!(
+            "{tool}{}",
+            update.replace("arguments: [first,", "arguments: [next,")
+        ));
+        let changed_argument = fixture.resolve().unwrap();
+        assert_ne!(
+            changed_argument
+                .pin_task_update(id)
+                .unwrap()
+                .unwrap()
+                .execution,
+            changed_script.execution
+        );
+        assert_eq!(hashes(&changed_argument), hashes(&baseline));
+        fixture.write_tool(&format!("{tool}{}", update.replace("~/work", "~/missing")));
+        let unavailable_cwd = fixture.resolve().unwrap();
+        assert_eq!(hashes(&unavailable_cwd), hashes(&baseline));
+        assert!(matches!(
+            unavailable_cwd.pin_task_update(id),
+            Err(ResolverError::InvalidTask { reason, .. }) if reason.contains("working_directory is unavailable")
+        ));
+        fixture.write_tool(&format!(
+            "{tool}{}",
+            update.replace("parameter: installation", "parameter: undeclared")
+        ));
+        assert!(matches!(
+            fixture.resolve(),
+            Err(ResolverError::UndeclaredParameterReference { property, .. })
+                if property == "properties.update.run.script.arguments"
+        ));
+        fixture.write_tool(&tool);
+        let removed = fixture.resolve().unwrap();
+        assert!(removed.pin_task_update(id).unwrap().is_none());
+        assert_eq!(hashes(&removed), hashes(&baseline));
+        fixture.write_tool(&tool.replace("executable: /bin/tool", "executable: /bin/changed"));
+        let changed_management = fixture.resolve().unwrap();
+        assert_ne!(hashes(&changed_management), hashes(&baseline));
     }
 
     #[test]

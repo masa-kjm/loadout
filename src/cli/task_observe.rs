@@ -118,9 +118,18 @@ pub(crate) fn render_output(
 }
 
 pub(super) fn describe_observation_scope(out: &mut impl Write) -> io::Result<()> {
+    observation_scope_notice(out, true)
+}
+
+fn observation_scope_notice(out: &mut impl Write, permanent_approval: bool) -> io::Result<()> {
+    let writes = if permanent_approval {
+        "Loadout's observation writes are limited to saving an explicitly permanent approval in machine-local runtime configuration."
+    } else {
+        "Loadout writes no files during update preview."
+    };
     writeln!(
         out,
-        "Loadout's observation writes are limited to saving an explicitly permanent approval in machine-local runtime configuration. Observe commands can have external effects, including file writes."
+        "{writes} Observe commands can have external effects, including file writes."
     )?;
     writeln!(
         out,
@@ -159,6 +168,7 @@ pub(super) fn read_saved_approvals(path: &Path) -> io::Result<Vec<TaskObserveApp
 pub(super) enum ScopeNotice {
     PromptOnly,
     ForAllRequests,
+    OnceOnly,
 }
 
 fn authorize(
@@ -177,8 +187,8 @@ fn authorize(
     let mut permissions = ApprovalSet::new(&saved);
     let missing = permissions.missing(required.iter().map(|item| &item.approval));
     if missing.is_empty() || (!interactive && !allow_observe) {
-        if scope_notice == ScopeNotice::ForAllRequests {
-            describe_observation_scope(prompt)?;
+        if scope_notice != ScopeNotice::PromptOnly {
+            observation_scope_notice(prompt, scope_notice != ScopeNotice::OnceOnly)?;
             prompt.flush()?;
         }
         return Ok(permissions);
@@ -211,8 +221,8 @@ fn authorize(
         prompt,
         "The author must make observe side-effect-free and accurate; Loadout cannot isolate external effects or detect secrets."
     )?;
-    describe_observation_scope(prompt)?;
-    if interactive && !allow_observe {
+    observation_scope_notice(prompt, scope_notice != ScopeNotice::OnceOnly)?;
+    if interactive && !allow_observe && scope_notice != ScopeNotice::OnceOnly {
         writeln!(
             prompt,
             "Always saves approvals to {}.",
@@ -224,13 +234,17 @@ fn authorize(
         permissions.grant(&missing, ApprovalChoice::Once);
         return Ok(permissions);
     }
-    write!(prompt, "Allow observations? [d]eny / [o]nce / [a]lways: ")?;
+    if scope_notice == ScopeNotice::OnceOnly {
+        write!(prompt, "Allow observations? [d]eny / [o]nce: ")?;
+    } else {
+        write!(prompt, "Allow observations? [d]eny / [o]nce / [a]lways: ")?;
+    }
     prompt.flush()?;
     let mut response = String::new();
     input.read_line(&mut response)?;
     let choice = match response.trim().to_ascii_lowercase().as_str() {
         "o" | "once" => ApprovalChoice::Once,
-        "a" | "always" => ApprovalChoice::Always,
+        "a" | "always" if scope_notice != ScopeNotice::OnceOnly => ApprovalChoice::Always,
         _ => ApprovalChoice::Deny,
     };
     if choice == ApprovalChoice::Always {

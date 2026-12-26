@@ -9,6 +9,7 @@ pub(crate) mod file_copy;
 pub(crate) mod file_link;
 pub(crate) mod ordering;
 pub(crate) mod task;
+pub(crate) mod update;
 
 use crate::domain::actual::ActualState;
 use crate::domain::desired::ResolvedDesired;

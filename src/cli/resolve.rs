@@ -58,6 +58,26 @@ pub(super) fn run(
         writeln!(err, "invalid resolution target: action is not unresolved")?;
         return Ok(2);
     }
+    if let Some(choice) = command.choice {
+        if action.kind == TaskActionKindRecord::Update && choice != CliChoice::KeepKnown {
+            writeln!(
+                err,
+                "invalid resolution choice: update_task requires keep-known"
+            )?;
+            return Ok(2);
+        }
+        if choice == CliChoice::KeepKnown
+            && (action.kind != TaskActionKindRecord::Update
+                || !action.launch_attempted
+                || action.verified_outcome.is_some())
+        {
+            writeln!(
+                err,
+                "invalid resolution choice: keep-known requires an attempted update without a verified outcome"
+            )?;
+            return Ok(2);
+        }
+    }
     let snapshot = match document.snapshot_bytes() {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -116,6 +136,7 @@ pub(super) fn run(
         CliChoice::Applied => ResolutionChoice::Applied,
         CliChoice::Removed => ResolutionChoice::Removed,
         CliChoice::ForgetKnown => ResolutionChoice::ForgetKnown,
+        CliChoice::KeepKnown => ResolutionChoice::KeepKnown,
     };
     let mut locked = match TaskLockedDocument::open_for_resolution(
         state_directory.clone(),
@@ -217,6 +238,18 @@ pub(super) fn run(
             return Ok(2);
         }
     }
+    let approvals = if choice == ResolutionChoice::KeepKnown {
+        let runtime_path = machine.runtime_directory.as_path().join("loadout.yaml");
+        match super::task_observe::read_saved_approvals(&runtime_path) {
+            Ok(saved) => approvals.recheck_saved(&saved),
+            Err(error) => {
+                writeln!(err, "cannot recheck observation approval: {error}")?;
+                return Ok(1);
+            }
+        }
+    } else {
+        approvals
+    };
     let final_unavailable = locked
         .document()
         .observation_unavailable_reason(state_directory, &command.action_id);
@@ -344,9 +377,9 @@ fn authorize_once(
 fn observation_source(action: &TaskActionRecord) -> TaskObservationSourceRecord {
     match action.kind {
         TaskActionKindRecord::Run => TaskObservationSourceRecord::Desired,
-        TaskActionKindRecord::Remove | TaskActionKindRecord::Release => {
-            TaskObservationSourceRecord::Old
-        }
+        TaskActionKindRecord::Remove
+        | TaskActionKindRecord::Release
+        | TaskActionKindRecord::Update => TaskObservationSourceRecord::Old,
     }
 }
 
@@ -397,11 +430,15 @@ fn present(
 ) -> io::Result<()> {
     writeln!(out, "manual resolution: {operation_id}/{action_id}")?;
     writeln!(out, "  resource: {}", action.resource_id)?;
-    writeln!(
-        out,
-        "  action: {:?}, status: {:?}",
-        action.kind, action.status
-    )?;
+    if action.kind == TaskActionKindRecord::Update {
+        writeln!(out, "  action: update_task, status: {:?}", action.status)?;
+    } else {
+        writeln!(
+            out,
+            "  action: {:?}, status: {:?}",
+            action.kind, action.status
+        )?;
+    }
     writeln!(out, "  precondition: {:?}", action.precondition)?;
     writeln!(out, "  postcondition: {:?}", action.postcondition)?;
     if let Some(old) = &action.old_effect {
@@ -424,7 +461,13 @@ fn present(
     } else {
         writeln!(out, "  old Known: absent")?;
     }
-    if let Some(final_effect) = &action.final_effect {
+    if let Some(update) = &action.update_artifact {
+        writeln!(
+            out,
+            "  update artifact: {} ({})",
+            update.path, artifact_states.1
+        )?;
+    } else if let Some(final_effect) = &action.final_effect {
         writeln!(
             out,
             "  final artifact: {} ({})",
@@ -434,8 +477,21 @@ fn present(
         writeln!(out, "  final artifact: not-recorded")?;
     }
     writeln!(out, "  observation: {observation:?}")?;
+    if action.kind == TaskActionKindRecord::Update
+        && action.launch_attempted
+        && action.verified_outcome.is_none()
+    {
+        writeln!(
+            out,
+            "  keep-known preserves the recorded Known and applied dependencies. Confirm that the existing management and removal contracts still hold."
+        )?;
+    }
     if let Some(choice) = choice {
-        writeln!(out, "  choice: {choice:?}")?;
+        if choice == CliChoice::KeepKnown {
+            writeln!(out, "  choice: keep-known")?;
+        } else {
+            writeln!(out, "  choice: {choice:?}")?;
+        }
         writeln!(
             out,
             "The choice records your judgment. Loadout cannot verify or roll back external task effects."

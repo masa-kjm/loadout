@@ -667,12 +667,12 @@ mod tests {
             };
             fs::write(
                 self.0.join("profiles/base.yaml"),
-                format!("schema_version: 9\nid: base\nresources:{declarations}"),
+                format!("schema_version: 10\nid: base\nresources:{declarations}"),
             )
             .unwrap();
             fs::write(
                 self.0.join("profiles/independent.yaml"),
-                "schema_version: 9\nid: independent\nresources: {}\n",
+                "schema_version: 10\nid: independent\nresources: {}\n",
             )
             .unwrap();
         }

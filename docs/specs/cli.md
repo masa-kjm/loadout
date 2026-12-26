@@ -74,7 +74,7 @@ loadout migrate --config <path> [--to-schema <N>] [--yes]
 ```
 
 This single explicit authoring command migrates state and profiles together.
-`--to-schema` selects managed-document generation 4, 5, 6, 7, 8, or 9 and defaults to the binary's latest generation, 9.
+`--to-schema` selects managed-document generation 4 through 10 and defaults to the binary's latest generation, 10.
 It does not select a release version or change runtime or environment configuration schemas.
 The former `migrate state` and `migrate profiles` forms are argument errors that identify the new syntax and change no document.
 Before confirmation it presents all discovered documents, their current and target generations, routes or no-change status, the write set, and whether normal commands can use the completed inventory.
@@ -173,7 +173,7 @@ loadout apply [--config <path>] [<profile-id>] [--yes] [--dry-run] [--allow-obse
 
 Without a positional profile ID, the environment configuration MUST provide `default_profile`.
 Apply always generates a fresh plan; it never accepts a previously displayed plan as input.
-Before recovery of an old operation, normal apply gathers task-observe approvals required for that recovery and the new command. Missing approval stops recovery and new work. A durable verified-outcome commit needing no new observe needs no new approval. Approval for fresh planning uses the Known effects that durable task outcomes will add, replace, or remove during recovery. Approved recovery precedes fresh planning and preflight. `--allow-observe` grants only listed observations for this invocation; `--yes` confirms only Plan execution. `--show-task-output` explicitly prints bounded captured output and does not sanitize secrets.
+Normal apply gathers required recovery and fresh-plan observe approvals together before recovery. If approval is missing, it stops before those observations or new work. The exception is a running update with a complete durable verification result. Apply finalizes it under the exclusive lock before gathering fresh approvals from the resulting Known and current Desired. Apply reports the recovered operation ID and action outcomes before fresh-plan approval or an error preparing the new plan. Missing fresh-plan approval leaves that recovery committed. A durable verified-outcome commit needs no new observe. For other recoverable task actions, fresh-plan approval uses the Known effects that their durable outcomes will add, replace, or remove. Recovery precedes fresh planning and preflight. `--allow-observe` grants the listed observations for this invocation. `--yes` confirms Plan execution. `--show-task-output` explicitly prints bounded captured output, which can contain secrets.
 
 After successful preflight, a normal apply displays the executable Plan before mutation.
 When standard input and standard error are terminals, it asks for confirmation and proceeds only after an affirmative response.
@@ -184,6 +184,16 @@ When the session is non-interactive, `--yes` is REQUIRED; otherwise apply fails 
 `--dry-run` performs the dry-run lifecycle defined by [Lifecycle](lifecycle.md).
 It does not ask for confirmation, and `--yes` has no effect with it.
 It may update only the runtime file after an explicit permanent task-observe approval choice.
+
+### `loadout update`
+
+```text
+loadout update [--config <path>] [--dry-run] [--allow-observe] [--yes]
+```
+
+Update uses the selected environment configuration's `default_profile` and emits a text report. It uses a separate observe approval and execution confirmation. `--allow-observe` grants permission for this invocation and `--yes` accepts the execution confirmation. Non-interactive execution requires `--yes`. Decline or EOF cancels execution. Dry run has no execution confirmation and accepts saved or one-time observe approval only.
+
+Exit `0` for success or an empty batch. Invalid inputs, a blocked plan, an active operation, lock contention, failed preflight, a changed confirmed input, and declined confirmation exit `2`. Process failure, uncertainty, failed immediate recheck during execution, and state publication failure exit `1`. See [Managed Task Updates](update.md) for planning, execution, and recovery.
 
 ### `loadout adopt`
 
@@ -200,10 +210,10 @@ Exit `0` after durable publication. Invalid arguments, unavailable interaction, 
 ### `loadout resolve`
 
 ```text
-loadout resolve <operation-id> <action-id> [--as applied|removed|forget-known] [--allow-observe] [--yes]
+loadout resolve <operation-id> <action-id> [--as applied|removed|forget-known|keep-known] [--allow-observe] [--yes]
 ```
 
-Without `--as`, `resolve` previews only a running or uncertain task action in the active operation. It takes no state lock and makes no Loadout write. With `--as`, it locks, rechecks the exact record and observations, presents the state delta and author-trust limits, then requires confirmation or `--yes` before an atomic state update. It never launches apply/remove. Both forms may observe under saved or one-time permission; neither saves approval, and preview does not offer a permanent choice. `--yes` without `--as` is invalid and never grants observe permission. The three choices, audit, skipped dependents, and missing-material rules are in [Tasks](task.md#manual-resolution).
+Without `--as`, `resolve` previews only a running or uncertain task action in the active operation. It takes no state lock and makes no Loadout write. With `--as`, it locks, rechecks the exact record and observations, presents the state delta and author-trust limits, then requires confirmation or `--yes` before an atomic state update. It never launches an apply, remove, or update execution. Both forms may observe under saved or one-time permission; neither saves approval, and preview does not offer a permanent choice. `--yes` without `--as` is invalid and never grants observe permission. The available choices, audit, skipped dependents, and missing-material rules are in [Tasks](task.md#manual-resolution).
 
 Loadout checks recorded ownership and filesystem safety immediately before mutations, but does not exclude concurrent external changes. An entry substituted after the last check can be deleted or replaced, and successful postcondition verification may not reveal the race. See the [file-link concurrency contract](file-link.md#external-filesystem-concurrency) for the scope and limits of these guarantees.
 This explanation adds no confirmation step and does not change `--yes` semantics.
@@ -313,9 +323,12 @@ If the observer cannot initialize, every file observation requiring it is unavai
 
 Version 1 is the historical contract for releases before the v0.11.0 cutover. Consult the corresponding release's CLI specification for that version. Version 2 retains all other v1 report values and rules and incorporates the following Directory Copy extensions.
 
-### JSON Version 3
+### JSON Version 4
 
-Every report contains `format_version`, the integer `3`, including reports without task Known. Version 3 carries forward the fields and enum values of version 2 and extends the task Known origin enum.
+Every report contains `format_version`, the integer `4`, including reports with no active operation.
+Version 4 carries forward the fields and values of version 3 and adds `update_task` to the action kind enum in active-operation summaries.
+The Plan action kind enum retains its version 3 values.
+Version 3 extended the task Known origin enum of version 2 with adoption provenance.
 The remaining fields are specified below. Fields are required unless marked optional.
 Optional fields are omitted when inapplicable. Only a type explicitly permitting `null` accepts that value.
 In a field table, an empty cell means that the field is absent for that row or command.
@@ -451,7 +464,7 @@ Otherwise it contains exactly one object with `kind` equal to `desired_unavailab
 See [Report and Failure Boundaries](#report-and-failure-boundaries) for when this report is available.
 
 An active-operation object has string `operation_id` and `actions`, an array of action summaries in the recorded schedule order.
-Each summary has string `action_id`, string `resource_id`, string `kind` (the plan action kind enum except `noop`), and string `status` (`pending`, `running`, `succeeded`, `failed`, `skipped`, `uncertain`, or `resolved`).
+Each summary has string `action_id`, string `resource_id`, string `kind` (the Plan action kind enum without `noop`, plus `update_task`), and string `status` (`pending`, `running`, `succeeded`, `failed`, `skipped`, `uncertain`, or `resolved`).
 File action summaries also have a `target_path` (the recorded primary target path).
 A `skipped` action has `skip_reason`, an object with `kind` equal to `dependency` and string `blocking_action_id`, or `kind` equal to `global_abort` and string `initiating_action_id`.
 The array includes every recorded action, including all unfinished actions when observation failed.
@@ -521,7 +534,7 @@ The [output options](#format-selection) define the commands that accept JSON rep
 Every lifecycle command and every inspection command that reads a profile or state document uses the version-specific decoding rules in [Profiles](profiles.md#current-profile-schema) and [State and Recovery](state-and-recovery.md#current-state-schema).
 An unsupported profile or state schema version exits with the documented invalid-input category before target inspection, planning, recovery, state rewrite, or target mutation.
 
-Current schema-9 profiles accept valid `(directory, copy)` declarations under [Directory Copies](directory-copy.md). Mutating actions require the applicable platform and filesystem proof.
+Current schema-10 profiles accept valid `(directory, copy)` declarations under [Directory Copies](directory-copy.md). Mutating actions require the applicable platform and filesystem proof.
 
 Normal commands provide no old-schema reader, implicit conversion, compatibility alias, or schema-repair path. Only the explicit `migrate` command may read complete valid older documents for the conversion defined by [Migration](migration.md).
 An unsupported state file does not authorize observing or adopting a matching target, and its active operation is not recovered.

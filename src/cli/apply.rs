@@ -443,7 +443,14 @@ pub(super) fn run_tasks(
         return run_schema_eight_tasks(request, machine, options, input, out, err);
     }
 
-    let (locked, prepared) = match task_backend::begin_task_apply(request) {
+    let mut recovery_output = Ok(());
+    let preparation = task_backend::begin_task_apply(request, &mut |report| {
+        if recovery_output.is_ok() {
+            recovery_output = render_mixed_recovery(out, report).and_then(|()| out.flush());
+        }
+    });
+    recovery_output?;
+    let (locked, prepared) = match preparation {
         Ok(prepared) => prepared,
         Err(error) => return render_task_preparation_error(err, error),
     };
@@ -610,7 +617,14 @@ fn run_schema_eight_tasks(
     use crate::inspection::task::ObservationReporter;
     use std::cell::RefCell;
 
-    let prepared = match task_backend::begin_candidate_task_apply(request) {
+    let mut recovery_output = Ok(());
+    let preparation = task_backend::begin_candidate_task_apply(request, &mut |report| {
+        if recovery_output.is_ok() {
+            recovery_output = render_mixed_recovery(out, report).and_then(|()| out.flush());
+        }
+    });
+    recovery_output?;
+    let prepared = match preparation {
         Ok(prepared) => prepared,
         Err(error) => return render_task_preparation_error(err, error),
     };
@@ -825,7 +839,7 @@ fn render_mixed_outcome(
     }
 }
 
-fn render_task_process(
+pub(super) fn render_task_process(
     out: &mut impl Write,
     resource: &str,
     outcome: &crate::executor::task::TaskRunOutcome,

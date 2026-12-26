@@ -131,6 +131,24 @@ pub(crate) fn preflight(
     managed_data: Option<&BTreeMap<String, Value>>,
     capture: Option<&BTreeMap<String, TaskCaptureField>>,
 ) -> Result<PreparedTask, TaskPreflightError> {
+    prepare(execution, role, script_root, managed_data, capture, false)
+}
+
+/// Resolve an update runner for preview without materializing the pinned script bundle.
+pub(crate) fn preview_update(
+    execution: &TaskExecution,
+) -> Result<PreparedTask, TaskPreflightError> {
+    prepare(execution, TaskRole::Apply, None, None, None, true)
+}
+
+fn prepare(
+    execution: &TaskExecution,
+    role: TaskRole,
+    script_root: Option<&Path>,
+    managed_data: Option<&BTreeMap<String, Value>>,
+    capture: Option<&BTreeMap<String, TaskCaptureField>>,
+    preview_script: bool,
+) -> Result<PreparedTask, TaskPreflightError> {
     if role == TaskRole::Remove && capture.is_some() {
         return Err(TaskPreflightError::InvalidCaptureDeclaration);
     }
@@ -177,21 +195,24 @@ pub(crate) fn preflight(
             (&shell.executable, arguments)
         }
         TaskRun::Script(script) => {
-            let root = script_root.ok_or(TaskPreflightError::MissingScript)?;
-            let source = verify_pinned(root, &script.source)?;
-            for helper in &script.helpers {
-                verify_pinned(root, helper)?;
-            }
+            let script_argument = if preview_script {
+                OsString::from(format!("<update-bundle>/{}", script.source.path))
+            } else {
+                let root = script_root.ok_or(TaskPreflightError::MissingScript)?;
+                let source = verify_pinned(root, &script.source)?;
+                for helper in &script.helpers {
+                    verify_pinned(root, helper)?;
+                }
+                crate::filesystem::task_script_argument(source)
+                    .map_err(|_| TaskPreflightError::MissingScript)?
+            };
             let mut arguments = script
                 .interpreter
                 .arguments
                 .iter()
                 .map(OsString::from)
                 .collect::<Vec<_>>();
-            arguments.push(
-                crate::filesystem::task_script_argument(source)
-                    .map_err(|_| TaskPreflightError::MissingScript)?,
-            );
+            arguments.push(script_argument);
             arguments.extend(
                 script
                     .arguments
@@ -228,6 +249,17 @@ pub(crate) fn preflight(
 }
 
 impl PreparedTask {
+    pub(crate) fn command(&self) -> Result<String, serde_json::Error> {
+        let arguments = std::iter::once(self.executable.to_string_lossy())
+            .chain(
+                self.arguments
+                    .iter()
+                    .map(|argument| argument.to_string_lossy()),
+            )
+            .collect::<Vec<_>>();
+        serde_json::to_string(&arguments)
+    }
+
     /// Re-resolve external inputs immediately before the durable launch-attempt marker.
     pub(crate) fn recheck(
         &self,
@@ -258,8 +290,10 @@ impl PreparedTask {
             return self.recheck(execution, Some(script_root), managed_data, capture);
         };
         let mut expected = self.clone();
+        let source = verify_pinned(script_root, &script.source)?;
         expected.arguments[script.interpreter.arguments.len()] =
-            script_root.join(&script.source.path).into_os_string();
+            crate::filesystem::task_script_argument(source)
+                .map_err(|_| TaskPreflightError::MissingScript)?;
         expected.recheck(execution, Some(script_root), managed_data, capture)
     }
 }

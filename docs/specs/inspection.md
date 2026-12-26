@@ -104,6 +104,7 @@ Report adopted tasks with the `adoption` origin in text provenance and with `"or
 
 `status` reports one selected root profile's Desired state, all Known state, and the corresponding Actual observations.
 It reports any active operation from the validated state document, including every action whose status is `pending`, `running`, or `uncertain`.
+An active operation is shown in recorded schedule order, with update actions identified as `update_task` in text and JSON.
 Displaying an active operation does not recover or modify it.
 
 The command selects the configuration path before validating state. Selection uses the runtime configuration when required and can fail before a report is available.
@@ -112,7 +113,7 @@ After successful selection and state validation, a failure to load or resolve th
 
 When both Desired and Known state are available, `status` compares the union of their fully qualified resource IDs in lexicographic order.
 For every file Known resource it performs the effect-specific no-follow target and parent observation required by [File Links](file-link.md), [File Copies](file-copy.md), [Directory Links](directory-link.md), or [Directory Copies](directory-copy.md), using that record's ownership evidence.
-For a task Known record it uses approved old observe and its recorded environment configuration ID and reports the typed result; it does not infer external-effect ownership from `satisfied`. For a Desired task it uses approved new observe. An unapproved observe is `unobserved` and is not launched. Multiple unapproved observes are listed before a single permission choice, as specified in [Tasks](task.md#command-and-outcome-boundaries). `status` neither executes apply/remove nor recovers the active operation.
+For a task Known record it uses approved old observe and its recorded environment configuration ID and reports the typed result; it does not infer external-effect ownership from `satisfied`. For a Desired task it uses approved new observe. An unapproved observe is `unobserved` and is not launched. Multiple unapproved observes are listed before a single permission choice, as specified in [Tasks](task.md#command-and-outcome-boundaries). `status` never executes apply, remove, update, or recovery.
 For every Desired-only resource it performs the corresponding observation using the resolved desired effect.
 An observation is informational only and does not prove ownership for a Desired-only resource.
 

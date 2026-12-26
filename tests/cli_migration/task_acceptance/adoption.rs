@@ -86,7 +86,7 @@ fn permanent_and_saved_approval_are_separate_from_adoption_and_persistent_releas
     let known = fixture.run(&["resource", "list", "--known", "--format", "json"]);
     assert_eq!(known.status.code(), Some(0), "{}", text(&known));
     let report: Value = serde_json::from_slice(&known.stdout).unwrap();
-    assert_eq!(report["format_version"], 3);
+    assert_eq!(report["format_version"], 4);
     assert_eq!(report["resources"][0]["origin"], "adoption");
     assert!(report["resources"][0].get("resolution_id").is_none());
     assert_contains(

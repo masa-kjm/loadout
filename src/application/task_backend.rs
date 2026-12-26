@@ -302,7 +302,12 @@ fn recover_locked_mixed_operation(
         process_outcome_for_test: None,
         locked,
     };
-    let collect_effects = matches!(cleanup, super::directory_copy::RecoveryCleanup::Guarded(_));
+    let collect_effects = matches!(cleanup, super::directory_copy::RecoveryCleanup::Guarded(_))
+        || backend
+            .locked()
+            .document()
+            .operation()
+            .is_some_and(TaskOperationDocument::is_update);
     let before = if collect_effects {
         backend
             .locked()
@@ -788,9 +793,45 @@ pub(crate) enum TaskApplyPreparationError {
     Recovery(TaskRecoveryError),
 }
 
+/// A verified update is closed under the apply lock before any fresh observe request.
+fn finalize_verified_update(
+    request: &super::queries::DeclarationRequest,
+    locked: TaskLockedDocument,
+    report_recovery: &mut dyn FnMut(&MixedRecoveryReport),
+) -> Result<TaskLockedDocument, TaskApplyPreparationError> {
+    let Some(operation) = locked.document().operation() else {
+        return Ok(locked);
+    };
+    if !operation.task_actions().any(|action| {
+        action.kind == TaskActionKindRecord::Update
+            && action.status == TaskActionStatusRecord::Running
+            && action.verified_outcome.is_some()
+    }) {
+        return Ok(locked);
+    }
+    let id = operation.id().to_owned();
+    let (locked, unresolved) = recover_locked_mixed_operation(
+        locked,
+        request.context.state_directory().as_path(),
+        request.context.home_directory().as_path(),
+        ApprovalSet::new(&[]),
+        super::directory_copy::RecoveryCleanup::Legacy,
+        report_recovery,
+        &mut |_, _, _| {},
+        &mut |_| {},
+        &mut |_| {},
+    )
+    .map_err(TaskApplyPreparationError::Recovery)?;
+    if unresolved {
+        return Err(TaskApplyPreparationError::Unresolved(id));
+    }
+    Ok(locked)
+}
+
 /// Acquires the apply lock before enumerating or presenting any observation requests.
 pub(crate) fn begin_task_apply(
     request: &crate::application::queries::DeclarationRequest,
+    report_recovery: &mut dyn FnMut(&MixedRecoveryReport),
 ) -> Result<
     (
         TaskLockedDocument,
@@ -805,6 +846,7 @@ pub(crate) fn begin_task_apply(
         .map_err(|error| TaskApplyPreparationError::Query(queries::QueryError::TaskState(error)))?;
     let locked = TaskLockedDocument::open(state_directory.clone())
         .map_err(TaskApplyPreparationError::Lock)?;
+    let locked = finalize_verified_update(request, locked, report_recovery)?;
     let prepared = queries::prepare_task_apply(request, locked.document())
         .map_err(TaskApplyPreparationError::Query)?;
     Ok((locked, prepared))
@@ -887,8 +929,10 @@ pub(crate) struct PreparedCandidateTaskRecovery {
 
 pub(crate) fn begin_candidate_task_apply(
     request: &super::queries::DeclarationRequest,
+    report_recovery: &mut dyn FnMut(&MixedRecoveryReport),
 ) -> Result<PreparedCandidateTaskRecovery, TaskApplyPreparationError> {
     let locked = super::directory_copy::lock_candidate_apply(request, true)?;
+    let locked = finalize_verified_update(request, locked, report_recovery)?;
     prepare_candidate_mixed_recovery(request, locked, true)
         .map_err(TaskApplyPreparationError::Query)
 }
@@ -1825,7 +1869,7 @@ where
         ))
     }
 
-    fn from_lock(
+    pub(super) fn from_lock(
         state_directory: ResolvedPath,
         locked: TaskLockedDocument,
         operation_id: String,
@@ -1872,6 +1916,10 @@ where
     ) -> Self {
         self.source_proofs = proofs;
         self
+    }
+
+    pub(super) fn take_process_output(&mut self) -> Option<crate::executor::task::TaskRunOutcome> {
+        self.last_process_output.take()
     }
 
     pub(crate) fn locked(&self) -> &TaskLockedDocument {
@@ -2085,7 +2133,16 @@ where
                     "task action changed before progress update",
                 ));
             }
-            change(recorded, &manifest)
+            change(recorded, &manifest)?;
+            if recorded.kind == TaskActionKindRecord::Update
+                && matches!(
+                    recorded.status,
+                    TaskActionStatusRecord::Failed | TaskActionStatusRecord::Uncertain
+                )
+            {
+                operation.skip_pending_after_action(&id)?;
+            }
+            Ok(())
         })
     }
 
@@ -2126,17 +2183,19 @@ where
         let actual = proofs
             .iter()
             .map(|proof| {
-                (
-                    match proof.role {
-                        TaskSourceRole::Observe => TaskArtifactRoleRecord::Observe,
-                        TaskSourceRole::Apply => TaskArtifactRoleRecord::Apply,
-                        TaskSourceRole::Remove => TaskArtifactRoleRecord::Remove,
-                    },
-                    proof.file.path.as_str(),
-                    proof.file.hash.as_str(),
-                )
+                let role = match proof.role {
+                    TaskSourceRole::Observe => TaskArtifactRoleRecord::Observe,
+                    TaskSourceRole::Apply => TaskArtifactRoleRecord::Apply,
+                    TaskSourceRole::Remove => TaskArtifactRoleRecord::Remove,
+                    TaskSourceRole::Update => {
+                        return Err(TaskDocumentError::Invalid(
+                            "ordinary task run contains an update source proof",
+                        ));
+                    }
+                };
+                Ok((role, proof.file.path.as_str(), proof.file.hash.as_str()))
             })
-            .collect::<BTreeSet<_>>();
+            .collect::<Result<BTreeSet<_>, _>>()?;
         if required != actual || actual.len() != proofs.len() {
             return Err(TaskDocumentError::Invalid(
                 "task source proofs do not match artifact",
@@ -2368,6 +2427,9 @@ where
     }
 
     fn abort_after(&mut self, action: &TaskActionRecord) -> Result<(), Self::Error> {
+        if action.kind == TaskActionKindRecord::Update {
+            return Ok(());
+        }
         self.locked.transition(|document| {
             document
                 .operation_mut()
@@ -2448,7 +2510,7 @@ mod tests {
         )
         .unwrap();
             let profile = format!(
-                "schema_version: 9\nid: base\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: files, path: source }}, target: ~/.item }}\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', 'test -f marker'] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', '{}'] }} }}\n        working_directory: {}\n      persistent: true\n",
+                "schema_version: 10\nid: base\nresources:\n  item:\n    type: file\n    properties: {{ kind: file, operation: link, source: {{ store: files, path: source }}, target: ~/.item }}\n  job:\n    type: task\n    depends_on: [item]\n    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', 'test -f marker'] }} }}\n        working_directory: {}\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: ['-c', '{}'] }} }}\n        working_directory: {}\n      persistent: true\n",
                 root.display(),
                 apply_command,
                 root.display()
@@ -2690,6 +2752,8 @@ mod tests {
                 removal: TaskRemovalModeRecord::Persistent,
             }),
             artifact,
+            update_artifact: None,
+            update_prerequisites: None,
             execution: Some(apply_record),
             capture: None,
             precondition: TaskConditionRecord::TaskObservation {
@@ -3420,7 +3484,7 @@ mod tests {
             graph,
         );
         let wire = serde_json::json!({
-            "schema_version": 9, "resources": known, "active_operation": operation,
+            "schema_version": 10, "resources": known, "active_operation": operation,
             "manual_resolutions": [],
             "applied_lifecycle_topology": {
                 "current": [{"id": "stage/base/group", "members": ["base/a", "base/b", "base/c"], "origin": "stage", "after": []}],
@@ -4594,6 +4658,8 @@ mod tests {
             old_effect: Some(old.effect.clone()),
             final_effect: None,
             artifact: old.effect.artifact.clone(),
+            update_artifact: None,
+            update_prerequisites: None,
             execution: None,
             capture: None,
             precondition: TaskConditionRecord::TaskObservation {
@@ -4661,6 +4727,8 @@ mod tests {
             old_effect: Some(old.effect.clone()),
             final_effect: None,
             artifact: old.effect.artifact.clone(),
+            update_artifact: None,
+            update_prerequisites: None,
             execution: None,
             capture: None,
             precondition: TaskConditionRecord::TaskObservation {
@@ -5081,7 +5149,7 @@ mod tests {
         fs::write(&config,
             "schema_version: 2\ndefault_profile: base\nprofile_discovery: { paths: [profiles] }\nstores: { main: { type: local, properties: { path: missing-store } } }\n").unwrap();
         fs::write(profiles.join("base.yaml"), r#"
-schema_version: 9
+schema_version: 10
 id: base
 resources:
   copy:
@@ -5292,7 +5360,7 @@ stores: { main: { type: local, properties: { path: store } } }
         )
         .unwrap();
         fs::write(root.join("profiles/base.yaml"), r#"
-schema_version: 9
+schema_version: 10
 id: base
 resources:
   current:
@@ -5337,7 +5405,7 @@ resources:
         fs::write(
             root.join("profiles/base.yaml"),
             r#"
-schema_version: 9
+schema_version: 10
 id: base
 resources:
   tree:
@@ -5404,7 +5472,7 @@ resources:
         fs::create_dir(root.join("store/tree")).unwrap();
         fs::write(root.join("store/tree/item"), b"source bytes").unwrap();
         for (confirmed, change_noop_source) in [(false, false), (true, false), (true, true)] {
-            let prepared = begin_candidate_task_apply(&request).unwrap();
+            let prepared = begin_candidate_task_apply(&request, &mut |_| {}).unwrap();
             let mut approvals = ApprovalSet::new(&[]);
             let required = prepared
                 .required
@@ -5578,7 +5646,7 @@ resources:
         drop(locked);
 
         let mut approvals = ApprovalSet::new(&[]);
-        let prepared = begin_candidate_task_apply(&request).unwrap();
+        let prepared = begin_candidate_task_apply(&request, &mut |_| {}).unwrap();
         let required = prepared
             .required
             .iter()
@@ -5631,7 +5699,7 @@ resources:
         assert!(issues[0].contains("base/tree"));
 
         fs::rename(root.join("home/tree"), root.join("preserved-tree")).unwrap();
-        let prepared = begin_candidate_task_apply(&request).unwrap();
+        let prepared = begin_candidate_task_apply(&request, &mut |_| {}).unwrap();
         let locked = recover_candidate_mixed_operation(
             &request,
             prepared,
@@ -5806,7 +5874,7 @@ resources:
         drop(locked);
 
         let mut approvals = ApprovalSet::new(&[]);
-        let prepared = begin_candidate_task_apply(&request).unwrap();
+        let prepared = begin_candidate_task_apply(&request, &mut |_| {}).unwrap();
         let required = prepared
             .required
             .iter()
@@ -5816,7 +5884,7 @@ resources:
         use crate::inspection::path_claims::ClaimIssueKind;
         drop(prepared);
         for unavailable_context in [true, false] {
-            let mut prepared = begin_candidate_task_apply(&request).unwrap();
+            let mut prepared = begin_candidate_task_apply(&request, &mut |_| {}).unwrap();
             if unavailable_context {
                 assert!(prepared.claims.take().is_some());
             }
@@ -5887,7 +5955,7 @@ resources:
                 .replace("target: ~/tree", "target: ~/other-tree");
             fs::write(&profile, text).unwrap();
         }
-        let mut next = begin_candidate_task_apply(&request).unwrap();
+        let mut next = begin_candidate_task_apply(&request, &mut |_| {}).unwrap();
         if from_known {
             assert!(next.claims.take().is_some());
         }
@@ -5979,14 +6047,14 @@ resources:
         let root_profile = profiles.join("base.yaml");
         let profile = |value| {
             format!(
-                "schema_version: 9\nid: base\nincludes: [{{ id: tool, with: {{ value: {value} }} }}]\nresources: {{}}\n"
+                "schema_version: 10\nid: base\nincludes: [{{ id: tool, with: {{ value: {value} }} }}]\nresources: {{}}\n"
             )
         };
         fs::write(&root_profile, profile("valid")).unwrap();
         fs::write(
             profiles.join("tool.yaml"),
             "\
-schema_version: 9
+schema_version: 10
 id: tool
 parameters: { value: string }
 resources:
@@ -6019,7 +6087,7 @@ resources:
             .unwrap(),
             root: None,
         };
-        let (locked, prepared) = begin_task_apply(&request).unwrap();
+        let (locked, prepared) = begin_task_apply(&request, &mut |_| {}).unwrap();
         let mut approvals = ApprovalSet::new(&[]);
         let required = prepared
             .required

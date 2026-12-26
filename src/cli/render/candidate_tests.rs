@@ -87,7 +87,7 @@ fn document(render: impl FnOnce(&mut Vec<u8>)) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 
 fn assert_same_report(current: Value, candidate: Value) {
     assert_eq!(current["format_version"], FORMAT_VERSION);
@@ -95,7 +95,7 @@ fn assert_same_report(current: Value, candidate: Value) {
 }
 
 #[test]
-fn version_three_preserves_report_fields_without_directory_copies() {
+fn version_four_preserves_report_fields_without_directory_copies() {
     let profiles = ProfileListReport { profiles: vec![] };
     let config = ConfigurationReport {
         configuration_path: path("config.yaml"),
@@ -449,6 +449,69 @@ fn candidate_plan_and_active_operation_share_directory_copy_action_names() {
 }
 
 #[test]
+fn update_status_and_diff_report_recorded_action_order_and_status() {
+    let record = |id: &str, status: &str| {
+        serde_json::from_value(json!({
+            "kind": "update_task",
+            "resource_id": id,
+            "environment_config": "fixture-config",
+            "definition_hash": "fixture-definition",
+            "artifact": {"hash": "fixture-artifact", "path": "fixture"},
+            "precondition": {"kind": "task_observation", "source": "old", "result": "satisfied"},
+            "postcondition": {"kind": "task_observation", "source": "old", "result": "satisfied"},
+            "launch_attempted": status == "uncertain",
+            "verified_outcome": null,
+            "status": status,
+        }))
+        .unwrap()
+    };
+    let operation = TaskOperationDocument::new(
+        "refresh".into(),
+        "fixture-desired".into(),
+        BTreeMap::from([
+            ("base/a".into(), record("base/a", "pending")),
+            ("base/z".into(), record("base/z", "uncertain")),
+        ]),
+        PlannedActionGraph {
+            schedule: vec!["base/z".into(), "base/a".into()],
+            ..Default::default()
+        },
+    );
+    let report = CandidateInspectionReport {
+        existing: TaskInspectionReport {
+            active_operation: Some(operation),
+            ..empty_inspection()
+        },
+        directory_copies: vec![],
+    };
+    for diff in [false, true] {
+        let json = document(|out| {
+            candidate_inspection(out, &report, diff, json_output(), &[]).unwrap();
+        });
+        assert_eq!(json["format_version"], FORMAT_VERSION);
+        assert_eq!(
+            json["active_operation"],
+            json!({
+                "operation_id": "refresh",
+                "actions": [
+                    {"action_id": "base/z", "resource_id": "base/z", "kind": "update_task", "status": "uncertain"},
+                    {"action_id": "base/a", "resource_id": "base/a", "kind": "update_task", "status": "pending"}
+                ]
+            })
+        );
+        let mut output = Vec::new();
+        candidate_inspection(&mut output, &report, diff, InspectionOutput::default(), &[]).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.contains(
+                "  base/z: update_task base/z: uncertain\n  base/a: update_task base/a: pending\n"
+            ),
+            "{output}"
+        );
+    }
+}
+
+#[test]
 fn candidate_plan_reports_the_path_of_an_unsafe_tree_entry() {
     let tree = desired_tree();
     let failed_path = tree.definition.target_path.as_path().join("unsafe");
@@ -649,7 +712,7 @@ stores: { main: { type: local, properties: { path: store } } }
 ",
     )
     .unwrap();
-    fs::write(root.join("profiles/base.yaml"), "schema_version: 9
+    fs::write(root.join("profiles/base.yaml"), "schema_version: 10
 id: base
 resources:
   tree:
@@ -683,19 +746,19 @@ resources:
         )
         .unwrap()),
         json!({
-            "format_version": 3, "view": "declarations", "profiles": [{"profile_id": "base"}],
+            "format_version": 4, "view": "declarations", "profiles": [{"profile_id": "base"}],
         })
     );
     let config = directory_copy::configuration_report(context).unwrap();
     let config = document(|out| {
         config_list_with_version(out, &config, OutputFormat::Json, JsonVersion::CURRENT).unwrap();
     });
-    assert_eq!(config["format_version"], 3);
+    assert_eq!(config["format_version"], 4);
     assert_eq!(config["stores"][0]["store_id"], "main");
     let desired = directory_copy::desired_resources(&request).unwrap();
     let desired =
         document(|out| candidate_desired_resources(out, &desired, OutputFormat::Json).unwrap());
-    assert_eq!(desired["format_version"], 3);
+    assert_eq!(desired["format_version"], 4);
     assert_eq!(desired["resources"][0]["kind"], "directory_copy");
     let planned = directory_copy::plan(&request, &approvals, &mut observe).unwrap();
     let planned = document(|out| {
@@ -704,7 +767,7 @@ resources:
             0
         )
     });
-    assert_eq!(planned["format_version"], 3);
+    assert_eq!(planned["format_version"], 4);
     assert_eq!(planned["actions"][0]["kind"], "create_directory_copy");
     assert!(!root.join("state").exists());
     assert!(!root.join("home/target").exists());
@@ -719,7 +782,7 @@ resources:
     .unwrap();
     let known = directory_copy::known_resources(context.state_directory()).unwrap();
     let known = document(|out| candidate_known_resources(out, &known, OutputFormat::Json).unwrap());
-    assert_eq!(known["format_version"], 3);
+    assert_eq!(known["format_version"], 4);
     assert_eq!(
         known["resources"][0]["content_fingerprint"],
         desired["resources"][0]["content_fingerprint"]
@@ -735,7 +798,7 @@ resources:
             0
         )
     });
-    assert_eq!(status["format_version"], 3);
+    assert_eq!(status["format_version"], 4);
     assert_eq!(status["resources"][0]["relationship"], "definitions_match");
     assert_eq!(
         status["resources"][0]["source_changes"],
@@ -769,7 +832,7 @@ resources:
             0
         )
     });
-    assert_eq!(diff["format_version"], 3);
+    assert_eq!(diff["format_version"], 4);
     assert_eq!(
         diff["resources"][0]["target_changes"],
         status["resources"][0]["target_changes"]
@@ -801,7 +864,7 @@ fn known_reports_show_adoption_without_a_resolution_id() {
     assert_eq!(
         document(|out| known_resources(out, &report, OutputFormat::Json).unwrap()),
         json!({
-            "format_version": 3,
+            "format_version": 4,
             "view": "known",
             "resources": [{
                 "resource_id": "base/job",

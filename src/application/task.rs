@@ -18,7 +18,7 @@ use crate::{
     executor::task::{self, PreparedTask, RecheckedTask, TaskRole, TaskRunOutcome},
     inspection::task_approval::ApprovalSet,
     state::{
-        task_artifact::verify_task_artifact,
+        task_artifact::{verify_task_artifact, verify_task_update_artifact},
         task_record::{
             TaskActionKindRecord, TaskActionRecord, TaskActionStatusRecord, TaskArgumentRecord,
             TaskArtifactManifestRecord, TaskCaptureRecord, TaskCaptureSourceRecord,
@@ -160,6 +160,21 @@ pub(crate) fn execute_recorded_action<B: TaskActionBackend>(
     prepared: PreparedAction,
     backend: &mut B,
 ) -> Result<TaskActionResult, TaskCoordinatorError<B::Error>> {
+    execute_recorded_action_checked(state_directory, recorded, prepared, backend, |_| Ok(()))
+}
+
+pub(super) enum TaskPrelaunchCheck {
+    Prerequisites,
+    Inputs,
+}
+
+pub(super) fn execute_recorded_action_checked<B: TaskActionBackend>(
+    state_directory: &Path,
+    recorded: &TaskActionRecord,
+    prepared: PreparedAction,
+    backend: &mut B,
+    mut check: impl FnMut(TaskPrelaunchCheck) -> Result<(), B::Error>,
+) -> Result<TaskActionResult, TaskCoordinatorError<B::Error>> {
     if recorded != &prepared.record {
         return Err(TaskCoordinatorError::InvalidAction(
             "recorded task differs from the preflight action".into(),
@@ -172,6 +187,9 @@ pub(crate) fn execute_recorded_action<B: TaskActionBackend>(
     action
         .mark_running()
         .map_err(|error| TaskCoordinatorError::InvalidAction(format!("{error:?}")))?;
+    if check(TaskPrelaunchCheck::Prerequisites).is_err() {
+        return fail_before_launch(&mut action, backend);
+    }
     let artifact_root = match validate_action_artifact::<B::Error>(state_directory, &action) {
         Ok((manifest, root)) if manifest == prepared.manifest => root,
         _ => return fail_before_launch(&mut action, backend),
@@ -204,11 +222,13 @@ pub(crate) fn execute_recorded_action<B: TaskActionBackend>(
         .old_effect
         .as_ref()
         .map(|effect| &effect.managed_data);
-    let role = role(action.kind);
-    let root = artifact_root.join("files").join(role_name(role));
-    if backend.recheck_inputs(&action).is_err() {
+    if check(TaskPrelaunchCheck::Inputs).is_err() || backend.recheck_inputs(&action).is_err() {
         return fail_before_launch(&mut action, backend);
     }
+    let root = match execution_root::<B::Error>(state_directory, &action, &artifact_root) {
+        Ok(root) => root,
+        Err(_) => return fail_before_launch(&mut action, backend),
+    };
     let rechecked = match runner.recheck_published_artifact(
         &execution,
         &root,
@@ -240,7 +260,9 @@ pub(crate) fn execute_recorded_action<B: TaskActionBackend>(
     let outcome = TaskVerifiedOutcome {
         exit_code: 0,
         post_observation: match action.kind {
-            TaskActionKindRecord::Run => TaskPostObservation::Satisfied,
+            TaskActionKindRecord::Run | TaskActionKindRecord::Update => {
+                TaskPostObservation::Satisfied
+            }
             TaskActionKindRecord::Remove => TaskPostObservation::Unsatisfied,
             TaskActionKindRecord::Release => unreachable!("release has no process"),
         },
@@ -350,7 +372,7 @@ fn prepare_action<E>(
                     TaskCoordinatorError::InvalidAction("missing execution".into())
                 })?);
             let role = role(action.kind);
-            let root = artifact_root.join("files").join(role_name(role));
+            let root = execution_root::<E>(state_directory, action, &artifact_root)?;
             let capture = action.capture.as_ref().map(domain_capture);
             Some(
                 task::preflight(
@@ -389,9 +411,29 @@ fn validate_action_artifact<E>(
     Ok((manifest, artifact.root().to_owned()))
 }
 
+fn execution_root<E>(
+    state_directory: &Path,
+    action: &TaskActionRecord,
+    ordinary_artifact: &Path,
+) -> Result<PathBuf, TaskCoordinatorError<E>> {
+    if action.kind != TaskActionKindRecord::Update {
+        return Ok(ordinary_artifact
+            .join("files")
+            .join(role_name(role(action.kind))));
+    }
+    let id = FullyQualifiedResourceId::parse(&action.resource_id)
+        .map_err(|error| TaskCoordinatorError::InvalidAction(error.to_string()))?;
+    let reference = action.update_artifact.as_ref().ok_or_else(|| {
+        TaskCoordinatorError::InvalidAction("update action has no execution bundle".into())
+    })?;
+    let artifact = verify_task_update_artifact(state_directory, &id, reference)
+        .map_err(|error| TaskCoordinatorError::Artifact(error.to_string()))?;
+    Ok(artifact.root().join("files").join("update"))
+}
+
 fn role(kind: TaskActionKindRecord) -> TaskRole {
     match kind {
-        TaskActionKindRecord::Run => TaskRole::Apply,
+        TaskActionKindRecord::Run | TaskActionKindRecord::Update => TaskRole::Apply,
         TaskActionKindRecord::Remove => TaskRole::Remove,
         TaskActionKindRecord::Release => unreachable!("release has no process"),
     }
@@ -411,10 +453,14 @@ pub(crate) fn recorded_observe_approval(
     source: TaskObservationSourceRecord,
 ) -> Result<TaskObserveApproval, TaskObserveError> {
     let (environment_config, observe_hash) = match source {
-        TaskObservationSourceRecord::Old => action
-            .old_effect
-            .as_ref()
-            .map(|effect| (&effect.environment_config, &effect.observe_hash)),
+        TaskObservationSourceRecord::Old => action.old_effect.as_ref().map(|effect| {
+            let config = if action.kind == TaskActionKindRecord::Update {
+                &action.environment_config
+            } else {
+                &effect.environment_config
+            };
+            (config, &effect.observe_hash)
+        }),
         TaskObservationSourceRecord::Desired => action
             .final_effect
             .as_ref()
@@ -734,6 +780,8 @@ mod tests {
                 old_effect: (kind == TaskActionKindRecord::Release).then_some(old_effect),
                 final_effect: (kind == TaskActionKindRecord::Run).then_some(effect),
                 artifact,
+                update_artifact: None,
+                update_prerequisites: None,
                 execution: (kind == TaskActionKindRecord::Run)
                     .then_some(manifest.apply.execution.clone()),
                 capture: None,

@@ -11,7 +11,7 @@ Initial scope excludes reverse sync, merge, incremental updates, descendant owne
 Schema 8 adds `(directory, copy)` to the closed set of file property pairs. All fields below are required and unknown fields are errors. Profile composition, parameter substitution, fully qualified identity, and ordering declarations follow [Profiles](profiles.md). Store binding and path syntax follow [Configuration](configuration.md) and the shared [file path contract](file-link.md#source-resolution).
 
 ```yaml
-schema_version: 9
+schema_version: 10
 id: workstation
 resources:
   editor-config:

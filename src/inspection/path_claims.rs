@@ -1,9 +1,11 @@
 //! Checks fixed path claims without reading file contents or walking a Target subtree.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::domain::ids::FullyQualifiedResourceId;
 use crate::domain::path_claims::{ClaimContext, FileClaim, ProtectedClaim};
 use crate::domain::paths::{ResolvedPath, is_native_tree_component};
 use crate::filesystem::EntryIdentity;
@@ -59,15 +61,41 @@ impl ClaimContext {
 
     /// Reopens the fixed claim set at the boundary that consumes this proof.
     pub(crate) fn verify_disjoint(&self, file: &FileClaim) -> Result<(), ClaimIssue> {
-        self.verify_claim(file, false)
+        self.verify_claim(
+            file,
+            self.relevant_files(file),
+            file.kind.tree() || file.kind.temporary(),
+        )
     }
 
     /// An unmanaged effect needs proof against every file and protected claim.
     pub(crate) fn verify_adoption_claim(&self, file: &FileClaim) -> Result<(), ClaimIssue> {
-        self.verify_claim(file, true)
+        self.verify_claim(file, self.files.iter().filter(|other| *other != file), true)
     }
 
-    fn verify_claim(&self, file: &FileClaim, adoption: bool) -> Result<(), ClaimIssue> {
+    /// File prerequisites need exact no-follow evidence and keep all other Target claims lexical.
+    pub(crate) fn verify_update_prerequisite_claim(
+        &self,
+        file: &FileClaim,
+        required: &BTreeSet<FullyQualifiedResourceId>,
+    ) -> Result<(), ClaimIssue> {
+        let competitors = || self.files.iter().filter(|other| *other != file);
+        if let Some(other) = competitors().find(|other| file.overlaps(other)) {
+            return Err(issue(file, other.path.as_path(), ClaimIssueKind::Overlap));
+        }
+        self.verify_claim(
+            file,
+            competitors().filter(|other| required.contains(&other.resource_id)),
+            true,
+        )
+    }
+
+    fn verify_claim<'a>(
+        &'a self,
+        file: &'a FileClaim,
+        competitors: impl Iterator<Item = &'a FileClaim>,
+        check_protected: bool,
+    ) -> Result<(), ClaimIssue> {
         if !self.files.contains(file) {
             return Err(issue(
                 file,
@@ -78,19 +106,8 @@ impl ClaimContext {
         if let Some(conflict) = self.lexical_issues_for(file).next() {
             return Err(conflict);
         }
-        let mut files = self
-            .files
-            .iter()
-            .filter(|other| {
-                *other != file
-                    && (adoption
-                        || file.kind.tree()
-                        || other.kind.tree()
-                        || file.kind.temporary()
-                        || other.kind.temporary())
-            })
-            .peekable();
-        if !adoption && !file.kind.tree() && !file.kind.temporary() && files.peek().is_none() {
+        let mut files = competitors.peekable();
+        if !check_protected && files.peek().is_none() {
             return Ok(());
         }
         let path = file.path.as_path();
@@ -107,7 +124,7 @@ impl ClaimContext {
             file_traces.push((other_path, second));
         }
         let mut protected_traces = Vec::new();
-        if adoption || file.kind.tree() || file.kind.temporary() {
+        if check_protected {
             for other in &self.protected {
                 let pair = self
                     .trace_protected_pair(path, other)

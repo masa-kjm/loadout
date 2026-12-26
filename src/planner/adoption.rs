@@ -221,7 +221,7 @@ pub(crate) fn prepare(
     })
 }
 
-fn desired_effect(
+pub(super) fn desired_effect(
     id: &FullyQualifiedResourceId,
     current: &BTreeMap<&FullyQualifiedResourceId, &ResolvedResource>,
     current_trees: &BTreeMap<&FullyQualifiedResourceId, &ResolvedDirectoryCopy>,
@@ -353,7 +353,7 @@ fn prerequisites(
     required
 }
 
-fn verify(
+pub(super) fn verify(
     effect: &AdoptionEffect,
     source: TaskObservationSource,
     actual: &AdoptionObservations<'_>,

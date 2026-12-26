@@ -16,6 +16,7 @@ use crate::schema_generation::CURRENT_MANAGED_GENERATION;
 
 use super::{
     schema_3_to_4, schema_4_to_5, schema_5_to_6, schema_6_to_7, schema_7_to_8, schema_8_to_9,
+    schema_9_to_10,
 };
 
 mod profiles;
@@ -32,7 +33,7 @@ struct Route {
     state: StateRoute,
 }
 
-fn routes() -> [Route; 6] {
+fn routes() -> [Route; 7] {
     [
         Route {
             from: 3,
@@ -73,6 +74,12 @@ fn routes() -> [Route; 6] {
             to: 9,
             profile: schema_8_to_9::convert_profile,
             state: schema_8_to_9::convert_state,
+        },
+        Route {
+            from: 9,
+            to: 10,
+            profile: schema_9_to_10::convert_profile,
+            state: schema_9_to_10::convert_state,
         },
     ]
 }
@@ -675,7 +682,7 @@ mod tests {
                 ),
                 5 => "{\"schema_version\":5,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
                 6 => "{\"schema_version\":6,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
-                7..=9 => format!(
+                7..=10 => format!(
                     "{{\"schema_version\":{generation},\"resources\":{{}},\"applied_lifecycle_topology\":{{\"current\":[],\"historical\":[]}},\"active_operation\":null,\"manual_resolutions\":[]}}"
                 ),
                 _ => panic!("unsupported fixture generation"),
@@ -691,48 +698,46 @@ mod tests {
     }
 
     #[test]
-    fn schema_eight_composes_every_adjacent_route() {
-        for generation in 3..=7 {
+    fn current_schema_composes_every_adjacent_route() {
+        for generation in 3..CURRENT_MANAGED_GENERATION {
             let fixture = Fixture::new();
             fixture.state(generation);
             fixture.profile("base", generation);
-            let mut plan = MigrationPlan::build(&fixture.context, 8).unwrap();
-            let expected: Vec<_> = (generation..8)
+            let target = CURRENT_MANAGED_GENERATION;
+            let mut plan = MigrationPlan::build(&fixture.context, target).unwrap();
+            let expected: Vec<_> = (generation..target)
                 .map(|version| (version, version + 1))
                 .collect();
             assert_eq!(plan.state.as_ref().unwrap().route, expected);
             assert_eq!(plan.profiles[0].route, expected);
-            assert_eq!(
-                plan.presentation().normal_commands_available,
-                crate::schema_generation::CURRENT_MANAGED_GENERATION == 8
-            );
+            assert!(plan.presentation().normal_commands_available);
             plan.execute_confirmed(&fixture.context).unwrap();
             assert_eq!(
                 state::state_version(&fs::read(fixture.root.join("state/state.json")).unwrap())
                     .unwrap(),
-                8
+                target
             );
             assert_eq!(
                 profiles::profile_version(
                     &fs::read_to_string(fixture.root.join("profiles/base.yaml")).unwrap()
                 )
                 .unwrap(),
-                8
+                target
             );
             assert!(
-                MigrationPlan::build(&fixture.context, 8)
+                MigrationPlan::build(&fixture.context, target)
                     .unwrap()
                     .profiles
                     .iter()
                     .all(|profile| !profile.needs_publication())
             );
-            assert!(MigrationPlan::build(&fixture.context, 7).is_err());
+            assert!(MigrationPlan::build(&fixture.context, target - 1).is_err());
         }
     }
 
     #[test]
     fn versioned_migration_publishes_state_first_and_can_resume_old_profiles() {
-        for target in [8, 9] {
+        for target in [8, 9, 10] {
             let source = target - 1;
             let fixture = Fixture::new();
             fixture.state(source);

@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 
 #[path = "task_parameters.rs"]
 mod task_parameters;
+#[path = "task_update.rs"]
+mod task_update;
 
 const CONFIG: &str = "../portable/config.yaml";
 const STATE: &str = "state/loadout/state.json";
@@ -109,6 +111,91 @@ fn empty_task_topology_delta() -> Value {
         "advance_current_barriers": [], "advance_historical_barriers": [],
         "replace_current_barriers": [], "replace_historical_barriers": []
     })
+}
+
+#[test]
+fn ordinary_apply_keeps_known_and_saved_approval_after_update_declaration_edits() {
+    let fixture = Fixture::new();
+    fixture.state(CURRENT_MANAGED_GENERATION);
+    fs::create_dir(fixture.root.join("portable/store")).unwrap();
+    let config = fixture.root.join("portable/config.yaml");
+    let config_text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        config,
+        config_text.replace(
+            "stores: {}",
+            "stores: {updates: {type: local, properties: {path: store}}}",
+        ),
+    )
+    .unwrap();
+    let job = task(
+        &fixture,
+        ("test -f effect", &["exists", "effect"]),
+        ("printf applied >> effect", &["append", "effect", "applied"]),
+    );
+    profile(&fixture, json!({"job": job}));
+    run(&fixture, "apply", &["--yes", "--allow-observe"], 0);
+    let state = fs::read(fixture.root.join(STATE)).unwrap();
+    let document: Value = serde_json::from_slice(&state).unwrap();
+    assert!(document["active_operation"].is_null());
+    let effect = &document["resources"]["base/job"]["effect"];
+    let runtime = fixture.root.join("runtime-config/loadout/loadout.yaml");
+    fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    fs::write(
+        runtime,
+        serde_yaml::to_string(&json!({
+            "schema_version": 2,
+            "task_observe_approvals": [{
+                "environment_config": effect["environment_config"],
+                "resource_id": "base/job",
+                "observe_hash": effect["observe_hash"],
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let launch_marker = (
+        "printf updated > update-launched",
+        &["write", "update-launched", "updated"][..],
+    );
+    let probe = task(&fixture, launch_marker, launch_marker);
+    let runnable = probe["properties"]["apply"].clone();
+    let unavailable = json!({
+        "run": {"script": {
+            "source": {"store": "updates", "path": "missing.sh"},
+            "helpers": [{"store": "updates", "path": "missing-helper.sh"}],
+            "interpreter": {"executable": "missing-interpreter", "arguments": []},
+            "arguments": []
+        }},
+        "working_directory": fixture.root.join("missing-workdir"),
+        "inherit_env": ["LOADOUT_TEST_MISSING_UPDATE_ENV"]
+    });
+    for (edit, update) in [
+        ("add", Some(runnable)),
+        ("edit", Some(unavailable)),
+        ("remove", None),
+    ] {
+        let mut edited = job.clone();
+        if let Some(update) = update {
+            edited["properties"]["update"] = update;
+        }
+        profile(&fixture, json!({"job": edited}));
+        let before = fixture.snapshot();
+        let report = run(&fixture, "apply", &["--yes"], 0);
+        assert_contains(&report, &["No changes. Already satisfied: 1"]);
+        assert!(!report.contains("Allow observations?"), "{edit}: {report}");
+        assert_eq!(fixture.snapshot(), before, "{edit}");
+        assert_eq!(fs::read(fixture.root.join(STATE)).unwrap(), state, "{edit}");
+        assert!(
+            !fixture.root.join("home/update-launched").exists(),
+            "{edit}"
+        );
+    }
+    assert_eq!(
+        fs::read(fixture.root.join("home/effect")).unwrap(),
+        b"applied"
+    );
 }
 
 #[test]

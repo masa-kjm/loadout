@@ -328,11 +328,12 @@ fn parse_profile(version: u32, source: &str) -> Result<ProfileDeclaration, PlanE
         }
         7 => ProfileDeclaration::parse_schema_seven(source),
         8 => ProfileDeclaration::parse_generation(source, ProfileGeneration::SchemaEight),
-        9 => ProfileDeclaration::parse(source),
+        9 => ProfileDeclaration::parse_schema_nine(source),
+        10 => ProfileDeclaration::parse_schema_ten(source),
         _ => {
             return Err(PlanError::UnsupportedGeneration {
                 from: version,
-                target: 9,
+                target: super::CURRENT_MANAGED_GENERATION,
             });
         }
     }
@@ -360,7 +361,7 @@ pub(super) fn profile_facts(
         4 => schema_4_to_5::profile_facts_continuous(source)
             .map_err(|error| PlanError::Invalid(error.to_string())),
         5 => schema_5_to_6::profile::profile_facts(source).map_err(PlanError::Invalid),
-        6..=9 => {
+        6..=10 => {
             let profile = parse_profile(version, source)?;
             let id = ProfileId::parse(profile.id().to_owned())
                 .map_err(|error| PlanError::Invalid(error.to_string()))?;
@@ -430,7 +431,7 @@ pub(super) fn profile_facts(
         }
         _ => Err(PlanError::UnsupportedGeneration {
             from: version,
-            target: 9,
+            target: super::CURRENT_MANAGED_GENERATION,
         }),
     }
 }
@@ -456,12 +457,8 @@ pub(super) fn prove_older_compatibility(
 ) -> Result<(), PlanError> {
     let mut lowered = source.to_owned();
     for generation in (older + 1..=from).rev() {
-        lowered = schema_4_to_5::replace_root_schema_version(
-            &lowered,
-            char::from_digit(generation, 10).expect("supported generation"),
-            char::from_digit(generation - 1, 10).expect("supported generation"),
-        )
-        .map_err(|error| PlanError::Invalid(error.to_string()))?;
+        lowered = schema_4_to_5::replace_root_schema_version(&lowered, generation, generation - 1)
+            .map_err(|error| PlanError::Invalid(error.to_string()))?;
         profile_facts(generation - 1, &lowered)?;
     }
     let registry = routes();

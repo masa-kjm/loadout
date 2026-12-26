@@ -46,6 +46,7 @@ fn write_report(
                 JsonVersion::V1 => 1,
                 JsonVersion::V2 => 2,
                 JsonVersion::V3 => 3,
+                JsonVersion::V4 => 4,
             },
             body,
         },

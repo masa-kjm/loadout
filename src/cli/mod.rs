@@ -7,6 +7,7 @@ mod render;
 mod resolve;
 #[allow(dead_code)]
 mod task_observe;
+mod update;
 use crate::application::queries::{
     self, DeclarationRequest, QueryError, StatusDesired, ValidationRequest, ValidationSelection,
     directory_copy as tree_queries,
@@ -149,6 +150,16 @@ fn run_command(
 ) -> io::Result<u8> {
     let result = match command {
         Command::Init { .. } => unreachable!("init returns before machine path selection"),
+        Command::Update(command) => {
+            return update::run(
+                &command,
+                machine,
+                &mut io::stdin().lock(),
+                io::stdin().is_terminal() && io::stderr().is_terminal(),
+                out,
+                err,
+            );
+        }
         Command::Adopt(command) => {
             return adoption::run(
                 &command,
@@ -2699,6 +2710,125 @@ resources:
 
     #[cfg(unix)]
     #[test]
+    fn update_publication_error_discards_only_the_uncommitted_action_diagnostics() {
+        use crate::state::repository::{
+            MigrationPublicationFault, fail_migration_publication_after_for_test,
+        };
+
+        for (fault, writes, verified, status) in [
+            (MigrationPublicationFault::Replace, 7, false, "running"),
+            (MigrationPublicationFault::Replace, 8, true, "running"),
+            (
+                MigrationPublicationFault::TaskDirectoryFlush,
+                8,
+                true,
+                "succeeded",
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let machine = fixture.machine();
+            let config = fixture.root.join("config.yaml").into_os_string();
+            let declaration = |with_update| {
+                let execution = |command: String| {
+                    serde_json::json!({
+                        "run": {"process": {"executable": "/bin/sh", "arguments": ["-c", command]}},
+                        "working_directory": "~/"
+                    })
+                };
+                let mut resources = serde_json::Map::new();
+                for id in ["first", "second"] {
+                    let mut properties = serde_json::json!({
+                        "observe": execution(format!("test -e {id}")),
+                        "apply": execution(format!("touch {id}")),
+                        "persistent": true
+                    });
+                    if with_update {
+                        properties["update"] = execution(format!("touch {id}-updated"));
+                    }
+                    resources.insert(
+                        id.to_owned(),
+                        serde_json::json!({
+                            "type": "task", "properties": properties
+                        }),
+                    );
+                }
+                serde_json::json!({
+                    "schema_version": crate::schema_generation::CURRENT_MANAGED_GENERATION,
+                    "id": "base",
+                    "resources": resources
+                })
+                .to_string()
+            };
+            let profile = fixture.root.join("profiles/base.yaml");
+            fs::write(&profile, declaration(false)).unwrap();
+            let code = apply::run_tasks(
+                &DeclarationRequest {
+                    context: machine.select(Some(&config)).unwrap(),
+                    root: None,
+                },
+                &machine,
+                apply::TaskOptions {
+                    yes: true,
+                    allow_observe: true,
+                    interactive: false,
+                    show_task_output: false,
+                    verbose: false,
+                },
+                &mut io::empty(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(code, 0);
+            let path = fixture.root.join("state/state.json");
+            let before: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            fs::write(profile, declaration(true)).unwrap();
+            let _fault = fail_migration_publication_after_for_test(fault, writes);
+            let mut err = Vec::new();
+            let code = update::run(
+                &args::UpdateArgs {
+                    config: Some(config),
+                    allow_observe: true,
+                    yes: true,
+                    dry_run: false,
+                },
+                &machine,
+                &mut io::empty(),
+                false,
+                &mut Vec::new(),
+                &mut err,
+            )
+            .unwrap();
+            let err = String::from_utf8(err).unwrap();
+            assert_eq!(code, 1, "{err}");
+            assert!(err.contains("task execution base/first: success"), "{err}");
+            assert!(
+                err.contains("task observe base/first (known-to-actual)"),
+                "{err}"
+            );
+            assert!(!err.contains("task execution base/second:"), "{err}");
+            assert!(
+                !err.contains("task observe base/second (known-to-actual)"),
+                "{err}"
+            );
+            assert!(err.contains("state publication failed"), "{err}");
+            assert!(fixture.root.join("home/second-updated").is_file());
+            let after: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(before["resources"], after["resources"]);
+            let actions = &after["active_operation"]["actions"];
+            assert_eq!(actions["base/first"]["status"], "succeeded");
+            assert_eq!(actions["base/second"]["status"], status);
+            assert_eq!(
+                !actions["base/second"]["verified_outcome"].is_null(),
+                verified
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn task_outcome_publication_error_reaches_stderr_without_buffered_output() {
         use crate::state::repository::{
             MigrationPublicationFault, fail_migration_publication_after_for_test,
@@ -2935,7 +3065,7 @@ resources:
         for (state, exit_code) in [
             ("corrupt", 1),
             (
-                "{\"schema_version\":10,\"resources\":{},\"active_operation\":null}",
+                "{\"schema_version\":99,\"resources\":{},\"active_operation\":null}",
                 2,
             ),
         ] {

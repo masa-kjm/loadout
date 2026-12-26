@@ -2,12 +2,12 @@
 
 ## Scope and Generations
 
-This specification defines explicit migration of managed state and profile documents through schema generations 3, 4, 5, 6, 7, 8, and 9.
+This specification defines explicit migration of managed state and profile documents through schema generations 3, 4, 5, 6, 7, 8, 9, and 10.
 Migration is an authoring operation, not lifecycle execution, inspection, recovery, or ownership adoption.
 It changes no resource target, source store, materialization, resource ID, effect, or durable ownership fact.
-Normal readers remain schema-9-only and never migrate implicitly.
+Normal readers remain schema-10-only and never migrate implicitly.
 
-State and profiles share a managed-document generation: their individual `schema_version` fields identify the same generation, and the current generation is 9.
+State and profiles share a managed-document generation: their individual `schema_version` fields identify the same generation, and the current generation is 10.
 Each document retains its version because publication across documents is not atomic; migration creates no persistent global-version marker.
 Runtime configuration schema 1/2 and environment configuration schema 2 are separate contracts and are not changed by migration or targeted by `--to-schema`.
 The selected environment configuration MUST be a complete valid schema-2 document before a migration is presented.
@@ -25,7 +25,7 @@ Facade values MUST NOT expose a legacy DTO, parsed document, inventory iterator,
 The facade owns route registration, whole-inventory planning, confirmed-snapshot comparison, and state-before-profiles orchestration.
 Separate internal state and profile migration responsibilities own their respective validation, immediate rechecks, publication, and resumption rules.
 Each adjacent generation has a private named route for both document kinds, even when one kind needs only validation and a version change.
-Generation 3→4, 4→5, 5→6, 6→7, 7→8, and 8→9 routes are registered; routes may be composed only in ascending adjacent order.
+Generation 3→4, 4→5, 5→6, 6→7, 7→8, 8→9, and 9→10 routes are registered; routes may be composed only in ascending adjacent order.
 Missing, duplicate, descending, or unregistered edges fail before publication.
 Adding a later generation requires explicit routes for both document kinds and registration; retiring a route removes its registration and private unit without expanding normal readers.
 No command adapter or non-migration module may select or import a route-private item.
@@ -36,14 +36,14 @@ No command adapter or non-migration module may select or import a route-private 
 loadout migrate --config <path> [--to-schema <N>] [--yes]
 ```
 
-Omitting `--to-schema` selects the binary's latest managed-document generation, 9 for this contract.
-Explicit targets 4, 5, 6, 7, 8, and 9 are supported; the number is a schema generation, not a release version.
+Omitting `--to-schema` selects the binary's latest managed-document generation, 10 for this contract.
+Explicit targets 4, 5, 6, 7, 8, 9, and 10 are supported; the number is a schema generation, not a release version.
 Other targets and incomplete routes are rejected without a write.
 `migrate state` and `migrate profiles` are not public commands; either old form is an argument error that points to `loadout migrate` and changes no document.
 
 Before confirmation, migration reports the selected configuration, every discovered state and profile document, each document's current and target generation, its adjacent routes or no-change status, the exact write set, and whether normal commands can read the completed inventory.
 It states that resource IDs, effects, and ownership facts cannot change.
-When a target leaves any document below schema 9, the presentation and completion output warn that normal schema-9-only commands cannot read that document.
+When a target leaves any document below schema 10, the presentation and completion output warn that normal schema-10-only commands cannot read that document.
 For a 5→6 conversion that moves an old `stages.<name>.after` relation to a root and broadens the resources constrained by that relation, the pre-confirmation presentation identifies the root, phase relation, and newly covered ordering. It does not claim broadening when the converted relation has the same scope.
 For example, if schema-5 child `base` ordered its local `late` after local `early`, but root `workstation` already has another child assigned to each of those phase names, moving `early → late` to `workstation` also orders those other children. The presentation names `workstation`, `early → late`, and those newly constrained resources before confirmation.
 Without `--yes`, the command requests confirmation and writes nothing until accepted; non-interactive execution requires `--yes`.
@@ -71,6 +71,12 @@ It preserves every Known fact, hash, topology fact, task artifact and reference,
 The 8→9 profile route validates the complete profile and changes only its root version.
 Neither route introduces adoption provenance or lifecycle ordering.
 Validate both candidates under schema 9.
+
+The private 9→10 state route validates closed inactive schema-9 state and changes only its outer version.
+It preserves every Known fact, hash, applied topology fact, artifact and reference, and prior audit item in its recorded generation.
+The 9→10 profile route validates the complete profile and changes only its root version.
+Neither route introduces an update declaration, operation, or audit entry.
+Validate both candidates under schema 10.
 
 Historical routes validate against their fixed generations, including when followed by later routes. After any 5→6 inventory-wide orchestration conversion, continue with the remaining adjacent routes on the resulting inventory before target-generation validation and publication.
 
@@ -111,6 +117,10 @@ An already-valid schema-8 or schema-9 profile can contain Directory Copy with ab
 When schema-9 profiles are ahead of schema-8 state, prove reverse compatibility with generation 8 before state-first publication.
 When state predates generation 8, reject any literal or bound Directory Copy that prevents reverse compatibility.
 
+Target 10 also preserves absent state and supports mixed-generation profiles under the same inventory rules.
+If state predates generation 10, reject any profile declaring a task update that cannot pass the generation-9 decoder during reverse compatibility proof.
+Resolve typed update bindings in the completed inventory without reading update script bytes or running a task.
+
 Every intermediate state and profile candidate is validated in memory, and only each completed target-generation document is published once.
 
 ## Confirmed Snapshot and Execution
@@ -134,7 +144,7 @@ These comparisons do not promise detection of substitutions after the last check
 ## Publication, Failure, and Resumption
 
 For each state or profile, migration creates a unique temporary sibling, writes the complete target-generation candidate, flushes it where supported, reopens it, validates it with the target-generation migration validator, and atomically replaces the original on the same filesystem.
-State publication follows the state repository's durability rules through a narrow migration-only publication interface; a historical target does not expand the normal schema-9 state reader.
+State publication follows the state repository's durability rules through a narrow migration-only publication interface; a historical target does not expand the normal schema-10 state reader.
 No delete-then-create fallback, backup, or replacement of an unvalidated original is permitted.
 Before profile publication, migration MUST no-follow inspect the final profile and required ancestors, prove their declared-path associations, and capture the exact validated regular-file source precondition.
 It creates the temporary only under the proven safe parent, then no-follow verifies the expected regular-file temporary and its required path association.
@@ -149,5 +159,5 @@ The same post-publication success requirement applies before updating the confir
 An interruption after state publication or after some profiles leaves those verified publications in place without rollback.
 A later explicit `loadout migrate` rebuilds and validates the whole mixed inventory, proves compatibility again, and advances only documents still below the requested target.
 Unverified temporaries and external entries are not deleted as a recovery shortcut.
-Normal readers continue to reject every old document they read until all required documents reach schema 9.
+Normal readers continue to reject every old document they read until all required documents reach schema 10.
 Migration does not promise a multi-document transaction, atomic identity comparison, uninterrupted path containment, or detection of every external substitution after its last recheck.

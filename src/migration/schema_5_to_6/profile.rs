@@ -186,7 +186,7 @@ pub(crate) fn convert_profile(source: &str) -> Result<String, String> {
             profile.id
         ));
     }
-    replace_root_schema_version(source, '5', '6').map_err(|error| error.to_string())
+    replace_root_schema_version(source, 5, 6).map_err(|error| error.to_string())
 }
 
 #[derive(Clone, Debug, Default)]

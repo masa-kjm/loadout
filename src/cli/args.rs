@@ -31,6 +31,7 @@ pub(super) enum Command {
         verbose: bool,
     },
     Adopt(AdoptCommand),
+    Update(UpdateArgs),
     Config(ConfigCommand),
     Migrate(MigrationCommand),
     Diff {
@@ -90,6 +91,8 @@ enum ParsedCommand {
     Apply(ApplyArgs),
     #[command(about = "Register existing effects that exactly match the default profile.")]
     Adopt(AdoptArgs),
+    #[command(about = "Run declared updates on eligible managed tasks in the default profile.")]
+    Update(UpdateArgs),
     #[command(about = "Inspect the selected Loadout configuration without writing it.")]
     Config {
         #[command(subcommand)]
@@ -183,6 +186,7 @@ pub(super) enum ResolutionChoice {
     Applied,
     Removed,
     ForgetKnown,
+    KeepKnown,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -289,6 +293,21 @@ pub(super) struct AdoptCommand {
     pub(super) config: Option<OsString>,
     pub(super) allow_observe: bool,
     pub(super) resource_ids: Vec<String>,
+}
+
+#[derive(Args, Debug, Eq, PartialEq)]
+pub(super) struct UpdateArgs {
+    #[arg(long, value_name = "PATH")]
+    pub(super) config: Option<OsString>,
+    #[arg(long, help = "Allow task observations for this invocation only.")]
+    pub(super) allow_observe: bool,
+    #[arg(
+        long,
+        help = "Preview planned updates without running them or writing state."
+    )]
+    pub(super) dry_run: bool,
+    #[arg(long, help = "Confirm update execution without prompting.")]
+    pub(super) yes: bool,
 }
 
 #[derive(Args)]
@@ -505,6 +524,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             show_task_output: args.show_task_output,
             verbose: args.plan.verbose,
         },
+        ParsedCommand::Update(args) => Command::Update(args),
         ParsedCommand::Adopt(args) => Command::Adopt(AdoptCommand {
             config: args.config,
             allow_observe: args.allow_observe,
@@ -643,6 +663,7 @@ impl Command {
             | Self::Plan { config, .. }
             | Self::Apply { config, .. }
             | Self::Status { config, .. } => config.as_ref(),
+            Self::Update(command) => command.config.as_ref(),
             Self::Adopt(command) => command.config.as_ref(),
             Self::Config(command) => command.config(),
             Self::Migrate(command) => Some(&command.config),

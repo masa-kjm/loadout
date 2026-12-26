@@ -3637,6 +3637,7 @@ pub(super) fn role_for_kind(kind: ActionKind) -> Option<ActionRole> {
         ActionKind::ForgetMissing => ActionRole::ForgetMissing,
         ActionKind::Noop
         | ActionKind::RunTask
+        | ActionKind::UpdateTask
         | ActionKind::RemoveTask
         | ActionKind::ReleaseTask
         | ActionKind::CreateDirectoryCopy

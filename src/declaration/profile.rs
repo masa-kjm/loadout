@@ -109,6 +109,14 @@ impl ProfileDeclaration {
         Self::parse_expected(yaml, 7)
     }
 
+    pub(crate) fn parse_schema_nine(yaml: &str) -> Result<Self, ProfileParseError> {
+        Self::parse_expected(yaml, 9)
+    }
+
+    pub(crate) fn parse_schema_ten(yaml: &str) -> Result<Self, ProfileParseError> {
+        Self::parse_expected(yaml, 10)
+    }
+
     fn parse_expected(yaml: &str, expected: u32) -> Result<Self, ProfileParseError> {
         let mut value: Value = serde_yaml::from_str(yaml)?;
         if let Some(actual) = value
@@ -141,6 +149,13 @@ impl ProfileDeclaration {
                     .remove(&id)
                     .expect("collected task resource exists");
                 let declaration: TaskResourceDeclaration = serde_yaml::from_value(resource)?;
+                if expected < 10 && declaration.properties().update.is_some() {
+                    return Err(<serde_yaml::Error as serde::de::Error>::custom(
+                        "task properties.update requires profile schema 10",
+                    )
+                    .into());
+                }
+
                 task_resources.insert(
                     id.as_str()
                         .ok_or_else(|| {

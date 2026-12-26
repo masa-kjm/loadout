@@ -190,7 +190,10 @@ pub(super) fn preflight(
             | ActionKind::RemoveDirectoryCopy => {
                 Err(ApplyError::CopyPreflight(CopyPreflightError::WrongAction))
             }
-            ActionKind::RunTask | ActionKind::RemoveTask | ActionKind::ReleaseTask => {
+            ActionKind::RunTask
+            | ActionKind::RemoveTask
+            | ActionKind::ReleaseTask
+            | ActionKind::UpdateTask => {
                 Err(ApplyError::CopyPreflight(CopyPreflightError::WrongAction))
             }
         },

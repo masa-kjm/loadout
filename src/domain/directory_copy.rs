@@ -23,7 +23,18 @@ impl DirectoryCopyDefinition {
         source_path: ResolvedPath,
         target_path: ResolvedPath,
     ) -> Result<Self, CanonicalHashError> {
-        for path in [&source_path, &target_path] {
+        Self::validate_paths(&source_path, &target_path)?;
+        Ok(Self {
+            source_path,
+            target_path,
+        })
+    }
+
+    pub(super) fn validate_paths(
+        source: &ResolvedPath,
+        target: &ResolvedPath,
+    ) -> Result<(), CanonicalHashError> {
+        for path in [source, target] {
             if path.as_path().to_str().is_none() {
                 return Err(CanonicalHashError::NonUnicodePath {
                     path: path.as_path().to_owned(),
@@ -38,10 +49,7 @@ impl DirectoryCopyDefinition {
                 });
             }
         }
-        Ok(Self {
-            source_path,
-            target_path,
-        })
+        Ok(())
     }
 }
 

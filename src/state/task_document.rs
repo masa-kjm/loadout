@@ -14,8 +14,8 @@ use crate::domain::directory_copy::KnownDirectoryCopy;
 use crate::domain::hashes::DesiredHash;
 use crate::domain::ids::FullyQualifiedResourceId;
 use crate::domain::known::{
-    AppliedBarrier, AppliedLifecycleTopology, KnownState, KnownStateError, TopologyAuthority,
-    TopologyBarrierReplacement, TopologyDelta,
+    AppliedBarrier, AppliedLifecycleTopology, KnownState, KnownStateError, StaleTopologySnapshot,
+    TopologyAuthority, TopologyBarrierReplacement, TopologyDelta,
 };
 use crate::domain::path_claims::{FileClaim, FileClaimKind};
 use crate::domain::plan::{
@@ -67,6 +67,8 @@ pub(crate) struct TaskStateDocument {
 
 const LEGACY_TASK_STATE_SCHEMA: u32 = 7;
 pub(super) const DIRECTORY_COPY_STATE_SCHEMA: u32 = 8;
+const ADOPTION_STATE_SCHEMA: u32 = 9;
+const UPDATE_STATE_SCHEMA: u32 = 10;
 
 fn check_task_schema(bytes: &[u8], expected_schema: u32) -> Result<(), TaskDocumentError> {
     let actual = decode_schema_version(bytes)
@@ -87,8 +89,10 @@ fn validate_known_origin(
     origin: TaskKnownOrigin,
     operation_schema: Option<u32>,
 ) -> Result<(), TaskDocumentError> {
-    if origin == TaskKnownOrigin::Adoption && operation_schema != Some(9) {
-        return Err(invalid("adoption provenance requires schema 9"));
+    if origin == TaskKnownOrigin::Adoption
+        && operation_schema.is_none_or(|version| version < ADOPTION_STATE_SCHEMA)
+    {
+        return Err(invalid("adoption provenance requires schema 9 or later"));
     }
     Ok(())
 }
@@ -106,6 +110,7 @@ pub(crate) enum ResolutionChoice {
     Applied,
     Removed,
     ForgetKnown,
+    KeepKnown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -424,6 +429,13 @@ impl TaskStateDocument {
                     action.artifact.hash.clone(),
                     action.artifact.path.clone(),
                 ));
+                if let Some(reference) = &action.update_artifact {
+                    references.insert((
+                        action.resource_id.clone(),
+                        reference.hash.clone(),
+                        reference.path.clone(),
+                    ));
+                }
                 if let Some(old) = &action.old_effect {
                     references.insert((
                         action.resource_id.clone(),
@@ -476,6 +488,20 @@ impl TaskStateDocument {
         state_directory: &Path,
     ) -> Result<Self, TaskDocumentError> {
         Self::decode_generation(bytes, state_directory, LEGACY_TASK_STATE_SCHEMA)
+    }
+
+    pub(crate) fn decode_schema_nine(
+        bytes: &[u8],
+        state_directory: &Path,
+    ) -> Result<Self, TaskDocumentError> {
+        Self::decode_generation(bytes, state_directory, ADOPTION_STATE_SCHEMA)
+    }
+
+    pub(crate) fn decode_schema_ten(
+        bytes: &[u8],
+        state_directory: &Path,
+    ) -> Result<Self, TaskDocumentError> {
+        Self::decode_generation(bytes, state_directory, UPDATE_STATE_SCHEMA)
     }
 
     fn decode_generation(
@@ -705,6 +731,8 @@ impl TaskStateDocument {
             .ok_or_else(|| invalid("resolution action is absent"))?;
         let reference = if old {
             action.old_effect.as_ref().map(|effect| &effect.artifact)
+        } else if action.kind == TaskActionKindRecord::Update {
+            action.update_artifact.as_ref()
         } else {
             action.final_effect.as_ref().map(|effect| &effect.artifact)
         };
@@ -716,7 +744,16 @@ impl TaskStateDocument {
         }
         let id = FullyQualifiedResourceId::parse(&action.resource_id)
             .map_err(|_| invalid("invalid resolution resource ID"))?;
-        verified_manifest(state_directory.as_path(), &id, reference)?;
+        if !old && action.kind == TaskActionKindRecord::Update {
+            crate::state::task_artifact::verify_task_update_artifact(
+                state_directory.as_path(),
+                &id,
+                reference,
+            )
+            .map_err(|_| invalid("update artifact is missing or invalid"))?;
+        } else {
+            verified_manifest(state_directory.as_path(), &id, reference)?;
+        }
         Ok("valid")
     }
 
@@ -754,6 +791,9 @@ impl TaskStateDocument {
             return Err(invalid("active operation already exists"));
         }
         operation.validate_version(operation_schema_version(self.schema_version))?;
+        if operation.is_update() {
+            operation.validate_pending_actions()?;
+        }
         self.active_operation = Some(operation);
         Ok(())
     }
@@ -776,6 +816,17 @@ impl TaskStateDocument {
             .and_then(RecordedMember::task)
             .ok_or_else(|| invalid("task action is absent"))?;
         let resource_id = action.resource_id.clone();
+        if action.kind == TaskActionKindRecord::Update
+            && self
+                .task_known(&resource_id)
+                .map(|known| (&known.definition_hash, &known.effect))
+                != action
+                    .old_definition_hash
+                    .as_ref()
+                    .zip(action.old_effect.as_ref())
+        {
+            return Err(invalid("update success requires matching old Known"));
+        }
         let mut committed = action.clone();
         let update = committed
             .commit_success()
@@ -1131,6 +1182,12 @@ impl TaskStateDocument {
         {
             return Err(invalid("resolution ID already exists"));
         }
+        if (action.kind == TaskActionKindRecord::Update) != (choice == ResolutionChoice::KeepKnown)
+        {
+            return Err(invalid(
+                "keep-known is the only resolution choice for update_task",
+            ));
+        }
         let after = match choice {
             ResolutionChoice::Applied => {
                 if action.kind != TaskActionKindRecord::Run {
@@ -1168,6 +1225,18 @@ impl TaskStateDocument {
                 None
             }
             ResolutionChoice::ForgetKnown => None,
+            ResolutionChoice::KeepKnown => {
+                if before.is_none()
+                    || !action.launch_attempted
+                    || action.verified_outcome.is_some()
+                    || observation != ResolutionObservation::Satisfied
+                {
+                    return Err(invalid(
+                        "keep-known requires an unresolved launch and satisfied observe",
+                    ));
+                }
+                before.clone()
+            }
         };
         let current = self.topology()?;
         let (authority, delta) = if choice == ResolutionChoice::ForgetKnown {
@@ -1265,7 +1334,9 @@ impl TaskStateDocument {
                         TaskActionKindRecord::Run if action.old_effect.is_none() => {
                             ActionRole::CurrentCreate
                         }
-                        TaskActionKindRecord::Run => ActionRole::CurrentChange,
+                        TaskActionKindRecord::Run | TaskActionKindRecord::Update => {
+                            ActionRole::CurrentChange
+                        }
                         _ => ActionRole::StaleRemove,
                     };
                     if action.resource_id != node.resource_id.as_str() || role != node.role {
@@ -1414,10 +1485,7 @@ impl TaskStateDocument {
         state_directory: &Path,
         resolution_target: Option<(&str, &str)>,
     ) -> Result<(), TaskDocumentError> {
-        if !matches!(
-            self.schema_version,
-            LEGACY_TASK_STATE_SCHEMA | DIRECTORY_COPY_STATE_SCHEMA | CURRENT_MANAGED_GENERATION
-        ) {
+        if !(LEGACY_TASK_STATE_SCHEMA..=UPDATE_STATE_SCHEMA).contains(&self.schema_version) {
             return Err(TaskDocumentError::UnsupportedSchema {
                 actual: self.schema_version,
             });
@@ -1443,15 +1511,24 @@ impl TaskStateDocument {
             }
             let delta = persisted_to_delta(audit.topology_delta.clone())
                 .map_err(|_| invalid("invalid manual resolution topology delta"))?;
-            if audit.choice != ResolutionChoice::Applied && audit.known_delta.after.is_some()
-                || audit.choice == ResolutionChoice::Applied
-                    && audit.known_delta.after.as_ref().is_none_or(|member| {
-                        member.effect.origin != TaskKnownOrigin::ManualResolution
-                            || member.effect.resolution_id.as_deref() != Some(audit.id.as_str())
+            let valid_choice = match audit.choice {
+                ResolutionChoice::Applied => {
+                    audit.known_delta.after.as_ref().is_some_and(|member| {
+                        member.effect.origin == TaskKnownOrigin::ManualResolution
+                            && member.effect.resolution_id.as_deref() == Some(audit.id.as_str())
                     })
-                || (audit.choice != ResolutionChoice::Applied
-                    && !delta.add_current_direct.is_empty())
-            {
+                }
+                ResolutionChoice::Removed | ResolutionChoice::ForgetKnown => {
+                    audit.known_delta.after.is_none() && delta.add_current_direct.is_empty()
+                }
+                ResolutionChoice::KeepKnown => {
+                    audit.known_delta.before.is_some()
+                        && audit.known_delta.before == audit.known_delta.after
+                        && audit.observation == ResolutionObservation::Satisfied
+                        && delta == TopologyDelta::default()
+                }
+            };
+            if !valid_choice {
                 return Err(invalid("manual resolution audit choice and delta differ"));
             }
             if audit.choice == ResolutionChoice::Removed && audit.known_delta.before.is_none() {
@@ -1888,6 +1965,12 @@ impl TaskLockedDocument {
             .map_err(|error| TaskDocumentError::Repository(error.to_string()))
     }
 
+    pub(crate) fn preflight_update_writable(&self) -> Result<(), TaskDocumentError> {
+        self.session
+            .preflight_update_writable()
+            .map_err(|error| TaskDocumentError::Repository(error.to_string()))
+    }
+
     pub(crate) fn document(&self) -> &TaskStateDocument {
         &self.document
     }
@@ -1970,13 +2053,25 @@ impl TaskLockedDocument {
                 self.document.schema_version,
             )
         };
-        let publication =
+        let validate = |reopened: &[u8]| {
+            decode(reopened)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        let update = self
+            .document
+            .operation()
+            .is_some_and(TaskOperationDocument::is_update)
+            || candidate
+                .operation()
+                .is_some_and(TaskOperationDocument::is_update);
+        let publication = if update {
             self.session
-                .publish_task_candidate(self.source.as_deref(), &bytes, |reopened| {
-                    decode(reopened)
-                        .map(|_| ())
-                        .map_err(|error| error.to_string())
-                });
+                .publish_update_candidate(self.source.as_deref(), &bytes, validate)
+        } else {
+            self.session
+                .publish_task_candidate(self.source.as_deref(), &bytes, validate)
+        };
         if let Err(error) = publication {
             if let Ok(source) = self.session.read_task_source() {
                 let decoded = source.as_ref().map(|source| decode(source));
@@ -2007,7 +2102,11 @@ impl TaskLockedDocument {
         if self.document.snapshot_bytes()? != expected_snapshot {
             return Err(invalid("state changed after resolution preview"));
         }
-        self.preflight_writable()?;
+        if choice == ResolutionChoice::KeepKnown {
+            self.preflight_update_writable()?;
+        } else {
+            self.preflight_writable()?;
+        }
         let mut candidate = self.document.clone();
         candidate.resolve_action(operation_id, action_id, choice, observation)?;
         let bytes = candidate.snapshot_bytes()?;
@@ -2023,17 +2122,41 @@ impl TaskLockedDocument {
                 "resolution artifact state changed after confirmation",
             ));
         }
-        self.session
-            .publish_task_candidate(self.source.as_deref(), &bytes, |reopened| {
-                TaskStateDocument::decode_generation(
-                    reopened,
-                    self.state_directory.as_path(),
-                    self.document.schema_version,
-                )
-                .map(|_| ())
-                .map_err(|error| error.to_string())
-            })
-            .map_err(|error| TaskDocumentError::Repository(error.to_string()))?;
+        let validate = |reopened: &[u8]| {
+            if choice == ResolutionChoice::KeepKnown {
+                self.document
+                    .validate(self.state_directory.as_path())
+                    .map_err(|error| error.to_string())?;
+            }
+            TaskStateDocument::decode_generation(
+                reopened,
+                self.state_directory.as_path(),
+                self.document.schema_version,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        };
+        let publication = if choice == ResolutionChoice::KeepKnown {
+            self.session
+                .publish_update_candidate(self.source.as_deref(), &bytes, validate)
+        } else {
+            self.session
+                .publish_task_candidate(self.source.as_deref(), &bytes, validate)
+        };
+        if let Err(error) = publication {
+            if choice == ResolutionChoice::KeepKnown
+                && let crate::state::repository::StateRepositoryError::Commit(commit) = &error
+                && commit.effect()
+                    == crate::state::repository::CommitFailureEffect::ReplacedDurabilityUnconfirmed
+            {
+                self.source = Some(bytes);
+                self.document = candidate;
+                return Err(TaskDocumentError::Repository(format!(
+                    "keep-known resolution and audit were published, but durability could not be confirmed: {error}"
+                )));
+            }
+            return Err(TaskDocumentError::Repository(error.to_string()));
+        }
         self.source = Some(bytes);
         self.document = candidate;
         Ok(())
@@ -2047,7 +2170,10 @@ impl TaskOperationDocument {
         reason: &'static str,
         is_affected: impl FnOnce(&FullyQualifiedResourceId, &FullyQualifiedResourceId) -> bool,
     ) -> Option<TaskDocumentError> {
-        if self.schema_version() != Some(9) {
+        if self
+            .schema_version()
+            .is_none_or(|version| version < ADOPTION_STATE_SCHEMA)
+        {
             return None;
         }
         let action = self.file_action(action_id).ok()??;
@@ -2150,11 +2276,16 @@ impl TaskOperationDocument {
         if self.schema_version != expected {
             return Err(invalid("operation schema version differs from its context"));
         }
-        for action in self.actions.values() {
-            if let RecordedMember::Task(action) = action
-                && let Some(old) = &action.old_effect
-            {
+        for action in self.task_actions() {
+            if let Some(old) = &action.old_effect {
                 validate_known_origin(old.origin, expected)?;
+            }
+            if expected != Some(UPDATE_STATE_SCHEMA)
+                && (action.kind == TaskActionKindRecord::Update
+                    || action.update_artifact.is_some()
+                    || action.update_prerequisites.is_some())
+            {
+                return Err(invalid("update records require schema 10"));
             }
         }
         Ok(())
@@ -2177,6 +2308,7 @@ impl TaskOperationDocument {
                             TaskActionKindRecord::Run => ActionKind::RunTask,
                             TaskActionKindRecord::Remove => ActionKind::RemoveTask,
                             TaskActionKindRecord::Release => ActionKind::ReleaseTask,
+                            TaskActionKindRecord::Update => ActionKind::UpdateTask,
                         },
                         action.status,
                         None,
@@ -2238,6 +2370,14 @@ impl TaskOperationDocument {
         };
         if action.status != TaskActionStatusRecord::Pending {
             return Err(invalid("pending recovery action changed status"));
+        }
+        if action.kind == TaskActionKindRecord::Update {
+            return if let Some(initiator) = initiator {
+                self.skip_pending_after_action(&initiator)
+            } else {
+                action.status = TaskActionStatusRecord::Failed;
+                self.skip_pending_after_action(action_id)
+            };
         }
         if let Some(initiator) = initiator {
             action.status = TaskActionStatusRecord::Skipped;
@@ -2418,6 +2558,11 @@ impl TaskOperationDocument {
 
     pub(crate) fn task_action_mut(&mut self, id: &str) -> Option<&mut TaskActionRecord> {
         self.actions.get_mut(id).and_then(RecordedMember::task_mut)
+    }
+
+    pub(crate) fn is_update(&self) -> bool {
+        self.task_actions()
+            .any(|action| action.kind == TaskActionKindRecord::Update)
     }
 
     pub(crate) fn task_actions(&self) -> impl Iterator<Item = &TaskActionRecord> {
@@ -2704,7 +2849,12 @@ impl TaskOperationDocument {
                             ResolutionChoice::Removed => {
                                 action.kind != TaskActionKindRecord::Remove
                             }
-                            ResolutionChoice::ForgetKnown => false,
+                            ResolutionChoice::ForgetKnown => {
+                                action.kind == TaskActionKindRecord::Update
+                            }
+                            ResolutionChoice::KeepKnown => {
+                                action.kind != TaskActionKindRecord::Update
+                            }
                         }
                 })
             {
@@ -2724,7 +2874,9 @@ impl TaskOperationDocument {
                 TaskActionKindRecord::Run if action.old_effect.is_none() => {
                     ActionRole::CurrentCreate
                 }
-                TaskActionKindRecord::Run => ActionRole::CurrentChange,
+                TaskActionKindRecord::Run | TaskActionKindRecord::Update => {
+                    ActionRole::CurrentChange
+                }
                 TaskActionKindRecord::Remove | TaskActionKindRecord::Release => {
                     ActionRole::StaleRemove
                 }
@@ -2732,9 +2884,24 @@ impl TaskOperationDocument {
             if node.resource_id != resource_id || node.role != expected_role {
                 return Err(invalid("task graph action role or identity differs"));
             }
-            let audit_allows_missing = audit.is_some();
+            let update = action.kind == TaskActionKindRecord::Update;
+            if update
+                && action
+                    .update_prerequisites
+                    .iter()
+                    .flatten()
+                    .any(|prerequisite| {
+                        FullyQualifiedResourceId::parse(prerequisite)
+                            .is_ok_and(|id| !known.ids.contains(&id))
+                    })
+            {
+                return Err(invalid(
+                    "update prerequisite lacks Known in the active operation",
+                ));
+            }
+            let audit_allows_missing = !update && audit.is_some();
             let selected_allows_missing =
-                resolution_target == Some((self.id.as_str(), id.as_str()));
+                !update && resolution_target == Some((self.id.as_str(), id.as_str()));
             let missing_old_observe = action
                 .old_effect
                 .as_ref()
@@ -2762,7 +2929,7 @@ impl TaskOperationDocument {
             let current = known.tasks.get(action.resource_id.as_str()).copied();
             match action.status {
                 TaskActionStatusRecord::Succeeded => match action.kind {
-                    TaskActionKindRecord::Run => {
+                    TaskActionKindRecord::Run | TaskActionKindRecord::Update => {
                         let expected = action
                             .expected_success_known()
                             .map_err(|_| invalid("invalid task success"))?;
@@ -3519,7 +3686,7 @@ fn validate_task_graph(
     for id in &graph.schedule {
         let node = nodes[id.as_str()];
         let handoff = if node.role == ActionRole::CurrentHandoff
-            && schema_version == Some(9)
+            && schema_version.is_some_and(|version| version >= ADOPTION_STATE_SCHEMA)
             && (!node.topology_delta.replace_current_barriers.is_empty()
                 || !node.topology_delta.replace_historical_barriers.is_empty())
         {
@@ -3731,6 +3898,101 @@ fn validate_task_graph(
     if nodes.keys().any(|id| graph_cycle(id, &outgoing)) {
         return Err(invalid("task graph has an action cycle"));
     }
+    if operation.is_update() {
+        validate_update_graph(operation, graph)?;
+    }
+    Ok(())
+}
+
+fn validate_update_graph(
+    operation: &TaskOperationDocument,
+    graph: &PlannedActionGraph,
+) -> Result<(), TaskDocumentError> {
+    if !graph.barriers.is_empty()
+        || graph.stale_topology_snapshot != StaleTopologySnapshot::default()
+        || operation.actions.len() != operation.task_actions().count()
+    {
+        return Err(invalid(
+            "update operation contains unrelated actions or topology",
+        ));
+    }
+    let candidate_ids = graph
+        .actions
+        .iter()
+        .map(|node| node.resource_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut predecessor_actions = BTreeMap::new();
+    for edge in &graph.direct_edges {
+        predecessor_actions
+            .entry(edge.to.as_str())
+            .or_insert_with(Vec::new)
+            .push(edge.from.as_str());
+    }
+    let mut by_action = BTreeMap::<&str, &str>::new();
+    for node in &graph.actions {
+        let action = operation
+            .task_action(&node.id)
+            .ok_or_else(|| invalid("update graph lacks its action"))?;
+        if action.kind != TaskActionKindRecord::Update
+            || node.role != ActionRole::CurrentChange
+            || node.topology_authority != TopologyAuthority::default()
+            || node.topology_delta != TopologyDelta::default()
+            || action.resource_id != node.resource_id.as_str()
+        {
+            return Err(invalid(
+                "update graph action has a forbidden role or topology delta",
+            ));
+        }
+        by_action.insert(&node.id, node.resource_id.as_str());
+    }
+    let mut previous_succeeded = true;
+    let mut seen_pending = false;
+    for id in &graph.schedule {
+        let action = operation
+            .task_action(id)
+            .ok_or_else(|| invalid("update schedule lacks its action"))?;
+        if !previous_succeeded
+            && !matches!(
+                action.status,
+                TaskActionStatusRecord::Pending | TaskActionStatusRecord::Skipped
+            )
+        {
+            return Err(invalid("update progress is not a serial schedule prefix"));
+        }
+        if seen_pending && action.status != TaskActionStatusRecord::Pending {
+            return Err(invalid("update progress follows an unstarted action"));
+        }
+        previous_succeeded &= action.status == TaskActionStatusRecord::Succeeded;
+        seen_pending |= action.status == TaskActionStatusRecord::Pending;
+        let expected = action
+            .update_prerequisites
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|prerequisite| candidate_ids.contains(prerequisite))
+            .collect::<BTreeSet<_>>();
+        let mut pending = predecessor_actions
+            .get(id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let mut actual = BTreeSet::new();
+        while let Some(predecessor) = pending.pop() {
+            if actual.insert(by_action[predecessor]) {
+                pending.extend(
+                    predecessor_actions
+                        .get(predecessor)
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                );
+            }
+        }
+        if expected != actual {
+            return Err(invalid(
+                "update graph differs from recorded candidate prerequisites",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -3926,6 +4188,30 @@ fn validate_task_material(
     allow_missing_artifact: bool,
     missing_old_observe: bool,
 ) -> Result<(), TaskDocumentError> {
+    if action.kind == TaskActionKindRecord::Update {
+        action
+            .validate_without_manifest()
+            .map_err(|_| invalid("invalid recorded update action"))?;
+        let reference = action
+            .update_artifact
+            .as_ref()
+            .expect("validated update reference");
+        if !allow_missing_artifact
+            || !physically_missing_artifact(state_directory, &action.resource_id, reference)
+        {
+            let bundle = crate::state::task_artifact::verify_task_update_artifact(
+                state_directory,
+                resource_id,
+                reference,
+            )
+            .map_err(|_| invalid("update artifact is missing or invalid"))?;
+            let execution = serde_json::from_value(bundle.manifest()["execution"].clone())
+                .map_err(|_| invalid("invalid normalized update artifact execution"))?;
+            if action.execution.as_ref() != Some(&execution) {
+                return Err(invalid("update action differs from its execution artifact"));
+            }
+        }
+    }
     if (allow_missing_artifact)
         && physically_missing_artifact(state_directory, &action.resource_id, &action.artifact)
     {
@@ -4044,6 +4330,9 @@ fn physically_missing_artifact(
 
 #[cfg(test)]
 mod generation_tests;
+
+#[cfg(test)]
+mod update_tests;
 
 #[cfg(test)]
 mod directory_copy_tests;

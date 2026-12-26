@@ -25,6 +25,13 @@ impl ApprovalSet {
         }
     }
 
+    /// Retain invocation grants and revalidate previously accepted saved entries.
+    pub(crate) fn recheck_saved(&self, saved: &[TaskObserveApproval]) -> Self {
+        let mut current = self.clone();
+        current.saved.retain(|approval| saved.contains(approval));
+        current
+    }
+
     pub(crate) fn is_allowed(&self, approval: &TaskObserveApproval) -> bool {
         self.saved.contains(approval) || self.invocation.contains(approval)
     }

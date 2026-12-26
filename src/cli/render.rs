@@ -37,15 +37,16 @@ use std::{
 const LOCAL_STORE_KIND: &str = "local";
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // V1 and V2 identify historical report shapes.
+#[allow(dead_code)] // V1 through V3 identify historical report shapes.
 pub(super) enum JsonVersion {
     V1,
     V2,
     V3,
+    V4,
 }
 
 impl JsonVersion {
-    pub(super) const CURRENT: Self = Self::V3;
+    pub(super) const CURRENT: Self = Self::V4;
 }
 
 pub(super) struct MigrationRenderDocument {
@@ -148,6 +149,7 @@ pub(super) fn action_name(kind: ActionKind) -> &'static str {
         ActionKind::RunTask => "run_task",
         ActionKind::RemoveTask => "remove_task",
         ActionKind::ReleaseTask => "release_task",
+        ActionKind::UpdateTask => "update_task",
         ActionKind::CreateDirectoryCopy => "create_directory_copy",
         ActionKind::ReplaceDirectoryCopy => "replace_directory_copy",
         ActionKind::RemoveDirectoryCopy => "remove_directory_copy",

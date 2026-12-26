@@ -18,9 +18,10 @@ use crate::domain::task::{
 };
 use crate::filesystem::{EntryIdentity, is_link_or_reparse_point};
 use crate::resolver::{TaskSourceProof, TaskSourceRole};
-use crate::state::task_record::TaskArtifactManifestRecord;
+use crate::state::task_record::{TaskArtifactManifestRecord, TaskExecutionRecord};
 
 const FORMAT: &str = "loadout.task-artifact.v1";
+const UPDATE_FORMAT: &str = "loadout.task-update-artifact.v1";
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -108,6 +109,7 @@ pub(crate) struct PreparedTaskArtifact {
     reference: ArtifactReference,
     manifest_bytes: Vec<u8>,
     contents: BTreeMap<(String, String), Vec<u8>>,
+    format: &'static str,
 }
 
 pub(crate) fn prepare_task_artifact(
@@ -115,33 +117,7 @@ pub(crate) fn prepare_task_artifact(
     proofs: &[TaskSourceProof],
 ) -> Result<PreparedTaskArtifact, TaskArtifactError> {
     let expected = referenced_files(task)?;
-    let mut contents = BTreeMap::new();
-    for proof in proofs {
-        let key = (role_name(proof.role).to_owned(), proof.file.path.clone());
-        if expected.get(&key) != Some(&proof.file.hash) {
-            return Err(invalid("source proof does not match the task definition"));
-        }
-        let verified = proof
-            .verified
-            .reverify()
-            .map_err(|error| invalid(format!("source proof changed: {error}")))?;
-        let bytes = read_regular_file(verified.path().as_path())?;
-        if sha256(&bytes) != proof.file.hash {
-            return Err(invalid("source bytes changed after resolution"));
-        }
-        proof
-            .verified
-            .reverify()
-            .map_err(|error| invalid(format!("source proof changed: {error}")))?;
-        if let Some(previous) = contents.insert(key, bytes.clone())
-            && previous != bytes
-        {
-            return Err(invalid("conflicting source proof bytes"));
-        }
-    }
-    if contents.len() != expected.len() {
-        return Err(invalid("task script source proof is missing"));
-    }
+    let contents = read_pinned_contents(&expected, proofs)?;
 
     let files = expected
         .iter()
@@ -170,7 +146,73 @@ pub(crate) fn prepare_task_artifact(
         reference,
         manifest_bytes,
         contents,
+        format: FORMAT,
     })
+}
+
+pub(crate) fn prepare_task_update_artifact(
+    resource_id: &FullyQualifiedResourceId,
+    execution: &TaskExecution,
+    proofs: &[TaskSourceProof],
+) -> Result<PreparedTaskArtifact, TaskArtifactError> {
+    let mut expected = BTreeMap::new();
+    collect_execution_files(execution, TaskSourceRole::Update, &mut expected)?;
+    let contents = read_pinned_contents(&expected, proofs)?;
+    let files = expected
+        .into_iter()
+        .map(|((role, path), hash)| ManifestFile { role, path, hash })
+        .collect::<Vec<_>>();
+    let manifest = serde_json::json!({
+        "format": UPDATE_FORMAT,
+        "execution": execution,
+        "files": files,
+    });
+    validate_update_manifest(&manifest)?;
+    let manifest_bytes = serde_json_canonicalizer::to_vec(&manifest)
+        .map_err(|error| invalid(format!("cannot serialize update manifest: {error}")))?;
+    let reference = reference_for(resource_id, &sha256(&manifest_bytes))?;
+    Ok(PreparedTaskArtifact {
+        resource_id: resource_id.clone(),
+        reference,
+        manifest_bytes,
+        contents,
+        format: UPDATE_FORMAT,
+    })
+}
+
+fn read_pinned_contents(
+    expected: &BTreeMap<(String, String), String>,
+    proofs: &[TaskSourceProof],
+) -> Result<BTreeMap<(String, String), Vec<u8>>, TaskArtifactError> {
+    let mut contents = BTreeMap::new();
+    for proof in proofs {
+        let key = (role_name(proof.role).to_owned(), proof.file.path.clone());
+        if expected.get(&key) != Some(&proof.file.hash) {
+            return Err(invalid("source proof does not match the task definition"));
+        }
+        let verified = proof
+            .verified
+            .reverify()
+            .map_err(|error| invalid(format!("source proof changed: {error}")))?;
+        let bytes = read_regular_file(verified.path().as_path())?;
+        if sha256(&bytes) != proof.file.hash {
+            return Err(invalid("source bytes changed after resolution"));
+        }
+        proof
+            .verified
+            .reverify()
+            .map_err(|error| invalid(format!("source proof changed: {error}")))?;
+        if let Some(previous) = contents.insert(key, bytes.clone())
+            && previous != bytes
+        {
+            return Err(invalid("conflicting source proof bytes"));
+        }
+    }
+    if contents.len() != expected.len() {
+        return Err(invalid("task script source proof is missing"));
+    }
+
+    Ok(contents)
 }
 
 impl PreparedTaskArtifact {
@@ -217,10 +259,20 @@ impl PreparedTaskArtifact {
             Ok(())
         };
         if fs::symlink_metadata(&root).is_ok() {
-            verify_task_artifact(state_directory, &self.resource_id, &self.reference)?;
+            verify_artifact(
+                state_directory,
+                &self.resource_id,
+                &self.reference,
+                Some(self.format),
+            )?;
             // A previous publication may have stopped after a directory entry was installed.
             sync_ancestry()?;
-            verify_task_artifact(state_directory, &self.resource_id, &self.reference)?;
+            verify_artifact(
+                state_directory,
+                &self.resource_id,
+                &self.reference,
+                Some(self.format),
+            )?;
             return Ok(self.reference.clone());
         }
 
@@ -241,10 +293,15 @@ impl PreparedTaskArtifact {
             }
             write_file(&temporary.join("manifest.json"), &self.manifest_bytes)?;
             sync_tree(&temporary, &sync_staged)?;
-            verify_bundle(&temporary, &self.reference.hash)?;
+            verify_bundle(&temporary, &self.reference.hash, Some(self.format))?;
             publish_without_replacement(&temporary, &root)?;
             sync_ancestry()?;
-            verify_task_artifact(state_directory, &self.resource_id, &self.reference)?;
+            verify_artifact(
+                state_directory,
+                &self.resource_id,
+                &self.reference,
+                Some(self.format),
+            )?;
             Ok(self.reference.clone())
         })();
         if result.is_err() && temporary_identity.matches_path(&temporary) {
@@ -325,6 +382,23 @@ pub(crate) fn verify_task_artifact(
     resource_id: &FullyQualifiedResourceId,
     reference: &ArtifactReference,
 ) -> Result<VerifiedTaskArtifact, TaskArtifactError> {
+    verify_artifact(state_directory, resource_id, reference, Some(FORMAT))
+}
+
+pub(crate) fn verify_task_update_artifact(
+    state_directory: &Path,
+    resource_id: &FullyQualifiedResourceId,
+    reference: &ArtifactReference,
+) -> Result<VerifiedTaskArtifact, TaskArtifactError> {
+    verify_artifact(state_directory, resource_id, reference, Some(UPDATE_FORMAT))
+}
+
+fn verify_artifact(
+    state_directory: &Path,
+    resource_id: &FullyQualifiedResourceId,
+    reference: &ArtifactReference,
+    format: Option<&str>,
+) -> Result<VerifiedTaskArtifact, TaskArtifactError> {
     let expected = reference_for(resource_id, &reference.hash)?;
     if &expected != reference {
         return Err(invalid(
@@ -333,7 +407,7 @@ pub(crate) fn verify_task_artifact(
     }
     let root = state_directory.join(&reference.path);
     ensure_directory_path(state_directory, &root, false)?;
-    verify_bundle(&root, &reference.hash)
+    verify_bundle(&root, &reference.hash, format)
 }
 
 /// This is called under the state lock; the callback rechecks Known and active-operation references.
@@ -346,11 +420,11 @@ pub(crate) fn collect_unreferenced_task_artifact(
     if !still_unreferenced()? {
         return Ok(false);
     }
-    let verified = verify_task_artifact(state_directory, resource_id, reference)?;
+    let verified = verify_artifact(state_directory, resource_id, reference, None)?;
     if !still_unreferenced()? {
         return Ok(false);
     }
-    let again = verify_task_artifact(state_directory, resource_id, reference)?;
+    let again = verify_artifact(state_directory, resource_id, reference, None)?;
     if verified.files != again.files || verified.manifest != again.manifest {
         return Err(invalid("artifact changed during garbage collection"));
     }
@@ -363,7 +437,7 @@ pub(crate) fn collect_unreferenced_task_artifact(
     let quarantine = unique_temporary(parent)?;
     publish_without_replacement(again.root(), &quarantine)?;
     let moved_valid = original_identity.matches_path(&quarantine)
-        && verify_bundle(&quarantine, &reference.hash).is_ok();
+        && verify_bundle(&quarantine, &reference.hash, None).is_ok();
     let final_reference_check = still_unreferenced();
     if !moved_valid || !matches!(final_reference_check, Ok(true)) {
         publish_without_replacement(&quarantine, again.root())?;
@@ -422,6 +496,7 @@ fn insert_pinned_file(
 fn verify_bundle(
     root: &Path,
     expected_hash: &str,
+    expected_format: Option<&str>,
 ) -> Result<VerifiedTaskArtifact, TaskArtifactError> {
     check_kind(root, true)?;
     let manifest_path = root.join("manifest.json");
@@ -438,23 +513,32 @@ fn verify_bundle(
             "manifest is not exact JCS or contains duplicate keys",
         ));
     }
-    let typed: TaskArtifactManifestRecord = serde_json::from_value(manifest.clone())
-        .map_err(|error| invalid(format!("invalid typed task manifest: {error}")))?;
-    typed
-        .validate()
-        .map_err(|error| invalid(format!("invalid task manifest contract: {error:?}")))?;
-    let object = manifest
-        .as_object()
-        .ok_or_else(|| invalid("manifest is not an object"))?;
-    require_keys(
-        object.keys().map(String::as_str),
-        &["apply", "files", "format", "observe", "removal"],
-    )?;
-    if object.get("format").and_then(Value::as_str) != Some(FORMAT) {
-        return Err(invalid("unsupported task artifact format"));
+    let format = manifest["format"].as_str();
+    if expected_format.is_some() && format != expected_format {
+        return Err(invalid("artifact has the wrong format for its reference"));
     }
-    validate_manifest_executions(&manifest)?;
-    let entries = object["files"]
+    let mut declared = BTreeMap::new();
+    match format {
+        Some(FORMAT) => {
+            let typed: TaskArtifactManifestRecord = serde_json::from_value(manifest.clone())
+                .map_err(|error| invalid(format!("invalid typed task manifest: {error}")))?;
+            typed
+                .validate()
+                .map_err(|error| invalid(format!("invalid task manifest contract: {error:?}")))?;
+            validate_manifest_executions(&manifest)?;
+            collect_value_files(&manifest["observe"], "observe", &mut declared)?;
+            collect_value_files(&manifest["apply"]["execution"], "apply", &mut declared)?;
+            if manifest["removal"]["kind"] == "remove" {
+                collect_value_files(&manifest["removal"]["execution"], "remove", &mut declared)?;
+            }
+        }
+        Some(UPDATE_FORMAT) => {
+            validate_update_manifest(&manifest)?;
+            collect_value_files(&manifest["execution"], "update", &mut declared)?;
+        }
+        _ => return Err(invalid("unsupported task artifact format")),
+    }
+    let entries = manifest["files"]
         .as_array()
         .ok_or_else(|| invalid("manifest files is not an array"))?;
     let mut files = BTreeMap::new();
@@ -462,9 +546,6 @@ fn verify_bundle(
     for entry in entries {
         let file: ManifestFile = serde_json::from_value(entry.clone())
             .map_err(|error| invalid(format!("invalid manifest file entry: {error}")))?;
-        if !["apply", "observe", "remove"].contains(&file.role.as_str()) {
-            return Err(invalid("invalid manifest file role"));
-        }
         SourceRelativePath::parse(&file.path).map_err(|_| invalid("invalid manifest file path"))?;
         validate_hash(&file.hash)?;
         let key = (file.role, file.path);
@@ -473,12 +554,6 @@ fn verify_bundle(
         }
         previous = Some(key.clone());
         files.insert(key, file.hash);
-    }
-    let mut declared = BTreeMap::new();
-    collect_value_files(&manifest["observe"], "observe", &mut declared)?;
-    collect_value_files(&manifest["apply"]["execution"], "apply", &mut declared)?;
-    if manifest["removal"]["kind"] == "remove" {
-        collect_value_files(&manifest["removal"]["execution"], "remove", &mut declared)?;
     }
     if declared != files {
         return Err(invalid(
@@ -490,7 +565,7 @@ fn verify_bundle(
     let mut expected_entries: BTreeMap<PathBuf, bool> = BTreeMap::new();
     expected_entries.insert(root.join("manifest.json"), false);
     expected_entries.insert(files_root.clone(), true);
-    for ((role, path), hash) in &files {
+    for (role, path) in files.keys() {
         let mut current = files_root.join(role);
         expected_entries.insert(current.clone(), true);
         let components =
@@ -500,17 +575,40 @@ fn verify_bundle(
             let is_dir = index + 1 != components.components().len();
             expected_entries.insert(current.clone(), is_dir);
         }
-        let contents = read_regular_file(&current)?;
+    }
+    verify_exact_tree(root, &expected_entries)?;
+    for ((role, path), hash) in &files {
+        let file = files_root.join(role).join(path);
+        let parent = file
+            .parent()
+            .ok_or_else(|| invalid("artifact file parent is absent"))?;
+        ensure_directory_path(root, parent, false)?;
+        let contents = read_regular_file(&file)?;
         if &sha256(&contents) != hash {
             return Err(invalid("artifact file bytes differ from manifest hash"));
         }
     }
-    verify_exact_tree(root, &expected_entries)?;
     Ok(VerifiedTaskArtifact {
         root: root.to_path_buf(),
         manifest,
         files,
     })
+}
+
+fn validate_update_manifest(manifest: &Value) -> Result<(), TaskArtifactError> {
+    let object = manifest
+        .as_object()
+        .ok_or_else(|| invalid("update manifest is not an object"))?;
+    require_keys(
+        object.keys().map(String::as_str),
+        &["execution", "files", "format"],
+    )?;
+    let execution: TaskExecutionRecord = serde_json::from_value(manifest["execution"].clone())
+        .map_err(|error| invalid(format!("invalid typed update execution: {error}")))?;
+    execution
+        .validate(false)
+        .map_err(|error| invalid(format!("invalid update execution contract: {error:?}")))?;
+    validate_execution(&manifest["execution"], false, false)
 }
 
 fn validate_manifest_executions(manifest: &Value) -> Result<(), TaskArtifactError> {
@@ -894,6 +992,7 @@ fn role_name(role: TaskSourceRole) -> &'static str {
         TaskSourceRole::Observe => "observe",
         TaskSourceRole::Apply => "apply",
         TaskSourceRole::Remove => "remove",
+        TaskSourceRole::Update => "update",
     }
 }
 
@@ -1360,6 +1459,34 @@ mod tests {
             .unwrap(),
             b"apply bytes"
         );
+    }
+
+    #[test]
+    fn update_script_bundle_is_prepared_read_only_and_verified_in_its_own_role() {
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        let (task, mut proofs) = fixture.script_task();
+        for proof in &mut proofs {
+            proof.role = TaskSourceRole::Update;
+        }
+        let id = task.resource_id();
+        assert!(prepare_task_update_artifact(id, task.observe(), &proofs[..1]).is_err());
+        let prepared = prepare_task_update_artifact(id, task.observe(), &proofs).unwrap();
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+        let reference = prepared.publish(&state).unwrap();
+        let bundle = verify_task_update_artifact(&state, id, &reference).unwrap();
+        assert!(verify_task_artifact(&state, id, &reference).is_err());
+        let helper = bundle
+            .file_path(TaskSourceRole::Update, "bin/helper.sh")
+            .unwrap();
+        assert_eq!(fs::read(&helper).unwrap(), b"helper bytes");
+        assert!(
+            bundle
+                .file_path(TaskSourceRole::Observe, "bin/helper.sh")
+                .is_none()
+        );
+        fs::write(helper, b"changed").unwrap();
+        assert!(verify_task_update_artifact(&state, id, &reference).is_err());
     }
 
     #[test]

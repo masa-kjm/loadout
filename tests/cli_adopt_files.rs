@@ -52,7 +52,7 @@ impl Fixture {
         );
         fixture.write(
             "portable/profiles/other.yaml",
-            "schema_version: 9\nid: other\nresources: {}\n",
+            "schema_version: 10\nid: other\nresources: {}\n",
         );
         fixture.write("store/tree/data", "tree data\n");
         fixture.write("store/plain", "plain data\n");
@@ -71,10 +71,10 @@ impl Fixture {
 
     fn profile(&self, resources: &[String]) {
         let text = if resources.is_empty() {
-            "schema_version: 9\nid: base\nresources: {}\n".into()
+            "schema_version: 10\nid: base\nresources: {}\n".into()
         } else {
             format!(
-                "schema_version: 9\nid: base\nresources:\n{}",
+                "schema_version: 10\nid: base\nresources:\n{}",
                 resources.join("")
             )
         };
@@ -393,7 +393,7 @@ fn mixed_file_rows_adopt_exactly_and_follow_reverse_recorded_stale_order() {
         assert!(rendered.contains(description), "{rendered}");
     }
     let state = fixture.state();
-    assert_eq!(state["schema_version"], 9);
+    assert_eq!(state["schema_version"], 10);
     assert!(state["active_operation"].is_null());
     assert_eq!(state["resources"].as_object().unwrap().len(), 4);
     assert_eq!(

@@ -22,7 +22,7 @@ mod child;
 mod schema_generation;
 use schema_generation::CURRENT_MANAGED_GENERATION;
 
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 

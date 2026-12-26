@@ -3,9 +3,11 @@
 ## Unreleased
 
 - Added interactive `loadout adopt` to register an explicitly selected batch of existing effects that exactly match the default profile. Adoption records ownership and dependency order together without changing the effects. Later `apply` runs can update or remove adopted effects.
-- Added schema 9, JSON v3 reports.
+- Added `loadout update` to run optional `properties.update` commands for eligible managed tasks in the default profile. Updates run in dependency order and preserve Known state and applied ordering.
+- Added schema 10 and JSON v4 reports.
+- `loadout apply` can recover a verified update without rerunning it. `status` and `diff` show interrupted updates, and `loadout resolve <operation-id> <action-id> --as keep-known` can close an eligible uncertain update while preserving Known and recording the operator's decision.
 - Fixed ownership handoffs for managed file and directory symlinks. Renaming an include alias can preserve the existing symlink and its recorded stage order when the resource stays in the same effective stage. Plans that cannot preserve recorded ordering are blocked before applying changes.
-- `loadout apply` now recovers eligible interrupted schema 9 symlink ownership handoffs before planning new changes. When recovery cannot verify the handoff, it retains the operation and reports why it is blocked.
+- `loadout apply` now recovers eligible interrupted symlink ownership handoffs before planning new changes. When recovery cannot verify the handoff, it retains the operation and reports why it is blocked.
 
 ## v0.11.1
 

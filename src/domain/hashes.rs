@@ -6,11 +6,13 @@ use std::path::PathBuf;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::domain::desired::{ResolvedDesired, ResolvedResource};
+use crate::domain::desired::{FileEffect, ResolvedDesired, ResolvedResource};
 use crate::domain::directory_copy::{DirectoryCopyDefinition, ResolvedDirectoryCopy};
 use crate::domain::directory_link::ResolvedDirectoryLink;
 use crate::domain::file_copy::ResolvedFileCopy;
 use crate::domain::file_link::ResolvedFileLink;
+use crate::domain::ids::FullyQualifiedResourceId;
+use crate::domain::paths::ResolvedPath;
 use crate::domain::task::{ResolvedTask, TaskApply, TaskExecution, TaskRemoval};
 
 const SHA256_PREFIX: &str = "sha256:";
@@ -94,7 +96,11 @@ impl fmt::Display for DesiredHash {
 pub(crate) fn definition_hash(
     resource: &ResolvedFileLink,
 ) -> Result<DefinitionHash, CanonicalHashError> {
-    let definition = CanonicalFileLink::from_resolved(resource)?;
+    let definition = canonical_file_definition(
+        FileEffect::Link,
+        resource.source_path(),
+        resource.target_path(),
+    )?;
     Ok(DefinitionHash(sha256(&canonical_json(&definition))))
 }
 
@@ -102,7 +108,11 @@ pub(crate) fn definition_hash(
 pub(crate) fn file_copy_definition_hash(
     resource: &ResolvedFileCopy,
 ) -> Result<DefinitionHash, CanonicalHashError> {
-    let definition = CanonicalFileCopy::from_resolved(resource)?;
+    let definition = canonical_file_definition(
+        FileEffect::Copy,
+        resource.source_path(),
+        resource.target_path(),
+    )?;
     Ok(DefinitionHash(sha256(&canonical_json(&definition))))
 }
 
@@ -110,7 +120,11 @@ pub(crate) fn file_copy_definition_hash(
 pub(crate) fn directory_link_definition_hash(
     resource: &ResolvedDirectoryLink,
 ) -> Result<DefinitionHash, CanonicalHashError> {
-    let definition = CanonicalDirectoryLink::from_resolved(resource)?;
+    let definition = canonical_file_definition(
+        FileEffect::DirectoryLink,
+        resource.source_path(),
+        resource.target_path(),
+    )?;
     Ok(DefinitionHash(sha256(&canonical_json(&definition))))
 }
 
@@ -124,15 +138,12 @@ pub(crate) fn directory_copy_definition_hash(
 
 fn canonical_directory_copy(
     definition: &DirectoryCopyDefinition,
-) -> Result<CanonicalFileCopy, CanonicalHashError> {
-    Ok(CanonicalFileCopy {
-        resource_type: "file",
-        target_path: resolved_path_utf8(&definition.target_path)?,
-        operation: "copy",
-        kind: "directory",
-        source_path: resolved_path_utf8(&definition.source_path)?,
-        format: "loadout.resolved-directory-copy.v1",
-    })
+) -> Result<CanonicalFileDefinition, CanonicalHashError> {
+    canonical_file_definition(
+        FileEffect::DirectoryCopy,
+        &definition.source_path,
+        &definition.target_path,
+    )
 }
 
 pub(crate) fn task_definition_hash(resource: &ResolvedTask) -> DefinitionHash {
@@ -172,16 +183,56 @@ fn desired_hash_with_directory_copies(
         .collect::<Result<Vec<_>, _>>()?;
     for copy in copies {
         resources.push(CanonicalDesiredResource {
-            definition: CanonicalResolvedDefinition::DirectoryCopy(canonical_directory_copy(
+            definition: CanonicalResolvedDefinition::File(canonical_directory_copy(
                 &copy.definition,
             )?),
             resource_id: copy.resource_id.as_str().to_owned(),
         });
     }
+    Ok(hash_desired_entries(resources, format))
+}
+
+/// Hashes the full update selection's bound file definitions without observing Source content.
+pub(crate) fn desired_hash_from_bound_files<'a>(
+    tasks: impl IntoIterator<Item = &'a ResolvedTask>,
+    files: impl IntoIterator<
+        Item = (
+            &'a FullyQualifiedResourceId,
+            FileEffect,
+            &'a ResolvedPath,
+            &'a ResolvedPath,
+        ),
+    >,
+) -> Result<DesiredHash, CanonicalHashError> {
+    let mut entries = tasks
+        .into_iter()
+        .map(|task| CanonicalDesiredResource {
+            resource_id: task.resource_id().as_str().to_owned(),
+            definition: CanonicalResolvedDefinition::Task(CanonicalTaskDefinition::from_task(task)),
+        })
+        .collect::<Vec<_>>();
+    for (id, effect, source, target) in files {
+        if effect == FileEffect::DirectoryCopy {
+            DirectoryCopyDefinition::validate_paths(source, target)?;
+        }
+        entries.push(CanonicalDesiredResource {
+            resource_id: id.as_str().to_owned(),
+            definition: CanonicalResolvedDefinition::File(canonical_file_definition(
+                effect, source, target,
+            )?),
+        });
+    }
+    Ok(hash_desired_entries(entries, "loadout.resolved-desired.v8"))
+}
+
+fn hash_desired_entries(
+    mut resources: Vec<CanonicalDesiredResource<'_>>,
+    format: &'static str,
+) -> DesiredHash {
     resources.sort_by(|left, right| left.resource_id.cmp(&right.resource_id));
 
     let desired = CanonicalDesired { format, resources };
-    Ok(DesiredHash(sha256(&canonical_json(&desired))))
+    DesiredHash(sha256(&canonical_json(&desired)))
 }
 
 pub(super) fn canonical_json(value: &impl Serialize) -> Vec<u8> {
@@ -212,7 +263,7 @@ fn validate_hash(value: &str) -> Result<(), HashParseError> {
 }
 
 #[derive(Serialize)]
-struct CanonicalFileLink {
+struct CanonicalFileDefinition {
     #[serde(rename = "type")]
     resource_type: &'static str,
     target_path: String,
@@ -222,65 +273,25 @@ struct CanonicalFileLink {
     format: &'static str,
 }
 
-impl CanonicalFileLink {
-    fn from_resolved(resource: &ResolvedFileLink) -> Result<Self, CanonicalHashError> {
-        Ok(Self {
-            resource_type: "file",
-            target_path: resolved_path_utf8(resource.target_path())?,
-            operation: "link",
-            kind: "file",
-            source_path: resolved_path_utf8(resource.source_path())?,
-            format: RESOLVED_FILE_LINK_FORMAT,
-        })
-    }
-}
-
-#[derive(Serialize)]
-struct CanonicalFileCopy {
-    #[serde(rename = "type")]
-    resource_type: &'static str,
-    target_path: String,
-    operation: &'static str,
-    kind: &'static str,
-    source_path: String,
-    format: &'static str,
-}
-
-#[derive(Serialize)]
-struct CanonicalDirectoryLink {
-    #[serde(rename = "type")]
-    resource_type: &'static str,
-    target_path: String,
-    operation: &'static str,
-    kind: &'static str,
-    source_path: String,
-    format: &'static str,
-}
-
-impl CanonicalDirectoryLink {
-    fn from_resolved(resource: &ResolvedDirectoryLink) -> Result<Self, CanonicalHashError> {
-        Ok(Self {
-            resource_type: "file",
-            target_path: resolved_path_utf8(resource.target_path())?,
-            operation: "link",
-            kind: "directory",
-            source_path: resolved_path_utf8(resource.source_path())?,
-            format: RESOLVED_DIRECTORY_LINK_FORMAT,
-        })
-    }
-}
-
-impl CanonicalFileCopy {
-    fn from_resolved(resource: &ResolvedFileCopy) -> Result<Self, CanonicalHashError> {
-        Ok(Self {
-            resource_type: "file",
-            target_path: resolved_path_utf8(resource.target_path())?,
-            operation: "copy",
-            kind: "file",
-            source_path: resolved_path_utf8(resource.source_path())?,
-            format: RESOLVED_FILE_COPY_FORMAT,
-        })
-    }
+fn canonical_file_definition(
+    effect: FileEffect,
+    source: &ResolvedPath,
+    target: &ResolvedPath,
+) -> Result<CanonicalFileDefinition, CanonicalHashError> {
+    let (format, kind, operation) = match effect {
+        FileEffect::Link => (RESOLVED_FILE_LINK_FORMAT, "file", "link"),
+        FileEffect::Copy => (RESOLVED_FILE_COPY_FORMAT, "file", "copy"),
+        FileEffect::DirectoryLink => (RESOLVED_DIRECTORY_LINK_FORMAT, "directory", "link"),
+        FileEffect::DirectoryCopy => ("loadout.resolved-directory-copy.v1", "directory", "copy"),
+    };
+    Ok(CanonicalFileDefinition {
+        resource_type: "file",
+        target_path: resolved_path_utf8(target)?,
+        operation,
+        kind,
+        source_path: resolved_path_utf8(source)?,
+        format,
+    })
 }
 
 #[derive(Serialize)]
@@ -298,10 +309,7 @@ struct CanonicalDesiredResource<'a> {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum CanonicalResolvedDefinition<'a> {
-    FileLink(CanonicalFileLink),
-    FileCopy(CanonicalFileCopy),
-    DirectoryLink(CanonicalDirectoryLink),
-    DirectoryCopy(CanonicalFileCopy),
+    File(CanonicalFileDefinition),
     Task(CanonicalTaskDefinition<'a>),
 }
 
@@ -340,14 +348,24 @@ impl<'a> CanonicalDesiredResource<'a> {
     fn from_resolved(resource: &'a ResolvedResource) -> Result<Self, CanonicalHashError> {
         let definition = match resource {
             ResolvedResource::FileLink(resource) => {
-                CanonicalResolvedDefinition::FileLink(CanonicalFileLink::from_resolved(resource)?)
+                CanonicalResolvedDefinition::File(canonical_file_definition(
+                    FileEffect::Link,
+                    resource.source_path(),
+                    resource.target_path(),
+                )?)
             }
             ResolvedResource::FileCopy(resource) => {
-                CanonicalResolvedDefinition::FileCopy(CanonicalFileCopy::from_resolved(resource)?)
+                CanonicalResolvedDefinition::File(canonical_file_definition(
+                    FileEffect::Copy,
+                    resource.source_path(),
+                    resource.target_path(),
+                )?)
             }
             ResolvedResource::DirectoryLink(resource) => {
-                CanonicalResolvedDefinition::DirectoryLink(CanonicalDirectoryLink::from_resolved(
-                    resource,
+                CanonicalResolvedDefinition::File(canonical_file_definition(
+                    FileEffect::DirectoryLink,
+                    resource.source_path(),
+                    resource.target_path(),
                 )?)
             }
             ResolvedResource::Task(resource) => {
@@ -541,7 +559,7 @@ mod tests {
         let resource = file_link("base/git-config");
 
         assert_eq!(
-            canonical_json(&CanonicalFileLink::from_resolved(&resource).unwrap()),
+            canonical_json(&canonical_file_definition(FileEffect::Link, resource.source_path(), resource.target_path()).unwrap()),
             br#"{"format":"loadout.resolved-file-link.v1","kind":"file","operation":"link","source_path":"/home/example/dotfiles/git/config","target_path":"/home/example/.gitconfig","type":"file"}"#
         );
         assert_eq!(
@@ -566,7 +584,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            canonical_json(&CanonicalFileCopy::from_resolved(&resource).unwrap()),
+            canonical_json(&canonical_file_definition(FileEffect::Copy, resource.source_path(), resource.target_path()).unwrap()),
             br#"{"format":"loadout.resolved-file-copy.v1","kind":"file","operation":"copy","source_path":"/home/example/dotfiles/git/config","target_path":"/home/example/.copyconfig","type":"file"}"#
         );
         assert_eq!(
@@ -596,7 +614,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            canonical_json(&CanonicalDirectoryLink::from_resolved(&resource).unwrap()),
+            canonical_json(&canonical_file_definition(FileEffect::DirectoryLink, resource.source_path(), resource.target_path()).unwrap()),
             br#"{"format":"loadout.resolved-directory-link.v1","kind":"directory","operation":"link","source_path":"/home/example/dotfiles/nvim","target_path":"/home/example/.config/nvim","type":"file"}"#
         );
         assert_eq!(
@@ -622,7 +640,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            canonical_json(&CanonicalFileLink::from_resolved(&resource).unwrap()),
+            canonical_json(&canonical_file_definition(FileEffect::Link, resource.source_path(), resource.target_path()).unwrap()),
             br#"{"format":"loadout.resolved-file-link.v1","kind":"file","operation":"link","source_path":"C:\\Users\\Example\\Store\\git\\config","target_path":"C:\\Users\\Example\\.gitconfig","type":"file"}"#
         );
         assert_eq!(
@@ -750,6 +768,92 @@ mod tests {
             definition_hash(&resource).unwrap(),
             definition_hash(&file_link("base/git-config")).unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bound_update_hash_matches_materialized_desired_for_every_file_effect() {
+        use crate::domain::directory_copy::{TreeEntry, TreeEntryKind, TreeManifest};
+        use crate::domain::file_copy::ContentFingerprint;
+
+        let link = file_link("base/link");
+        let copy = ResolvedFileCopy::new(
+            FullyQualifiedResourceId::parse("base/copy").unwrap(),
+            ResolvedPath::new("/home/example/store/copy").unwrap(),
+            ResolvedPath::new("/home/example/copy").unwrap(),
+            ContentFingerprint::parse(format!("sha256:{}", "0".repeat(64))).unwrap(),
+        )
+        .unwrap();
+        let directory_link = ResolvedDirectoryLink::new(
+            FullyQualifiedResourceId::parse("base/directory-link").unwrap(),
+            ResolvedPath::new("/home/example/store/directory-link").unwrap(),
+            ResolvedPath::new("/home/example/directory-link").unwrap(),
+        )
+        .unwrap();
+        let tree = ResolvedDirectoryCopy {
+            resource_id: FullyQualifiedResourceId::parse("base/tree").unwrap(),
+            definition: DirectoryCopyDefinition::new(
+                ResolvedPath::new("/home/example/store/tree").unwrap(),
+                ResolvedPath::new("/home/example/tree").unwrap(),
+            )
+            .unwrap(),
+            source_tree: TreeManifest::from_observed_entries(vec![TreeEntry {
+                path: vec![],
+                kind: TreeEntryKind::Directory,
+            }])
+            .unwrap(),
+        };
+        let task = ResolvedTask::new(
+            FullyQualifiedResourceId::parse("base/task").unwrap(),
+            None,
+            process_execution("/bin/check", Some(15)),
+            TaskApply {
+                execution: process_execution("/bin/install", None),
+                capture: None,
+            },
+            TaskRemoval::Persistent,
+        );
+        let desired = ResolvedDesired::new(
+            ProfileId::parse("base").unwrap(),
+            [
+                ResolvedResource::from(link.clone()),
+                copy.clone().into(),
+                directory_link.clone().into(),
+                task.clone().into(),
+            ],
+        )
+        .unwrap();
+        let actual = desired_hash_from_bound_files(
+            [&task],
+            [
+                (
+                    &tree.resource_id,
+                    FileEffect::DirectoryCopy,
+                    &tree.definition.source_path,
+                    &tree.definition.target_path,
+                ),
+                (
+                    link.resource_id(),
+                    FileEffect::Link,
+                    link.source_path(),
+                    link.target_path(),
+                ),
+                (
+                    directory_link.resource_id(),
+                    FileEffect::DirectoryLink,
+                    directory_link.source_path(),
+                    directory_link.target_path(),
+                ),
+                (
+                    copy.resource_id(),
+                    FileEffect::Copy,
+                    copy.source_path(),
+                    copy.target_path(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(actual, desired_hash_v8(&desired, &[tree]).unwrap());
     }
 
     #[test]

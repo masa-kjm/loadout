@@ -53,6 +53,7 @@ impl ActionPhase {
             | ActionKind::RemoveDirectoryLink
             | ActionKind::RemoveTask
             | ActionKind::ReleaseTask => Self::RemoveOrForget,
+            ActionKind::UpdateTask => unreachable!("update actions have a separate schedule"),
         }
     }
 }

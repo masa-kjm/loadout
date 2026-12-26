@@ -486,6 +486,68 @@ fn adoption_uses_native_console_and_publishes_a_complete_batch() {
     }
 }
 
+#[test]
+fn update_uses_native_console_and_preserves_known() {
+    const TEST: &str = "update_uses_native_console_and_preserves_known";
+    const UPDATE_PROMPT: &str = "Apply this update?";
+    let Some(root) = std::env::var_os(FIXTURE_ENV) else {
+        with_console(TEST, "update");
+        return;
+    };
+    let root = Path::new(&root);
+    prepare(root);
+    let declaration: Value =
+        serde_json::from_slice(&fs::read(root.join(PROFILE)).unwrap()).unwrap();
+    let mut job = declaration["resources"]["job"].clone();
+    job.as_object_mut().unwrap().remove("depends_on");
+    fs::remove_file(root.join(TASK)).unwrap();
+    profile(root, json!({"job": job}));
+    let applied = child::run(
+        command(root, &["apply", "--yes", "--allow-observe"]),
+        &root.join("captures"),
+    );
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+
+    let before = fs::read(root.join(STATE)).unwrap();
+    let mut update = job["properties"]["apply"].clone();
+    update["run"]["script"]["source"]["path"] = json!("update tools.ps1");
+    update["run"]["script"]["arguments"] = json!(["next value"]);
+    job["properties"]["update"] = update;
+    fs::write(
+        root.join("store/update tools.ps1"),
+        "param([string] $Content)
+[IO.File]::WriteAllText([IO.Path]::Combine($PWD.Path, 'effect'), $Content)
+",
+    )
+    .unwrap();
+    profile(root, json!({"job": job}));
+
+    let console = Console::open();
+    let arguments = ["update", "--allow-observe"];
+    console.reset();
+    let mut declined = console.start(command(root, &arguments), true, true);
+    console.wait_for_prompt(&mut declined, UPDATE_PROMPT);
+    console.answer("n\r");
+    console.finish(declined, 2);
+    assert_eq!(fs::read(root.join(STATE)).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(root.join(TASK)).unwrap(),
+        "unexpected apply"
+    );
+
+    console.reset();
+    let mut confirmed = console.start(command(root, &arguments), true, true);
+    console.wait_for_prompt(&mut confirmed, UPDATE_PROMPT);
+    console.answer("y\r");
+    console.finish(confirmed, 0);
+    assert_eq!(fs::read_to_string(root.join(TASK)).unwrap(), "next value");
+    assert_eq!(fs::read(root.join(STATE)).unwrap(), before);
+}
+
 fn test_command(name: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(["--exact", name, "--nocapture"]);

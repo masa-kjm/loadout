@@ -113,6 +113,25 @@ fn running_operation(
     operation
 }
 
+fn adopted_known(action: &TaskActionRecord) -> TaskKnownMember {
+    let final_effect = action.final_effect.as_ref().unwrap();
+    TaskKnownMember {
+        definition_hash: action.definition_hash.clone(),
+        effect: TaskKnownEffect {
+            kind: final_effect.kind,
+            environment_config: final_effect.environment_config.clone(),
+            observe_hash: final_effect.observe_hash.clone(),
+            observe: Some(final_effect.observe.clone()),
+            effect_key: final_effect.effect_key.clone(),
+            artifact: final_effect.artifact.clone(),
+            removal: final_effect.removal.clone(),
+            managed_data: BTreeMap::new(),
+            origin: TaskKnownOrigin::Adoption,
+            resolution_id: None,
+        },
+    }
+}
+
 fn forget(document: &mut TaskStateDocument, operation_id: &str, resource_id: &str) {
     document
         .resolve_action_with_id(
@@ -210,7 +229,7 @@ fn legacy_phase_skip_audit_replays_unchanged_in_both_state_generations() {
 }
 
 #[test]
-fn adjacent_migrations_preserve_known_topology_artifacts_and_both_audit_generations() {
+fn adjacent_migrations_preserve_known_topology_artifacts_and_audit_generations() {
     use crate::domain::file_link::ResolvedFileLink;
     use crate::domain::known::{AppliedBarrier, KnownFileLink, KnownResource};
     use crate::migration::{MigrationFacade, MigrationRequest};
@@ -316,11 +335,11 @@ fn adjacent_migrations_preserve_known_topology_artifacts_and_both_audit_generati
             Some(8),
         ))
         .unwrap();
-    let current_request = MigrationRequest::new(context, 9);
+    let schema_nine_request = MigrationRequest::new(context.clone(), 9);
     let active = document.snapshot_bytes().unwrap();
     std::fs::write(&path, &active).unwrap();
     assert!(
-        MigrationFacade::present(&current_request)
+        MigrationFacade::present(&schema_nine_request)
             .unwrap_err()
             .to_string()
             .contains("active operation")
@@ -335,20 +354,64 @@ fn adjacent_migrations_preserve_known_topology_artifacts_and_both_audit_generati
     )
     .unwrap();
     std::fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+    let presentation = MigrationFacade::present(&schema_nine_request).unwrap();
+    MigrationFacade::execute(schema_nine_request, &presentation).unwrap();
+    expected["schema_version"] = json!(9);
+    let actual = std::fs::read(&path).unwrap();
+    let mut decoded = TaskStateDocument::decode_schema_nine(&actual, &state).unwrap();
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), expected);
+
+    let candidate = running_operation(&state, "adoption-fixture", &["root/adopted"], Some(9));
+    let adopted = adopted_known(candidate.task_action("root/adopted").unwrap());
+    let adopted_artifact = state
+        .join(&adopted.effect.artifact.path)
+        .join("manifest.json");
+    let adopted_artifact_bytes = std::fs::read(&adopted_artifact).unwrap();
+    decoded
+        .set_task_known("root/adopted", Some(adopted))
+        .unwrap();
+
+    // A new schema-9 audit joins the preserved schema-7 and schema-8 history.
+    decoded
+        .set_operation(running_operation(
+            &state,
+            "schema-nine",
+            &["root/nine"],
+            Some(9),
+        ))
+        .unwrap();
+    let current_request = MigrationRequest::new(context, 10);
+    let active = decoded.snapshot_bytes().unwrap();
+    std::fs::write(&path, &active).unwrap();
+    assert!(
+        MigrationFacade::present(&current_request)
+            .unwrap_err()
+            .to_string()
+            .contains("active operation")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), active);
+
+    forget(&mut decoded, "schema-nine", "root/nine");
+    let mut expected = serde_json::to_value(decoded).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
     let presentation = MigrationFacade::present(&current_request).unwrap();
     MigrationFacade::execute(current_request, &presentation).unwrap();
-    expected["schema_version"] = json!(9);
+    expected["schema_version"] = json!(10);
     let actual = std::fs::read(path).unwrap();
     let decoded = TaskStateDocument::decode(&actual, &state).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
     assert_eq!(std::fs::read(artifact).unwrap(), artifact_bytes);
     assert_eq!(
+        std::fs::read(adopted_artifact).unwrap(),
+        adopted_artifact_bytes
+    );
+    assert_eq!(
         std::fs::read_to_string(directory.0.join("profiles/root.yaml")).unwrap(),
-        "schema_version: 9\nid: root\nresources: {}\n"
+        "schema_version: 10\nid: root\nresources: {}\n"
     );
     assert_eq!(
         std::fs::read_to_string(directory.0.join("profiles/ahead.yaml")).unwrap(),
-        "schema_version: 9 # keep\nid: ahead\nresources: {}\n"
+        "schema_version: 10 # keep\nid: ahead\nresources: {}\n"
     );
 }
 
@@ -692,27 +755,17 @@ fn closed_mixed_audit_replays_tree_skips_and_preserves_staged_facts() {
 }
 
 #[test]
-fn adopted_task_provenance_is_limited_to_schema_nine_known_premises() {
+fn adopted_task_provenance_is_limited_to_supported_known_premises() {
     let directory = Directory::new();
     let mut document = TaskStateDocument::empty();
-    let mut operation = running_operation(&directory.0, "changing", &["root/a"], Some(9));
+    let mut operation = running_operation(
+        &directory.0,
+        "changing",
+        &["root/a"],
+        Some(CURRENT_MANAGED_GENERATION),
+    );
     let action = operation.task_action_mut("root/a").unwrap();
-    let effect = action.final_effect.as_ref().unwrap();
-    let adopted = TaskKnownMember {
-        definition_hash: action.definition_hash.clone(),
-        effect: TaskKnownEffect {
-            kind: effect.kind,
-            environment_config: effect.environment_config.clone(),
-            observe_hash: effect.observe_hash.clone(),
-            observe: Some(effect.observe.clone()),
-            effect_key: effect.effect_key.clone(),
-            artifact: effect.artifact.clone(),
-            removal: effect.removal.clone(),
-            managed_data: BTreeMap::new(),
-            origin: TaskKnownOrigin::Adoption,
-            resolution_id: None,
-        },
-    };
+    let adopted = adopted_known(action);
     document
         .set_task_known("root/a", Some(adopted.clone()))
         .unwrap();
@@ -785,7 +838,7 @@ fn adopted_task_provenance_is_limited_to_schema_nine_known_premises() {
     );
     assert_eq!(
         closed["manual_resolutions"][0]["resolution_context"]["operation_schema_version"],
-        9
+        CURRENT_MANAGED_GENERATION
     );
     for generation in [7, 8] {
         let mut corrupted = closed.clone();

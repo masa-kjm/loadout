@@ -1,6 +1,6 @@
 # User Guide
 
-This guide walks through a first setup and common commands. The [specifications](specs/README.md) define the exact behavior and safety rules. The examples use the current schema 9 contract. For an earlier binary, use the documentation for that release.
+This guide walks through a first setup and common commands. The [specifications](specs/README.md) define the exact behavior and safety rules. The examples use the current schema 10 contract. For an earlier binary, use the documentation for that release.
 
 ## Start a New Configuration
 
@@ -20,7 +20,7 @@ You can check the selected configuration with `loadout config path`. If you pref
 Place a regular file named `example.txt` beside `.loadout/`, then put this declaration in `.loadout/profiles/base.yaml`:
 
 ```yaml
-schema_version: 9
+schema_version: 10
 id: base
 resources:
   example:
@@ -81,7 +81,7 @@ Define a resource in `loadout-config/profiles/workstation.yaml` with `source: { 
 A reusable profile can declare typed parameters. For example, `.loadout/profiles/shared-file.yaml` can use strings for its source and target paths:
 
 ```yaml
-schema_version: 9
+schema_version: 10
 id: shared-file
 parameters:
   source-path: string
@@ -99,7 +99,7 @@ resources:
 A root profile can include it twice with different bindings:
 
 ```yaml
-schema_version: 9
+schema_version: 10
 id: base
 stages:
   source: { after: [] }
@@ -134,7 +134,7 @@ To use a child that names phases on its own, create a dedicated root profile tha
 As a separate example, use `depends_on` for one resource that must follow another. Use stages when a group must follow another group. This profile applies `git-ignore` after `git-config`, then applies `editor-config` after the `files` stage:
 
 ```yaml
-schema_version: 9
+schema_version: 10
 id: base
 stages:
   files: { after: [] }
@@ -217,10 +217,50 @@ loadout resource list --known --format json
 loadout config list --format json
 ```
 
-JSON includes every row, so use `--verbose` only with text. Read the command's exit status alongside stdout. A blocked plan returns `2` with a report, and an unavailable observation can return `1` with a partial `status` or `diff` report. A failure before a report is available leaves stdout empty. When a report is available, stdout contains one JSON object with `format_version` set to `1`. Prompts and warnings go to stderr.
+JSON includes every row, so use `--verbose` only with text. Read the command's exit status alongside stdout. A blocked plan returns `2` with a report, and an unavailable observation can return `1` with a partial `status` or `diff` report. A failure before a report is available leaves stdout empty. When a report is available, stdout contains one JSON object with `format_version` set to `4`. Prompts and warnings go to stderr.
 
 Task observation permissions apply in either format. In an interactive terminal, deny, allow once, or save approval permanently. For a non-interactive run, use `--allow-observe` to grant permission for that invocation. Only the permanent choice saves approval, and Loadout saves it before the observe command starts. See [CLI Output](specs/cli.md#output) and [Task Observation](specs/task.md#hashes-and-observation).
 
 ### Migrate older configurations
 
 If your existing profile or state files use an older supported schema, run `loadout migrate --config <path>` before normal lifecycle commands. Migration previews the complete document inventory and any broader phase ordering before confirmation. A schema-5 state can advance to schema 6 only without an active operation or recorded topology. If it rejects nonempty topology, finish old-schema removal and recovery until both recorded topology arrays are empty; do not edit state by hand. If it rejects ambiguous child phases or qualified dependencies, reorganize the affected root phases or parent dependency declarations, then rerun migration. See [Migration](specs/migration.md).
+
+## Update Managed Tasks
+
+For an existing schema-9 environment, preview the explicit migration against its configuration and accept it before using schema 10:
+
+```sh
+loadout migrate --config ./.loadout/config.yaml
+```
+
+To add a declared update, add an `update` mapping under the properties of an already managed task without apply capture. For example, a tool provider may supply a command that refreshes an installation within the version range already enforced by observe:
+
+```yaml
+update:
+  run:
+    process:
+      executable: /opt/tools/bin/tool-manager
+      arguments: [refresh, my-tool]
+  working_directory: "~/tools"
+  timeout_seconds: 120
+```
+
+Use an executable and arguments supplied by the task's author. The author must ensure the old removal contract remains valid after the refresh and that the update leaves other resources and Loadout control data alone. Adding or changing this mapping keeps the existing task definition and observe approval.
+
+Preview the ordered batch and confirm execution separately:
+
+```sh
+loadout update --dry-run --allow-observe
+loadout update --allow-observe
+```
+
+The preview can run approved observe commands. Loadout takes no exclusive lock and writes no files during preview. Use `--yes` for execution in a non-interactive session. Previous operations block both forms until handled through the normal recovery path.
+
+After an interrupted or uncertain update, identify its operation and action IDs using `loadout status` or `loadout diff`. Ordinary `apply` can recover a saved verified outcome without rerunning the update. If the outcome is uncertain, preview the available state resolution:
+
+```sh
+loadout resolve <operation-id> <action-id>
+loadout resolve <operation-id> <action-id> --as keep-known
+```
+
+Choose `keep-known` only after checking that the old management and removal contracts still hold. Loadout requires an approved matching observation and records that judgment in the audit. See [Managed Task Updates](specs/update.md) for the complete contract.

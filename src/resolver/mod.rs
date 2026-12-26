@@ -37,8 +37,8 @@ pub(crate) mod claims;
 #[allow(dead_code)]
 pub(crate) mod directory_copy;
 mod task;
-use task::ResolvedTaskInput;
-pub(crate) use task::{TaskSourceProof, TaskSourceRole};
+use task::{BoundTaskUpdate, ResolvedTaskInput};
+pub(crate) use task::{PinnedTaskUpdate, TaskSourceProof, TaskSourceRole};
 
 /// Canonical Desired state and the source proofs needed to execute it safely.
 ///
@@ -50,6 +50,7 @@ pub(crate) struct ResolvedApplyInput {
     verified_sources: BTreeMap<FullyQualifiedResourceId, VerifiedSource>,
     verified_directory_sources: BTreeMap<FullyQualifiedResourceId, VerifiedDirectorySource>,
     verified_task_sources: BTreeMap<FullyQualifiedResourceId, Vec<TaskSourceProof>>,
+    task_updates: BTreeMap<FullyQualifiedResourceId, BoundTaskUpdate>,
     task_artifact_exclusions: Vec<ResolvedPath>,
 }
 
@@ -76,6 +77,21 @@ impl ResolvedApplyInput {
         &self,
     ) -> &BTreeMap<FullyQualifiedResourceId, Vec<TaskSourceProof>> {
         &self.verified_task_sources
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task_update_ids(&self) -> impl Iterator<Item = &FullyQualifiedResourceId> {
+        self.task_updates.keys()
+    }
+
+    pub(crate) fn pin_task_update(
+        &self,
+        resource_id: &FullyQualifiedResourceId,
+    ) -> Result<Option<PinnedTaskUpdate>, ResolverError> {
+        self.task_updates
+            .get(resource_id)
+            .map(|update| update.pin(resource_id))
+            .transpose()
     }
 
     pub(crate) fn task_artifact_exclusions(&self) -> impl Iterator<Item = &Path> {
@@ -112,6 +128,7 @@ impl ResolvedApplyInput {
             verified_sources,
             verified_directory_sources: BTreeMap::new(),
             verified_task_sources: BTreeMap::new(),
+            task_updates: BTreeMap::new(),
             task_artifact_exclusions: Vec::new(),
         }
     }
@@ -834,6 +851,7 @@ fn build_apply_input(
     let mut verified_sources = BTreeMap::new();
     let mut verified_directory_sources = BTreeMap::new();
     let mut verified_task_sources = BTreeMap::new();
+    let mut task_updates = BTreeMap::new();
     for resource in resources {
         let (resolved, proof) = resource?;
         match proof {
@@ -849,6 +867,9 @@ fn build_apply_input(
     }
     for task in tasks {
         verified_task_sources.insert(task.resource.resource_id().clone(), task.proofs);
+        if let Some(update) = task.update {
+            task_updates.insert(task.resource.resource_id().clone(), update);
+        }
         resolved_resources.push(task.resource.into());
     }
     let desired = ResolvedDesired::new(root_profile, resolved_resources)
@@ -860,6 +881,7 @@ fn build_apply_input(
         verified_sources,
         verified_directory_sources,
         verified_task_sources,
+        task_updates,
         task_artifact_exclusions,
     })
 }
@@ -873,13 +895,7 @@ pub(crate) fn resolve_with_tasks(
     resolve_for_apply_impl(context, environment, selected_root_profile, true)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FileEffect {
-    Link,
-    Copy,
-    DirectoryLink,
-    DirectoryCopy,
-}
+pub(crate) use crate::domain::desired::FileEffect;
 
 struct BoundFileResource {
     resource_id: FullyQualifiedResourceId,
@@ -4006,7 +4022,7 @@ mod tests {
         workspace.write(
             "profiles/part.yaml",
             r#"
-schema_version: 9
+schema_version: 10
 id: part
 parameters: { kind: string, operation: string, source: string, target: string }
 resources:
@@ -4020,7 +4036,7 @@ resources:
 "#,
         );
         let profile = r#"
-schema_version: 9
+schema_version: 10
 id: root
 stages: { first: { after: [] }, second: { after: [first] } }
 includes:
@@ -4128,7 +4144,7 @@ resource_dependencies: [{ before: before, after: nested/config }]
         let profile = |tree: &str, file: &str| {
             format!(
                 r#"
-schema_version: 9
+schema_version: 10
 id: base
 resources:
   file:
@@ -4174,7 +4190,7 @@ resources:
         let workspace = TestWorkspace::new();
         workspace.write(
             "home/profile-area/profiles/unselected.yaml",
-            "schema_version: 9\nid: unselected\nresources: {}\n",
+            "schema_version: 10\nid: unselected\nresources: {}\n",
         );
         let context = ResolverContext::new(
             workspace.path("home"),
@@ -4192,7 +4208,7 @@ resources:
         let write_profile = |target| {
             workspace.write("home/profiles/base.yaml", &format!(
             r#"
-schema_version: 9
+schema_version: 10
 id: base
 resources:
   tree:

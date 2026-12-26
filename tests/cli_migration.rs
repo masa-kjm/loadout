@@ -14,7 +14,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -111,7 +111,7 @@ impl Fixture {
             ),
             5 => "{\"schema_version\":5,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
             6 => "{\"schema_version\":6,\"resources\":{},\"applied_lifecycle_topology\":{\"current\":[],\"historical\":[]},\"active_operation\":null}".to_owned(),
-            7..=9 => format!(
+            7..=10 => format!(
                 "{{\"schema_version\":{generation},\"resources\":{{}},\"applied_lifecycle_topology\":{{\"current\":[],\"historical\":[]}},\"active_operation\":null,\"manual_resolutions\":[]}}"
             ),
             _ => panic!("unsupported fixture generation"),
@@ -133,19 +133,26 @@ fn current_operation(mut operation: serde_json::Value) -> serde_json::Value {
 
 fn snapshot_into(root: &Path, path: &Path, snapshot: &mut BTreeMap<PathBuf, Vec<u8>>) {
     let metadata = fs::symlink_metadata(path).unwrap();
-    if metadata.is_dir() {
-        snapshot.insert(
-            path.strip_prefix(root).unwrap().to_path_buf(),
-            b"directory".to_vec(),
-        );
+    let relative = path.strip_prefix(root).unwrap().to_path_buf();
+    #[cfg(windows)]
+    let is_link = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let is_link = metadata.file_type().is_symlink();
+    if is_link {
+        let target = fs::read_link(path).unwrap();
+        let mut entry = b"link\0".to_vec();
+        entry.extend_from_slice(target.as_os_str().as_encoded_bytes());
+        snapshot.insert(relative, entry);
+    } else if metadata.is_dir() {
+        snapshot.insert(relative, b"directory".to_vec());
         for entry in fs::read_dir(path).unwrap() {
             snapshot_into(root, &entry.unwrap().path(), snapshot);
         }
     } else {
-        snapshot.insert(
-            path.strip_prefix(root).unwrap().to_path_buf(),
-            fs::read(path).unwrap(),
-        );
+        snapshot.insert(relative, fs::read(path).unwrap());
     }
 }
 
@@ -379,6 +386,115 @@ fn target_four_rejects_newer_document_before_writing() {
         "--yes",
     ]);
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn schema_ten_migration_accepts_absent_state_and_compatible_mixed_profiles() {
+    for state_generation in [None, Some(9)] {
+        let fixture = Fixture::new();
+        let profile = fixture.root.join("portable/profiles/base.yaml");
+        let state_path = fixture.root.join("state/loadout/state.json");
+        let expected_profile = "{ schema_version: 10, id: base, resources: {} } # keep\n";
+        fs::write(
+            &profile,
+            expected_profile.replace("version: 10", "version: 9"),
+        )
+        .unwrap();
+        fixture.profile("ahead", 10);
+        let ahead = fixture.root.join("portable/profiles/ahead.yaml");
+        let ahead_before = fs::read(&ahead).unwrap();
+        let old_state = if let Some(generation) = state_generation {
+            fixture.state(generation);
+            Some(
+                serde_json::from_slice::<serde_json::Value>(&fs::read(&state_path).unwrap())
+                    .unwrap(),
+            )
+        } else {
+            fs::remove_file(&state_path).unwrap();
+            None
+        };
+
+        let output = fixture.run(&["migrate", "--config", "../portable/config.yaml", "--yes"]);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        assert_eq!(fs::read_to_string(profile).unwrap(), expected_profile);
+        assert_eq!(fs::read(ahead).unwrap(), ahead_before);
+        if let Some(mut old_state) = old_state {
+            old_state["schema_version"] = serde_json::json!(10);
+            let migrated: serde_json::Value =
+                serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
+            assert_eq!(migrated, old_state);
+        } else {
+            assert!(!state_path.exists());
+            assert!(!fixture.root.join("state/loadout/state.lock").exists());
+        }
+    }
+}
+
+#[test]
+fn schema_ten_migration_rejects_active_state_and_incompatible_update_input() {
+    let fixture = Fixture::new();
+    fixture.state(9);
+    fixture.profile("base", 9);
+    let state_path = fixture.root.join("state/loadout/state.json");
+    let old = fs::read(&state_path).unwrap();
+    let mut active: serde_json::Value = serde_json::from_slice(&old).unwrap();
+    active["active_operation"] = serde_json::json!({"id": "unfinished"});
+    fs::write(&state_path, serde_json::to_vec(&active).unwrap()).unwrap();
+    let migrate = || fixture.run(&["migrate", "--config", "../portable/config.yaml", "--yes"]);
+    let before = fixture.snapshot();
+    let output = migrate();
+    assert_ne!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(
+        text(&output).contains("active operation"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(fixture.snapshot(), before);
+    fs::write(&state_path, old).unwrap();
+
+    let profile = fixture.root.join("portable/profiles/base.yaml");
+    let task_profile = r#"schema_version: 10
+id: base
+resources:
+  tools:
+    type: task
+    properties:
+      observe:
+        run: { process: { executable: never-run-observe, arguments: [] } }
+        working_directory: ~/
+      apply:
+        run: { process: { executable: never-run-apply, arguments: [] } }
+        working_directory: ~/
+      update:
+        run: { process: { executable: never-run-update, arguments: [] } }
+        working_directory: ~/
+      persistent: true
+"#;
+    fs::write(&profile, task_profile).unwrap();
+    let before = fixture.snapshot();
+    let output = migrate();
+    assert_ne!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(
+        text(&output).contains("task properties.update requires profile schema 10"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(fixture.snapshot(), before);
+
+    fs::remove_file(state_path).unwrap();
+    fs::write(
+        profile,
+        task_profile.replace(
+            "executable: never-run-update, arguments: []",
+            "executable: never-run-update, arguments: [{ parameter: missing }]",
+        ),
+    )
+    .unwrap();
+    let before = fixture.snapshot();
+    let output = migrate();
+    assert_ne!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(text(&output).contains("missing"), "{}", text(&output));
     assert_eq!(fixture.snapshot(), before);
 }
 

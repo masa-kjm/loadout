@@ -133,3 +133,4 @@ mod schema_5_to_6;
 mod schema_6_to_7;
 mod schema_7_to_8;
 mod schema_8_to_9;
+mod schema_9_to_10;

@@ -41,6 +41,7 @@ pub(crate) enum ActionKind {
     RunTask,
     RemoveTask,
     ReleaseTask,
+    UpdateTask,
     Noop,
 }
 
@@ -700,6 +701,7 @@ impl PlannedResourceAction {
             | ActionKind::ReplaceDirectoryLink
             | ActionKind::RelocateDirectoryLink
             | ActionKind::ReplaceDirectoryCopy => ActionRole::CurrentChange,
+            ActionKind::UpdateTask => unreachable!("update actions have a separate planner"),
             ActionKind::ReplaceOwnership | ActionKind::ReplaceEffect => ActionRole::CurrentHandoff,
             ActionKind::RemoveLink
             | ActionKind::RemoveCopy

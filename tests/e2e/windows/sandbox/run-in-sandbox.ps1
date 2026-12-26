@@ -246,12 +246,12 @@ function Invoke-Case([string]$Name) {
             Assert-That ($old.schema_version -eq 7 -and $null -eq $old.active_operation) 'Expected schema 7 Known'
             $paths = @($env:USERPROFILE, (Join-Path $configRoot 'stores'))
             $before = Get-Snapshot $paths
-            [void](Invoke-Loadout 0 $binary @('migrate', '--config', $config, '--to-schema', '9', '--yes'))
+            [void](Invoke-Loadout 0 $binary @('migrate', '--config', $config, '--to-schema', '10', '--yes'))
             $new = Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json
-            Assert-That ($new.schema_version -eq 9 -and $null -eq $new.active_operation -and
-                (Get-Content -Raw -LiteralPath $profileFile) -match '(?m)^schema_version: 9\r?$') 'Migration did not update both schemas'
+            Assert-That ($new.schema_version -eq 10 -and $null -eq $new.active_operation -and
+                (Get-Content -Raw -LiteralPath $profileFile) -match '(?m)^schema_version: 10\r?$') 'Migration did not update both schemas'
             Assert-That ((Get-KnownFileLink $new) -ceq (Get-KnownFileLink $old)) 'Migration changed Known ownership'
-            $script:report = 3
+            $script:report = 4
             Assert-Known
             Assert-Plan (Invoke-Plan) 'noop'
             Assert-That ((Get-Snapshot $paths) -ceq $before) 'Migration changed the target or store'
@@ -288,7 +288,7 @@ try {
         Assert-That (($fixture -eq 'current' -and $version -ceq $settings.current) -or
             ($fixture -eq 'schema7' -and $version -ceq '0.10.4')) "Unsupported scenario fixture/version: $($settings.scenario)/$fixture/$version"
     }
-    $script:report = 3
+    $script:report = 4
     if ($fixture -eq 'schema7') {
         Copy-Item -LiteralPath (Join-Path $work 'schema7.yaml') -Destination (Join-Path $work 'fixture\profiles\workstation.yaml') -Force
         $script:report = 1

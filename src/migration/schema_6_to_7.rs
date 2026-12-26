@@ -10,7 +10,8 @@ const TO: u32 = 7;
 
 pub(crate) fn validate_schema_six_profile(source: &str) -> Result<(), String> {
     validate_schema_six_file_shape(source)?;
-    let candidate = replace_profile_version(source, FROM, TO)?;
+    let candidate = super::schema_4_to_5::replace_root_schema_version(source, FROM, TO)
+        .map_err(|error| error.to_string())?;
     ProfileDeclaration::parse_schema_seven(&candidate)
         .map(|_| ())
         .map_err(|error| format!("invalid schema-6 profile: {error}"))
@@ -42,16 +43,8 @@ fn validate_schema_six_file_shape(source: &str) -> Result<(), String> {
 
 pub(crate) fn convert_profile(source: &str) -> Result<String, String> {
     validate_schema_six_profile(source)?;
-    replace_profile_version(source, FROM, TO)
-}
-
-fn replace_profile_version(source: &str, from: u32, to: u32) -> Result<String, String> {
-    super::schema_4_to_5::replace_root_schema_version(
-        source,
-        char::from_digit(from, 10).expect("single-digit generation"),
-        char::from_digit(to, 10).expect("single-digit generation"),
-    )
-    .map_err(|error| error.to_string())
+    super::schema_4_to_5::replace_root_schema_version(source, FROM, TO)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn validate_schema_six_state(source: &[u8]) -> Result<(), String> {

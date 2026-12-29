@@ -15,7 +15,7 @@ use rustix::io::Errno;
 pub(super) use super::unix_mutation::{
     create_directory, create_file, delete_handle, publish_child, remove_child,
 };
-use super::{EntryError, MountIdentity, UnsafeTreeEntry};
+use super::{EntryError, EntryIdentity, MountIdentity, UnsafeTreeEntry};
 
 pub(super) fn require_mutation_capability(directory: &File, write: bool) -> io::Result<()> {
     let volume = local_apfs(directory)?;
@@ -167,6 +167,31 @@ pub(super) fn open_child(parent: &File, name: &OsStr) -> Result<File, EntryError
         require_nodev(&volume)?;
     }
     Ok(file)
+}
+
+/// Reads a regular claim's identity without opening its payload.
+pub(super) fn inspect_regular_claim(
+    parent: &File,
+    name: &OsStr,
+) -> Result<Option<EntryIdentity>, EntryError> {
+    let metadata = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(metadata) => metadata,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(open_error(error)),
+    };
+    if FileType::from_raw_mode(metadata.st_mode) != FileType::RegularFile {
+        return Ok(None);
+    }
+    let parent_mount = verify_volume(parent)?;
+    if metadata.st_dev as u64 != parent_mount.native_id {
+        return Err(EntryError::Unsafe(UnsafeTreeEntry::MountBoundary));
+    }
+    if metadata.st_nlink != 1 {
+        return Err(EntryError::Unsafe(UnsafeTreeEntry::MultipleLinks));
+    }
+    Ok(Some(EntryIdentity {
+        id: (parent_mount.native_id, metadata.st_ino),
+    }))
 }
 
 fn open_error(error: Errno) -> EntryError {

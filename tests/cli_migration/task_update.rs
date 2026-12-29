@@ -1111,6 +1111,13 @@ test -f effect"#,
         });
         let deadline = Instant::now() + Duration::from_secs(8);
         while !fixture.root.join("home/observe-waiting").is_file() {
+            if execution.is_finished() {
+                let output = execution.join().unwrap();
+                panic!(
+                    "update exited before the candidate observe paused: {}",
+                    text(&output)
+                );
+            }
             assert!(
                 Instant::now() < deadline,
                 "candidate observe did not reach the running action"

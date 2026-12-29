@@ -103,6 +103,22 @@ impl TreeHandle {
         Self::check(platform::open_child(&self.file, name)?)
     }
 
+    /// Provides a no-follow regular-file identity for claim inspection when required by the platform.
+    pub(crate) fn inspect_regular_claim(
+        &self,
+        name: &OsStr,
+    ) -> Result<Option<EntryIdentity>, EntryError> {
+        #[cfg(target_os = "macos")]
+        {
+            macos::inspect_regular_claim(&self.file, name)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = name;
+            Ok(None)
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn open_writable_directory(&self, name: &OsStr) -> Result<Self, EntryError> {
         Self::check(super::windows::open_writable_tree_directory(

@@ -24,6 +24,12 @@ pub(crate) struct ClaimIssue {
     pub(crate) kind: ClaimIssueKind,
 }
 
+#[derive(Clone, Copy)]
+enum ClaimAccess {
+    Execution,
+    ReadOnly,
+}
+
 impl ClaimContext {
     pub(crate) fn lexical_issues(&self) -> Vec<ClaimIssue> {
         self.files
@@ -65,12 +71,18 @@ impl ClaimContext {
             file,
             self.relevant_files(file),
             file.kind.tree() || file.kind.temporary(),
+            ClaimAccess::Execution,
         )
     }
 
     /// An unmanaged effect needs proof against every file and protected claim.
     pub(crate) fn verify_adoption_claim(&self, file: &FileClaim) -> Result<(), ClaimIssue> {
-        self.verify_claim(file, self.files.iter().filter(|other| *other != file), true)
+        self.verify_claim(
+            file,
+            self.files.iter().filter(|other| *other != file),
+            true,
+            ClaimAccess::Execution,
+        )
     }
 
     /// File prerequisites need exact no-follow evidence and keep all other Target claims lexical.
@@ -87,6 +99,7 @@ impl ClaimContext {
             file,
             competitors().filter(|other| required.contains(&other.resource_id)),
             true,
+            ClaimAccess::ReadOnly,
         )
     }
 
@@ -95,6 +108,7 @@ impl ClaimContext {
         file: &'a FileClaim,
         competitors: impl Iterator<Item = &'a FileClaim>,
         check_protected: bool,
+        access: ClaimAccess,
     ) -> Result<(), ClaimIssue> {
         if !self.files.contains(file) {
             return Err(issue(
@@ -112,13 +126,13 @@ impl ClaimContext {
         }
         let path = file.path.as_path();
         let first = self
-            .trace(path)
+            .trace(path, access)
             .map_err(|()| issue(file, path, ClaimIssueKind::Unavailable))?;
         let mut file_traces = Vec::new();
         for other in files {
             let other_path = other.path.as_path();
             let second = self
-                .trace(other_path)
+                .trace(other_path, access)
                 .map_err(|()| issue(file, other_path, ClaimIssueKind::Unavailable))?;
             compare(file, other_path, &first, &second, true)?;
             file_traces.push((other_path, second));
@@ -127,7 +141,7 @@ impl ClaimContext {
         if check_protected {
             for other in &self.protected {
                 let pair = self
-                    .trace_protected_pair(path, other)
+                    .trace_protected_pair(path, other, access)
                     .map_err(|()| issue(file, &other.declared, ClaimIssueKind::Unavailable))?;
                 compare(file, &other.declared, &pair.0, &pair.1, other.directory)?;
                 protected_traces.push((other, pair));
@@ -137,12 +151,12 @@ impl ClaimContext {
             .into_iter()
             .chain(std::iter::once((path, first)))
         {
-            if self.trace(other).as_ref() != Ok(&before) {
+            if self.trace(other, access).as_ref() != Ok(&before) {
                 return Err(issue(file, other, ClaimIssueKind::Unavailable));
             }
         }
         for (other, before) in protected_traces {
-            if self.trace_protected_pair(path, other).as_ref() != Ok(&before) {
+            if self.trace_protected_pair(path, other, access).as_ref() != Ok(&before) {
                 return Err(issue(file, &other.declared, ClaimIssueKind::Unavailable));
             }
         }
@@ -153,12 +167,14 @@ impl ClaimContext {
     pub(crate) fn verify_reserved_absence(&self, file: &FileClaim) -> Result<(), ClaimIssue> {
         let path = file.path.as_path();
         let failure = || issue(file, path, ClaimIssueKind::Unavailable);
-        let first = self.trace(path).map_err(|()| failure())?;
+        let first = self
+            .trace(path, ClaimAccess::Execution)
+            .map_err(|()| failure())?;
         if !first
             .absent
             .as_ref()
             .is_some_and(|(_, suffix)| suffix.components().count() == 1)
-            || self.trace(path).as_ref() != Ok(&first)
+            || self.trace(path, ClaimAccess::Execution).as_ref() != Ok(&first)
         {
             return Err(failure());
         }
@@ -169,6 +185,7 @@ impl ClaimContext {
         &self,
         target: &Path,
         other: &ProtectedClaim,
+        access: ClaimAccess,
     ) -> Result<(Trace, Trace), ()> {
         let bind = || {
             if other.store {
@@ -186,8 +203,8 @@ impl ClaimContext {
             .ancestors()
             .find(|prefix| prefix.is_absolute() && physical.as_path().starts_with(prefix))
             .ok_or(())?;
-        let target = trace(root, target, true)?;
-        let trace = trace(root, physical.as_path(), false)?;
+        let target = trace(root, target, true, access)?;
+        let trace = trace(root, physical.as_path(), false, access)?;
         if bind()? != physical {
             return Err(());
         }
@@ -200,11 +217,11 @@ impl ClaimContext {
         Ok((target, trace))
     }
 
-    fn trace(&self, path: &Path) -> Result<Trace, ()> {
+    fn trace(&self, path: &Path, access: ClaimAccess) -> Result<Trace, ()> {
         if canonical(self.declared_home.as_path())? != self.canonical_home {
             return Err(());
         }
-        trace(self.canonical_home.as_path(), path, true)
+        trace(self.canonical_home.as_path(), path, true, access)
     }
 }
 
@@ -242,7 +259,12 @@ struct Trace {
     absent: Option<(EntryIdentity, PathBuf)>,
 }
 
-fn trace(root: &Path, path: &Path, allow_terminal_link: bool) -> Result<Trace, ()> {
+fn trace(
+    root: &Path,
+    path: &Path,
+    allow_terminal_link: bool,
+    access: ClaimAccess,
+) -> Result<Trace, ()> {
     let mut parent = TreeHandle::open_anchor(root).map_err(|_| ())?;
     let relative = path.strip_prefix(root).map_err(|_| ())?;
     let mut trace = Trace {
@@ -265,6 +287,17 @@ fn trace(root: &Path, path: &Path, allow_terminal_link: bool) -> Result<Trace, (
             .any(|entry| entry == name);
         let terminal = components.peek().is_none();
         trace.parents.push(parent.identity.clone());
+        if terminal
+            && matches!(access, ClaimAccess::ReadOnly)
+            && let Some(identity) = parent.inspect_regular_claim(name).map_err(|_| ())?
+        {
+            if !listed {
+                return Err(());
+            }
+            trace.entry = Some(identity);
+            trace.directory = false;
+            break;
+        }
         match parent.open_child(name) {
             Ok(entry) if listed => {
                 trace.entry = Some(entry.identity.clone());

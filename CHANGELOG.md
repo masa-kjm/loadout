@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.12.0
 
 - Added interactive `loadout adopt` to register an explicitly selected batch of existing effects that exactly match the default profile. Adoption records ownership and dependency order together without changing the effects. Later `apply` runs can update or remove adopted effects.
 - Added `loadout update` to run optional `properties.update` commands for eligible managed tasks in the default profile. Updates run in dependency order and preserve Known state and applied ordering.

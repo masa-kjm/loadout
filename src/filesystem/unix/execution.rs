@@ -130,11 +130,7 @@ impl ExecutionTarget {
     #[cfg(target_os = "macos")]
     pub(crate) fn ensure_copy_publication_capability(&self) -> io::Result<()> {
         self.check_association()?;
-        let mut filesystem = MaybeUninit::<libc::statfs>::zeroed();
-        if unsafe { libc::fstatfs(self.parent().as_raw_fd(), filesystem.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let filesystem = unsafe { filesystem.assume_init() };
+        let filesystem = rustix::fs::fstatfs(self.parent())?;
         if filesystem.f_flags & libc::MNT_LOCAL as u32 == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -142,12 +138,11 @@ impl ExecutionTarget {
             ));
         }
 
-        let filesystem_name = unsafe {
-            std::ffi::CStr::from_ptr(filesystem.f_fstypename.as_ptr())
-                .to_bytes()
-                .to_ascii_lowercase()
-        };
-        if filesystem_name != b"apfs" {
+        let filesystem_name = filesystem.f_fstypename.map(|byte| byte as u8);
+        if !matches!(
+            std::ffi::CStr::from_bytes_until_nul(&filesystem_name),
+            Ok(name) if name.to_bytes().eq_ignore_ascii_case(b"apfs")
+        ) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "copy publication requires a local APFS target parent",

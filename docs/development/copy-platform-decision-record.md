@@ -17,7 +17,7 @@ Do not add a high-level copy or move library, a generic cross-platform filesyste
 | Platform | Current choice |
 | --- | --- |
 | Linux/ext4 | Retain parent handles and use `rustix::fs::renameat_with` with `RenameFlags::NOREPLACE` for staged copy publication. Use retained-parent `rustix` remove and rename operations for replacement, relocation, removal, and link/copy handoff. |
-| macOS/APFS | Use retained-parent `rustix` operations for staged no-replace publication and removal. Query the retained parent for APFS and `VOL_CAP_INT_RENAME_EXCL` through narrow `libc` bindings before each enabled copy action; reject the action at preflight when the required capability cannot be established. |
+| macOS/APFS | Use retained-parent `rustix` operations for staged no-replace publication and removal. Verify local APFS with `rustix::fs::fstatfs` and query `VOL_CAP_INT_RENAME_EXCL` through the narrow `libc::fgetattrlist` binding on the retained parent before each enabled copy action. Reject the action at preflight when the required capability cannot be established. |
 | Windows/NTFS | Use retained-parent `windows-sys` operations. Direct exclusive creation uses `NtCreateFile(FILE_CREATE)`; staged no-replace publication uses handle-relative `NtSetInformationFile(FileRenameInformation)`. Replacement and handoff use verified staging, owned-old removal, and no-replace publication. `ReplaceFileW` is excluded because it does not implement this sequence. |
 
 Changed-fingerprint copy ownership handoff reuses the replacement primitive and commits the old-to-new Known identity update atomically. A same-effect identity handoff needs no additional filesystem primitive.

@@ -9,7 +9,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use rustix::fs::{Access, AtFlags, CWD, Dir, FileType, Mode, OFlags, accessat, openat, statat};
+use rustix::fs::{
+    Access, AtFlags, CWD, Dir, FileType, Mode, OFlags, StatFs, accessat, fcntl_fullfsync, fstatfs,
+    openat, statat,
+};
 use rustix::io::Errno;
 
 pub(super) use super::unix_mutation::{
@@ -52,7 +55,7 @@ pub(super) fn require_publication_capability(directory: &File) -> io::Result<()>
     Ok(())
 }
 
-fn require_nodev(volume: &libc::statfs) -> io::Result<()> {
+fn require_nodev(volume: &StatFs) -> io::Result<()> {
     if volume.f_flags & libc::MNT_NODEV as u32 == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -108,11 +111,8 @@ pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
 }
 
 pub(super) fn sync_file(file: &File) -> io::Result<()> {
-    // SAFETY: The descriptor is live and F_FULLFSYNC takes no further arguments.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    // The caller records a failed flush, including EINTR, after this single attempt.
+    fcntl_fullfsync(file).map_err(io::Error::from)
 }
 
 pub(super) fn open_anchor(path: &Path) -> Result<File, EntryError> {
@@ -205,14 +205,8 @@ pub(super) fn verify_volume(file: &File) -> Result<MountIdentity, EntryError> {
     Ok(mount_identity(file, &local_apfs(file)?)?)
 }
 
-fn local_apfs(file: &File) -> io::Result<libc::statfs> {
-    let mut volume = MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: The retained file and the output storage are valid throughout fstatfs.
-    if unsafe { libc::fstatfs(file.as_raw_fd(), volume.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: Successful fstatfs initialized the volume structure.
-    let volume = unsafe { volume.assume_init() };
+fn local_apfs(file: &File) -> io::Result<StatFs> {
+    let volume = fstatfs(file)?;
     if volume.f_flags & libc::MNT_LOCAL as u32 == 0
         || native_string(&volume.f_fstypename) != "apfs"
         || volume.f_mntonname[0] != b'/' as libc::c_char
@@ -225,7 +219,7 @@ fn local_apfs(file: &File) -> io::Result<libc::statfs> {
     Ok(volume)
 }
 
-fn mount_identity(file: &File, volume: &libc::statfs) -> io::Result<MountIdentity> {
+fn mount_identity(file: &File, volume: &StatFs) -> io::Result<MountIdentity> {
     Ok(MountIdentity {
         native_id: file.metadata()?.dev(),
         mount_path: native_string(&volume.f_mntonname),

@@ -7,8 +7,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rustix::fs::{
-    AtFlags, CWD, Dir, Mode, OFlags, ResolveFlags, StatxFlags, fgetxattr, flistxattr, fstatfs,
-    openat, openat2, readlinkat, statx,
+    AtFlags, CWD, Dir, Mode, OFlags, ResolveFlags, StatxFlags, fgetxattr_query, flistxattr,
+    flistxattr_query, fstatfs, openat, openat2, readlinkat, statx,
 };
 use rustix::io::Errno;
 
@@ -207,16 +207,12 @@ pub(super) fn names(file: &File) -> Result<Vec<OsString>, EntryError> {
 
 pub(super) fn require_primary_payload(file: &File) -> Result<(), EntryError> {
     // Ext4 can suppress user attributes even when the on-disk mount default is omitted from mountinfo.
-    match fgetxattr(
-        file,
-        "user.loadout.directory-copy-payload-check",
-        &mut [0_u8; 0],
-    ) {
+    match fgetxattr_query(file, "user.loadout.directory-copy-payload-check") {
         Err(Errno::NODATA) => {}
         Ok(_) => return Err(EntryError::Unsafe(UnsafeTreeEntry::ExtraPayload)),
         Err(error) => return Err(io::Error::from(error).into()),
     }
-    let mut names = vec![0; flistxattr(file, &mut [0_u8; 0]).map_err(io::Error::from)?];
+    let mut names = vec![0; flistxattr_query(file).map_err(io::Error::from)?];
     if names.is_empty() {
         return Ok(());
     }
@@ -246,7 +242,11 @@ fn excluded_attribute(name: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{excluded_attribute, supported_mount};
+    use super::{
+        CWD, Errno, File, Mode, OFlags, excluded_attribute, openat, require_primary_payload,
+        supported_mount,
+    };
+    use crate::inspection::directory_copy::{TreeObservation, at};
 
     #[test]
     fn directory_copy_ext4_requires_user_payload_visibility_on_matching_mount() {
@@ -269,5 +269,18 @@ mod tests {
         assert!(excluded_attribute(b"system.posix_acl_access"));
         assert!(!excluded_attribute(b"user.opaque"));
         assert!(!excluded_attribute(b"security.unknown"));
+    }
+
+    #[test]
+    fn linux_attribute_probe_error_makes_observation_unavailable() {
+        let path = std::env::temp_dir();
+        let path_only =
+            File::from(openat(CWD, &path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap());
+        let error = require_primary_payload(&path_only).unwrap_err();
+        assert!(matches!(
+            at(&path, error),
+            TreeObservation::Unavailable { path: failed, source }
+                if failed == path && source.raw_os_error() == Some(Errno::BADF.raw_os_error())
+        ));
     }
 }

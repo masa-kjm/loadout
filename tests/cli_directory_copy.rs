@@ -612,6 +612,68 @@ fn directory_copy_capability_rejection_leaves_no_new_tree_or_operation() {
     fixture.apply("create_directory_copy base/tree", 1);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn directory_copy_ext4_extra_payload_blocks_apply_before_target_or_state_writes() {
+    use rustix::fs::{XattrFlags, setxattr};
+
+    let fixture = Fixture::new(cargo_binary());
+    fixture.apply("create_directory_copy base/tree", 1);
+    fixture.write("store/tree/data", "changed source\n");
+    let source = fixture.path("store/tree/data");
+    setxattr(
+        &source,
+        "user.directory-copy",
+        b"extra",
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    let before = fixture.snapshot("");
+    assert!(fixture.state()["active_operation"].is_null());
+    expect(
+        fixture.run(&["apply", "--yes"], true),
+        2,
+        &["unsafe tree entry", "ExtraPayload"],
+    );
+    assert_eq!(fixture.snapshot(""), before);
+    assert!(fixture.state()["active_operation"].is_null());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires unprivileged access on a native ext4 fixture"]
+fn directory_copy_ext4_unavailable_observation_blocks_apply_before_target_or_state_writes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new(cargo_binary());
+    fixture.apply("create_directory_copy base/tree", 1);
+    fixture.write("store/tree/data", "changed source\n");
+    let before = fixture.snapshot("");
+    assert!(fixture.state()["active_operation"].is_null());
+    let target_file = fixture.path("home/target/data");
+    let original = fs::metadata(&target_file).unwrap().permissions();
+    fs::set_permissions(&target_file, fs::Permissions::from_mode(0o0)).unwrap();
+    let probe = fs::File::open(&target_file);
+    let output = fixture.run(&["apply", "--yes"], true);
+    fs::set_permissions(&target_file, original).unwrap();
+
+    assert_eq!(
+        probe.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    expect(
+        output,
+        2,
+        &[
+            "blocked plan",
+            "Target observation unavailable",
+            target_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fixture.snapshot(""), before);
+    assert!(fixture.state()["active_operation"].is_null());
+}
+
 #[cfg(windows)]
 fn inherited_acl_principals(path: &Path) -> (bool, bool) {
     use std::os::windows::ffi::OsStrExt;

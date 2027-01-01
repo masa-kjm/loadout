@@ -174,7 +174,7 @@ fn native_directory_copy_rejects_tree_moved_out_of_its_declared_parent() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use rustix::fs::{CWD, Mode, XattrFlags, mkfifoat, setxattr};
+    use rustix::fs::{CWD, Mode, XattrFlags, fgetxattr_query, mkfifoat, setxattr};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -285,6 +285,26 @@ mod linux {
         )
         .unwrap();
         assert_unsafe(fixture.observe(), &child, UnsafeTreeEntry::ExtraPayload);
+    }
+
+    #[test]
+    fn native_directory_copy_rejects_empty_linux_visibility_probe_attribute() {
+        let fixture = Fixture::new();
+        let root = fixture.tree();
+        fs::create_dir(root.as_path()).unwrap();
+        let file = root.as_path().join("entry");
+        fs::write(&file, b"data").unwrap();
+        let attribute = "user.loadout.directory-copy-payload-check";
+        let retained = fs::File::open(&file).unwrap();
+        assert_eq!(
+            fgetxattr_query(&retained, attribute),
+            Err(rustix::io::Errno::NODATA)
+        );
+        complete(fixture.observe());
+
+        setxattr(&file, attribute, b"", XattrFlags::empty()).unwrap();
+        assert_eq!(fgetxattr_query(&retained, attribute), Ok(0));
+        assert_unsafe(fixture.observe(), &file, UnsafeTreeEntry::ExtraPayload);
     }
 
     #[test]

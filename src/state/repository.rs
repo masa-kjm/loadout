@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2351,99 +2351,23 @@ impl ExclusiveStateLock {
                 path: path.to_path_buf(),
                 source,
             })?;
-        acquire_platform_lock(file, path)
+        file.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => StateRepositoryError::LockContended {
+                path: path.to_path_buf(),
+            },
+            TryLockError::Error(source) => StateRepositoryError::LockIo {
+                path: path.to_path_buf(),
+                source,
+            },
+        })?;
+        Ok(Self { file })
     }
 }
 
-#[cfg(unix)]
-fn acquire_platform_lock(
-    file: File,
-    path: &Path,
-) -> Result<ExclusiveStateLock, StateRepositoryError> {
-    use std::os::fd::AsRawFd;
-
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result == 0 {
-        return Ok(ExclusiveStateLock { file });
-    }
-    let source = io::Error::last_os_error();
-    if source.kind() == io::ErrorKind::WouldBlock {
-        Err(StateRepositoryError::LockContended {
-            path: path.to_path_buf(),
-        })
-    } else {
-        Err(StateRepositoryError::LockIo {
-            path: path.to_path_buf(),
-            source,
-        })
-    }
-}
-
-#[cfg(unix)]
 impl Drop for ExclusiveStateLock {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-
-        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-#[cfg(windows)]
-fn acquire_platform_lock(
-    file: File,
-    path: &Path,
-) -> Result<ExclusiveStateLock, StateRepositoryError> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, GetLastError};
-    use windows_sys::Win32::Storage::FileSystem::{
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    };
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    let mut overlapped = OVERLAPPED::default();
-    let result = unsafe {
-        LockFileEx(
-            file.as_raw_handle(),
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-            0,
-            u32::MAX,
-            u32::MAX,
-            &mut overlapped,
-        )
-    };
-    if result != 0 {
-        return Ok(ExclusiveStateLock { file });
-    }
-    let error = unsafe { GetLastError() };
-    if error == ERROR_LOCK_VIOLATION {
-        Err(StateRepositoryError::LockContended {
-            path: path.to_path_buf(),
-        })
-    } else {
-        Err(StateRepositoryError::LockIo {
-            path: path.to_path_buf(),
-            source: io::Error::from_raw_os_error(error as i32),
-        })
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ExclusiveStateLock {
-    fn drop(&mut self) {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
-        use windows_sys::Win32::System::IO::OVERLAPPED;
-
-        let mut overlapped = OVERLAPPED::default();
-        let _ = unsafe {
-            UnlockFileEx(
-                self.file.as_raw_handle(),
-                0,
-                u32::MAX,
-                u32::MAX,
-                &mut overlapped,
-            )
-        };
+        // A child forked on Unix before cleanup may still hold a descriptor for this open file description.
+        let _ = self.file.unlock();
     }
 }
 
@@ -3528,6 +3452,8 @@ mod tests {
         let directory = TestStateDirectory::new();
         let repository = directory.repository();
         let first = repository.acquire_exclusive().unwrap();
+        #[cfg(unix)]
+        let duplicate = first._lock.file.try_clone().unwrap();
 
         assert!(matches!(
             repository.acquire_exclusive(),
@@ -3536,6 +3462,8 @@ mod tests {
         drop(first);
 
         repository.acquire_exclusive().unwrap();
+        #[cfg(unix)]
+        drop(duplicate);
     }
 
     #[cfg(unix)]

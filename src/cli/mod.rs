@@ -2416,6 +2416,37 @@ mod tests {
     }
 
     #[test]
+    fn contended_apply_adapter_never_inspects_a_managed_target_or_writes_state() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.root.join("home/absent-parent")).unwrap();
+        let machine = fixture.machine();
+        let repository = StateRepository::new(machine.state_directory.clone());
+        let _locked = repository.acquire_exclusive().unwrap();
+        let _no_targets = test_support::forbid_target_inspection();
+        let mut err = Vec::new();
+        let code = run_command(
+            Command::Apply {
+                config: Some(fixture.root.join("config.yaml").into_os_string()),
+                root: None,
+                yes: true,
+                dry_run: false,
+                allow_observe: false,
+                show_task_output: false,
+                verbose: false,
+            },
+            &machine,
+            &mut Vec::new(),
+            &mut err,
+        )
+        .unwrap();
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("state lock is already held"), "{err}");
+        assert!(!fixture.root.join("home/absent-parent/target").exists());
+        assert!(!fixture.root.join("state/state.json").exists());
+    }
+
+    #[test]
     fn declined_migration_confirmation_does_not_publish_a_document() {
         let fixture = Fixture::new();
         fs::write(

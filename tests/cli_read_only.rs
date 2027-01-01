@@ -9,10 +9,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-#[cfg(unix)]
 use std::{
     io::{BufRead, BufReader, Write},
-    process::{Child, ChildStdin, ChildStdout, Stdio},
+    process::{Child, ChildStdin, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 #[path = "support/child.rs"]
@@ -343,14 +345,11 @@ fn assert_unavailable_diff(fixture: &Fixture, report: &Value, reason: &str, targ
 }
 
 /// A separate process that owns the same operating-system lock used by the state repository.
-#[cfg(unix)]
 struct StateLockWitness {
     child: Child,
     input: ChildStdin,
-    output: BufReader<ChildStdout>,
 }
 
-#[cfg(unix)]
 impl StateLockWitness {
     fn hold(path: &Path) -> Self {
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -362,41 +361,32 @@ impl StateLockWitness {
             .unwrap();
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        let mut witness = Self {
-            child,
-            input,
-            output,
-        };
-        assert_eq!(witness.next_event(), "ready");
-        assert_eq!(witness.next_event(), "held");
+        let witness = Self { child, input };
+        let (signal, held) = mpsc::channel();
+        thread::spawn(move || {
+            if output
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line == "held")
+            {
+                let _ = signal.send(());
+            }
+        });
+        held.recv_timeout(Duration::from_secs(20))
+            .expect("state lock witness did not signal acquisition");
         witness
     }
 
-    fn next_event(&mut self) -> String {
-        loop {
-            let mut event = String::new();
-            assert_ne!(self.output.read_line(&mut event).unwrap(), 0);
-            let event = event.trim_end();
-            if matches!(event, "ready" | "held" | "released") {
-                return event.to_owned();
-            }
-        }
-    }
-
     fn release(&mut self) {
-        self.input.write_all(b"release\n").unwrap();
+        self.input.write_all(b"exit\n").unwrap();
         self.input.flush().unwrap();
-        assert_eq!(self.next_event(), "released");
         assert!(self.child.wait().unwrap().success());
     }
 }
 
 /// The helper runs in a separate test process so its operating-system lock contends with the CLI process.
-#[cfg(unix)]
 #[test]
 fn state_lock_witness_helper() {
-    use std::{io::BufRead, os::fd::AsRawFd};
-
     let Some(path) = std::env::var_os("LOADOUT_STATE_LOCK_WITNESS") else {
         return;
     };
@@ -409,25 +399,51 @@ fn state_lock_witness_helper() {
         .truncate(false)
         .open(path)
         .unwrap();
-    println!("ready");
-    assert_eq!(
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
-    println!("held");
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        // The descriptor stays open and owned by this process.
+        let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let mut overlapped = OVERLAPPED::default();
+        // The handle stays open and the synchronous call uses the zero offset in OVERLAPPED.
+        let result = unsafe {
+            LockFileEx(
+                lock.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+        assert_ne!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+    // In serial mode libtest may leave its test name on a partial output line.
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "\nheld").unwrap();
+    stdout.flush().unwrap();
     let mut command = String::new();
     std::io::stdin().lock().read_line(&mut command).unwrap();
-    assert_eq!(command.trim_end(), "release");
-    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
-    println!("released");
+    assert_eq!(command.trim_end(), "exit");
+    // Skip destructors so the operating system releases the lock on process exit.
+    std::process::exit(0);
 }
 
-#[cfg(unix)]
 impl Drop for StateLockWitness {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.input.write_all(b"release\n");
-            let _ = self.input.flush();
+            let _ = self.child.kill();
             let _ = self.child.wait();
         }
     }
@@ -1787,42 +1803,53 @@ fn noncurrent_profile_apply_rejects_before_lock_or_recovery_with_active_operatio
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn apply_lock_witness_reports_contention_then_a_post_release_acquisition() {
     let f = Fixture::new();
-    fs::create_dir_all(f.path("state/loadout")).unwrap();
-    let mut witness = StateLockWitness::hold(&f.path("state/loadout/state.lock"));
-    let before = f.snapshot();
-
-    expect(
-        f.command()
-            .args(["apply", "--yes", "--config", "../portable/config.yaml"])
-            .output()
-            .unwrap(),
-        1,
-        &["state lock is already held"],
+    #[cfg(windows)]
+    f.write_current_profile(
+        "portable/profiles/base.yaml",
+        "id: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: copy\n      source: { store: files, path: source }\n      target: ~/target\n",
     );
+    f.state(json!({}), Value::Null);
+    f.write("state/loadout/state.lock", "");
+    let before = f.snapshot();
+    let mut witness = StateLockWitness::hold(&f.path("state/loadout/state.lock"));
+    let run = |args: &[&str]| {
+        let mut command = f.command();
+        command.args(args);
+        child::run(command, &f.root)
+    };
+    let config = "../portable/config.yaml";
+    let apply = ["apply", "--yes", "--config", config];
+
+    expect(run(&apply), 1, &["state lock is already held"]);
+    for args in [
+        &["validate", "--config", config][..],
+        &["plan", "--config", config],
+        &["status", "--config", config],
+        &["diff"],
+        &["apply", "--dry-run", "--config", config],
+    ] {
+        expect(run(args), 0, &[]);
+    }
+
+    witness.release();
     assert_eq!(
         f.snapshot(),
         before,
-        "a contended apply must not recover or mutate"
+        "the contended apply and read-only commands must leave the fixture unchanged"
     );
 
-    witness.release();
-    expect(
-        f.command()
-            .args(["apply", "--yes", "--config", "../portable/config.yaml"])
-            .output()
-            .unwrap(),
-        0,
-        &["apply completed: 1 committed actions"],
-    );
+    expect(run(&apply), 0, &["apply completed: 1 committed actions"]);
+    #[cfg(unix)]
     assert!(
         fs::symlink_metadata(f.path("home/target"))
             .unwrap()
             .is_symlink()
     );
+    #[cfg(windows)]
+    assert_eq!(fs::read(f.path("home/target")).unwrap(), b"content\n");
 }
 
 #[cfg(unix)]

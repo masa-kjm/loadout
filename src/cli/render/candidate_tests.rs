@@ -749,7 +749,7 @@ resources:
             "format_version": 4, "view": "declarations", "profiles": [{"profile_id": "base"}],
         })
     );
-    let config = directory_copy::configuration_report(context).unwrap();
+    let config = crate::application::queries::configuration_report(context).unwrap();
     let config = document(|out| {
         config_list_with_version(out, &config, OutputFormat::Json, JsonVersion::CURRENT).unwrap();
     });

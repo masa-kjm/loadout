@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::application::queries::{DiffReport, StatusDesired, StatusReport};
 use std::{
     collections::BTreeMap,
     io::{self, Write},
@@ -6,8 +8,8 @@ use std::{
 use super::{JsonVersion, action_name, expected_category, json, observation, query_error};
 use crate::{
     application::queries::{
-        DiffReport, QueryError, StatusActual, StatusDesired, StatusRelationship, StatusReport,
-        StatusResource, StatusUnavailable, TaskInspectionReport, TaskStatusResource,
+        QueryError, StatusActual, StatusRelationship, StatusResource, StatusUnavailable,
+        TaskInspectionReport, TaskStatusResource,
         directory_copy::{
             CandidateInspectionReport, DirectoryCopyInspectionRow, DirectoryCopyObservation,
             TreeChange,
@@ -281,7 +283,8 @@ fn file_rows(resources: &[StatusResource]) -> BTreeMap<&str, Row<'_>> {
         .collect()
 }
 
-pub(in crate::cli) fn diff(
+#[cfg(test)]
+pub(super) fn diff(
     out: &mut impl Write,
     report: &DiffReport,
     output: InspectionOutput,
@@ -301,7 +304,8 @@ pub(in crate::cli) fn diff(
     ))
 }
 
-pub(in crate::cli) fn status(
+#[cfg(test)]
+pub(super) fn status(
     out: &mut impl Write,
     report: &StatusReport,
     output: InspectionOutput,
@@ -325,7 +329,8 @@ pub(in crate::cli) fn status(
     .render(out, output)
 }
 
-pub(in crate::cli) fn task_inspection(
+#[cfg(test)]
+pub(super) fn task_inspection(
     out: &mut impl Write,
     report: &TaskInspectionReport,
     diff: bool,
@@ -343,7 +348,6 @@ pub(in crate::cli) fn task_inspection(
     )
 }
 
-#[allow(dead_code)] // Selected by the CLI at cutover.
 pub(in crate::cli) fn candidate_inspection(
     out: &mut impl Write,
     report: &CandidateInspectionReport,

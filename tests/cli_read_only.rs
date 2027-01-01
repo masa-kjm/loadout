@@ -46,14 +46,9 @@ fn normal_existing_path(path: PathBuf) -> PathBuf {
 
 struct Fixture {
     root: PathBuf,
-    binary: PathBuf,
 }
 impl Fixture {
     fn new() -> Self {
-        Self::with_binary(Path::new(env!("CARGO_BIN_EXE_loadout")))
-    }
-
-    fn with_binary(binary: &Path) -> Self {
         let root = std::env::temp_dir().join(format!(
             "loadout-cli-{}-{}",
             std::process::id(),
@@ -61,10 +56,7 @@ impl Fixture {
         ));
         fs::create_dir(&root).unwrap();
         let root = normal_existing_path(root);
-        let fixture = Self {
-            root,
-            binary: binary.to_owned(),
-        };
+        let fixture = Self { root };
         for dir in [
             "home",
             "config/loadout",
@@ -107,7 +99,7 @@ impl Fixture {
         self.command_with_home(&self.path("home"))
     }
     fn command_with_home(&self, home: &Path) -> Command {
-        let mut command = Command::new(&self.binary);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loadout"));
         command.current_dir(self.path("cwd"));
         // Keep platform process-launch essentials while overriding every application location.
         command
@@ -3350,12 +3342,7 @@ fn copy_handoffs_fail_preflight_without_mutating_target_or_state() {
 #[cfg(any(unix, windows))]
 #[test]
 fn sequential_copy_actions_apply_and_commit_known_state() {
-    let candidate = std::env::var_os("LOADOUT_DIRECTORY_COPY_CUTOVER_BIN").map(PathBuf::from);
-    let binary = candidate
-        .as_deref()
-        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_loadout")));
-    let new_fixture = || Fixture::with_binary(binary);
-    let probe = new_fixture();
+    let probe = Fixture::new();
     expect(
         probe.command().arg("init").output().unwrap(),
         0,
@@ -3384,7 +3371,7 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         fixture.write_state(generation, json!({"base/item": known}), Value::Null);
     };
 
-    let create = new_fixture();
+    let create = Fixture::new();
     copy_profile(&create, "~/.copy-target");
     expect(
         create
@@ -3405,7 +3392,7 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         json!({"base/item": create.known_copy(".copy-target", b"content\n")})
     );
 
-    let replace = new_fixture();
+    let replace = Fixture::new();
     replace.write("store/source", "new\n");
     replace.write("home/.copy-target", "old\n");
     seed_state(&replace, replace.known_copy(".copy-target", b"old\n"));
@@ -3428,7 +3415,7 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         json!({"base/item": replace.known_copy(".copy-target", b"new\n")})
     );
 
-    let relocate = new_fixture();
+    let relocate = Fixture::new();
     relocate.write("home/.old-target", "content\n");
     seed_state(&relocate, relocate.known_copy(".old-target", b"content\n"));
     copy_profile(&relocate, "~/.new-target");
@@ -3451,7 +3438,7 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         json!({"base/item": relocate.known_copy(".new-target", b"content\n")})
     );
 
-    let remove = new_fixture();
+    let remove = Fixture::new();
     write_profile(&remove, " {}\n");
     remove.write("home/.copy-target", "content\n");
     seed_state(&remove, remove.known_copy(".copy-target", b"content\n"));
@@ -3467,7 +3454,7 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
     assert!(fs::symlink_metadata(remove.path("home/.copy-target")).is_err());
     assert!(state(&remove)["resources"].as_object().unwrap().is_empty());
 
-    let link_to_copy = new_fixture();
+    let link_to_copy = Fixture::new();
     let target = link_to_copy.path("home/.handoff");
     #[cfg(unix)]
     std::os::unix::fs::symlink(link_to_copy.path("store/source"), &target).unwrap();
@@ -3490,7 +3477,7 @@ fn sequential_copy_actions_apply_and_commit_known_state() {
         json!({"base/item": link_to_copy.known_copy(".handoff", b"content\n")})
     );
 
-    let copy_to_link = new_fixture();
+    let copy_to_link = Fixture::new();
     let target = copy_to_link.path("home/.handoff");
     fs::write(&target, b"content\n").unwrap();
     seed_state(

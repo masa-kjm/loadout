@@ -9,13 +9,14 @@ mod resolve;
 mod task_observe;
 mod update;
 use crate::application::queries::{
-    self, DeclarationRequest, QueryError, StatusDesired, ValidationRequest, ValidationSelection,
+    self, DeclarationRequest, QueryError, ValidationRequest, ValidationSelection,
     directory_copy as tree_queries,
 };
 use crate::authoring::{config_set, config_use, init};
 use crate::domain::ids::{FullyQualifiedResourceId, ProfileId};
 use crate::loader::{LoadError, MachinePaths, StatePaths};
 use crate::migration::{MigrationFacade, MigrationRequest};
+#[cfg(test)]
 use crate::state::repository::StateRepository;
 use args::Command;
 use clap::error::ErrorKind;
@@ -94,44 +95,12 @@ fn run_with(
             Ok(paths) => paths,
             Err(error) => return load_error(err, error),
         };
-        if MIXED_STATE {
-            match tree_queries::prepare_diff(&paths.state_directory) {
-                Ok(required) if required.is_empty() => {
-                    return render_result(
-                        tree_queries::diff(
-                            &paths.home,
-                            &paths.state_directory,
-                            &crate::inspection::task_approval::ApprovalSet::new(&[]),
-                            &mut |_, _, _| {},
-                        )
-                        .map(|report| {
-                            render::candidate_inspection(out, &report, true, output, &[])
-                        }),
-                        err,
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => return render_result(Err(error), err),
-            }
-        }
-        if MIXED_STATE || queries::task_state_present(&paths.state_directory) {
-            let machine = match MachinePaths::from_environment() {
-                Ok(machine) => machine,
-                Err(error) => return load_error(err, error),
-            };
-            return run_task_diff(
-                &machine,
-                allow_observe,
-                output,
-                &mut io::stdin().lock(),
-                io::stdin().is_terminal() && io::stderr().is_terminal(),
-                out,
-                err,
-            );
-        }
-        return render_result(
-            queries::diff(&paths.home, &StateRepository::new(paths.state_directory))
-                .map(|report| render::diff(out, &report, output)),
+        return run_diff(
+            &paths,
+            MachinePaths::from_environment,
+            allow_observe,
+            output,
+            out,
             err,
         );
     }
@@ -140,6 +109,44 @@ fn run_with(
         Err(error) => return load_error(err, error),
     };
     run_command(command, &machine, out, err)
+}
+
+fn run_diff(
+    paths: &StatePaths,
+    machine_paths: impl FnOnce() -> Result<MachinePaths, LoadError>,
+    allow_observe: bool,
+    output: args::InspectionOutput,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> io::Result<u8> {
+    match tree_queries::prepare_diff(&paths.state_directory) {
+        Ok(required) if required.is_empty() => render_result(
+            tree_queries::diff(
+                &paths.home,
+                &paths.state_directory,
+                &crate::inspection::task_approval::ApprovalSet::new(&[]),
+                &mut |_, _, _| {},
+            )
+            .map(|report| render::candidate_inspection(out, &report, true, output, &[])),
+            err,
+        ),
+        Ok(_) => {
+            let machine = match machine_paths() {
+                Ok(machine) => machine,
+                Err(error) => return load_error(err, error),
+            };
+            run_task_diff(
+                &machine,
+                allow_observe,
+                output,
+                &mut io::stdin().lock(),
+                io::stdin().is_terminal() && io::stderr().is_terminal(),
+                out,
+                err,
+            )
+        }
+        Err(error) => render_result(Err(error), err),
+    }
 }
 
 fn run_command(
@@ -171,11 +178,7 @@ fn run_command(
             );
         }
         Command::Migrate(command) => return run_migration(command, machine, out, err),
-        Command::Diff { output, .. } => queries::diff(
-            &machine.home,
-            &StateRepository::new(machine.state_directory.clone()),
-        )
-        .map(|report| render::diff(out, &report, output)),
+        Command::Diff { .. } => unreachable!("diff returns before machine path selection"),
         Command::Validate { config, root } => {
             let context = match machine.select(config.as_deref()) {
                 Ok(context) => context,
@@ -185,12 +188,7 @@ fn run_command(
                 context,
                 selection: ValidationSelection::Root(root),
             };
-            let validation = if MIXED_STATE {
-                tree_queries::validate(&request)
-            } else {
-                queries::validate_with_tasks(&request)
-            };
-            validation.map(|report| render::validation(out, err, &report))
+            tree_queries::validate(&request).map(|report| render::validation(out, err, &report))
         }
         Command::Apply {
             config,
@@ -207,7 +205,7 @@ fn run_command(
             };
             let request = DeclarationRequest { context, root };
             let uses_tasks = queries::task_command_required(&request);
-            if uses_tasks || (MIXED_STATE && dry_run) {
+            if dry_run || uses_tasks {
                 let mut input = io::stdin().lock();
                 let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
                 return if dry_run {
@@ -271,22 +269,16 @@ fn run_command(
                 Err(error) => return load_error(err, error),
             };
             let request = DeclarationRequest { context, root };
-            if MIXED_STATE || queries::task_command_required(&request) {
-                return run_task_plan(
-                    &request,
-                    machine,
-                    allow_observe,
-                    TaskPlanOutput::Plan { format, verbose },
-                    &mut io::stdin().lock(),
-                    io::stdin().is_terminal() && io::stderr().is_terminal(),
-                    out,
-                    err,
-                );
-            }
-            queries::plan_request(&request).map(|report| match format {
-                args::OutputFormat::Text => render::plan(out, err, &report, verbose),
-                args::OutputFormat::Json => render::plan_json(out, &report, &[]),
-            })
+            return run_task_plan(
+                &request,
+                machine,
+                allow_observe,
+                TaskPlanOutput::Plan { format, verbose },
+                &mut io::stdin().lock(),
+                io::stdin().is_terminal() && io::stderr().is_terminal(),
+                out,
+                err,
+            );
         }
         Command::Status {
             config,
@@ -299,31 +291,16 @@ fn run_command(
                 Err(error) => return load_error(err, error),
             };
             let request = DeclarationRequest { context, root };
-            let repository = StateRepository::new(machine.state_directory.clone());
-            let uses_tasks = if MIXED_STATE {
-                true
-            } else {
-                match queries::status_task_command_required(&request, &repository) {
-                    Ok(uses_tasks) => uses_tasks,
-                    Err(error) => return render_result(Err(error), err),
-                }
-            };
-            if uses_tasks {
-                return run_task_status(
-                    &request,
-                    machine,
-                    allow_observe,
-                    output,
-                    &mut io::stdin().lock(),
-                    io::stdin().is_terminal() && io::stderr().is_terminal(),
-                    out,
-                    err,
-                );
-            }
-            queries::status(&request, &repository).map(|report| {
-                let code = status_exit_code(&report);
-                render::status(out, &report, output).map(|()| code)
-            })
+            return run_task_status(
+                &request,
+                machine,
+                allow_observe,
+                output,
+                &mut io::stdin().lock(),
+                io::stdin().is_terminal() && io::stderr().is_terminal(),
+                out,
+                err,
+            );
         }
         Command::Resolve(command) => {
             return resolve::run(
@@ -373,21 +350,7 @@ fn run_task_plan(
             verbose,
         } => (args::OutputFormat::Text, verbose, show_task_output),
     };
-    let prepare: fn(&DeclarationRequest) -> _ = if MIXED_STATE {
-        tree_queries::prepare_plan
-    } else {
-        queries::prepare_task_plan_request
-    };
-    let plan: fn(
-        &DeclarationRequest,
-        &crate::inspection::task_approval::ApprovalSet,
-        &mut crate::inspection::task::ObservationReporter<'_>,
-    ) -> _ = if MIXED_STATE {
-        tree_queries::plan
-    } else {
-        queries::plan_task_request
-    };
-    let required = match prepare(request) {
+    let required = match tree_queries::prepare_plan(request) {
         Ok(required) => required,
         Err(error) => {
             writeln!(err, "error: {}", render::query_error(&error))?;
@@ -419,7 +382,7 @@ fn run_task_plan(
             task_observe::warn_raw_output(out)?;
         }
         let report = task_observe::with_observation_output(out, true, |observe| {
-            plan(request, &approvals, observe)
+            tree_queries::plan(request, &approvals, observe)
         })?;
         return render_result(
             report.map(|report| render::plan(out, err, &report, verbose)),
@@ -428,7 +391,7 @@ fn run_task_plan(
     }
 
     let mut observations = Vec::new();
-    let report = plan(request, &approvals, &mut |id, source, observed| {
+    let report = tree_queries::plan(request, &approvals, &mut |id, source, observed| {
         observations.push(task_observe::ObservationSummary::new(id, source, &observed));
     });
     let diagnostics = observations.iter().filter(|item| item.has_diagnostic());
@@ -464,11 +427,7 @@ fn run_task_status(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<u8> {
-    let required = match if MIXED_STATE {
-        tree_queries::prepare_status(request)
-    } else {
-        queries::prepare_task_status_request(request)
-    } {
+    let required = match tree_queries::prepare_status(request) {
         Ok(required) => required,
         Err(error) => {
             writeln!(err, "error: {}", render::query_error(&error))?;
@@ -495,14 +454,11 @@ fn run_task_status(
     let mut observe = |id: &str, source, observed| {
         observations.push(task_observe::ObservationSummary::new(id, source, &observed));
     };
-    let report = if MIXED_STATE {
+    render_result(
         tree_queries::status(request, &approvals, &mut observe)
-            .map(|report| render::candidate_inspection(out, &report, false, output, &observations))
-    } else {
-        queries::task_status(request, &approvals, &mut observe)
-            .map(|report| render::task_inspection(out, &report, false, output, &observations))
-    };
-    render_result(report, err)
+            .map(|report| render::candidate_inspection(out, &report, false, output, &observations)),
+        err,
+    )
 }
 
 /// Read-only task diff adapter; never reads the portable environment configuration.
@@ -515,11 +471,7 @@ fn run_task_diff(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<u8> {
-    let required = match if MIXED_STATE {
-        tree_queries::prepare_diff(&machine.state_directory)
-    } else {
-        queries::prepare_task_diff_request(&machine.state_directory)
-    } {
+    let required = match tree_queries::prepare_diff(&machine.state_directory) {
         Ok(required) => required,
         Err(error) => {
             writeln!(err, "error: {}", render::query_error(&error))?;
@@ -546,24 +498,16 @@ fn run_task_diff(
     let mut observe = |id: &str, source, observed| {
         observations.push(task_observe::ObservationSummary::new(id, source, &observed));
     };
-    let report = if MIXED_STATE {
+    render_result(
         tree_queries::diff(
             &machine.home,
             &machine.state_directory,
             &approvals,
             &mut observe,
         )
-        .map(|report| render::candidate_inspection(out, &report, true, output, &observations))
-    } else {
-        queries::task_diff(
-            &machine.home,
-            &machine.state_directory,
-            &approvals,
-            &mut observe,
-        )
-        .map(|report| render::task_inspection(out, &report, true, output, &observations))
-    };
-    render_result(report, err)
+        .map(|report| render::candidate_inspection(out, &report, true, output, &observations)),
+        err,
+    )
 }
 
 fn run_migration(
@@ -669,12 +613,8 @@ fn run_profile(
                 Err(error) => return load_error(err, error),
             };
             render_result(
-                (if MIXED_STATE {
-                    tree_queries::profiles(&context)
-                } else {
-                    queries::profiles(&context)
-                })
-                .map(|report| render::profile_list(out, &report, format).map(|()| 0)),
+                tree_queries::profiles(&context)
+                    .map(|report| render::profile_list(out, &report, format).map(|()| 0)),
                 err,
             )
         }
@@ -687,11 +627,7 @@ fn run_profile(
                 Ok(context) => context,
                 Err(error) => return load_error(err, error),
             };
-            match if MIXED_STATE {
-                tree_queries::profile(&context, &profile_id)
-            } else {
-                queries::profile(&context, &profile_id)
-            } {
+            match tree_queries::profile(&context, &profile_id) {
                 Ok(Some(report)) => render::profile_show(out, &report).map(|()| 0),
                 Ok(None) => input_error(err, format!("unknown profile ID: {profile_id}")),
                 Err(error) => render_result(Err(error), err),
@@ -707,14 +643,9 @@ fn run_resource(
     err: &mut impl Write,
 ) -> io::Result<u8> {
     match command {
-        args::ResourceCommand::KnownList { format } if MIXED_STATE => render_result(
+        args::ResourceCommand::KnownList { format } => render_result(
             tree_queries::known_resources(&machine.state_directory)
                 .map(|report| render::candidate_known_resources(out, &report, format).map(|()| 0)),
-            err,
-        ),
-        args::ResourceCommand::KnownList { format } => render_result(
-            queries::known_resources(&StateRepository::new(machine.state_directory.clone()))
-                .map(|report| render::known_resources(out, &report, format).map(|()| 0)),
             err,
         ),
         args::ResourceCommand::KnownShow { resource_id } => {
@@ -722,15 +653,10 @@ fn run_resource(
                 Ok(resource_id) => resource_id,
                 Err(error) => return input_error(err, error),
             };
-            let report = if MIXED_STATE {
-                tree_queries::known_resources(&machine.state_directory)
-                    .map(|report| (report.existing, report.directory_copies))
-            } else {
-                queries::known_resources(&StateRepository::new(machine.state_directory.clone()))
-                    .map(|report| (report, Vec::new()))
-            };
-            match report {
-                Ok((report, trees)) => {
+            match tree_queries::known_resources(&machine.state_directory) {
+                Ok(report) => {
+                    let trees = report.directory_copies;
+                    let report = report.existing;
                     if let Some((id, task)) = report
                         .tasks
                         .iter()
@@ -763,15 +689,12 @@ fn run_resource(
                 Err(error) => return load_error(err, error),
             };
             let request = DeclarationRequest { context, root };
-            let report = if MIXED_STATE {
+            render_result(
                 tree_queries::desired_resources(&request).map(|report| {
                     render::candidate_desired_resources(out, &report, format).map(|()| 0)
-                })
-            } else {
-                queries::desired_resources(&request)
-                    .map(|report| render::desired_resources(out, &report, format).map(|()| 0))
-            };
-            render_result(report, err)
+                }),
+                err,
+            )
         }
         args::ResourceCommand::DesiredShow {
             config,
@@ -787,14 +710,10 @@ fn run_resource(
                 Err(error) => return load_error(err, error),
             };
             let request = DeclarationRequest { context, root };
-            let report = if MIXED_STATE {
-                tree_queries::desired_resources(&request)
-                    .map(|report| (report.existing, report.directory_copies))
-            } else {
-                queries::desired_resources(&request).map(|report| (report, Vec::new()))
-            };
-            match report {
-                Ok((report, trees)) => {
+            match tree_queries::desired_resources(&request) {
+                Ok(report) => {
+                    let trees = report.directory_copies;
+                    let report = report.existing;
                     let facts = report
                         .orchestration
                         .iter()
@@ -823,14 +742,6 @@ fn run_resource(
                 Err(error) => render_result(Err(error), err),
             }
         }
-    }
-}
-
-fn status_exit_code(report: &queries::StatusReport) -> u8 {
-    match &report.desired {
-        StatusDesired::Unavailable(error) => query_exit_code(error),
-        StatusDesired::Available { .. } if report.has_unavailable_observation => 1,
-        StatusDesired::Available { .. } => 0,
     }
 }
 
@@ -1505,6 +1416,18 @@ mod tests {
             fs::write(root.join("profiles/base.yaml"), current_profile!("\nid: base\nresources:\n  item:\n    type: file\n    properties:\n      kind: file\n      operation: link\n      source:\n        store: files\n        path: source\n      target: ~/absent-parent/target\n")).unwrap();
             Self { root }
         }
+        fn state_paths(&self) -> StatePaths {
+            let MachinePaths {
+                home,
+                state_directory,
+                ..
+            } = self.machine();
+            StatePaths {
+                home,
+                state_directory,
+            }
+        }
+
         fn machine(&self) -> MachinePaths {
             MachinePaths {
                 home: ResolvedPath::new(self.root.join("home")).unwrap(),
@@ -2999,14 +2922,13 @@ resources:
         let _read_only = test_support::forbid_mutation();
         let _no_desired = test_support::forbid_desired_dependencies();
         assert_eq!(
-            run_command(
-                Command::Diff {
-                    output: args::InspectionOutput::default(),
-                    allow_observe: false
-                },
-                &fixture.machine(),
+            run_diff(
+                &fixture.state_paths(),
+                || panic!("diff must not load runtime paths without an approval request"),
+                false,
+                args::InspectionOutput::default(),
                 &mut Vec::new(),
-                &mut Vec::new()
+                &mut Vec::new(),
             )
             .unwrap(),
             0
@@ -3101,11 +3023,19 @@ resources:
             ),
         ] {
             fs::write(fixture.root.join("state/state.json"), state).unwrap();
+            assert_eq!(
+                run_diff(
+                    &fixture.state_paths(),
+                    || panic!("diff must reject invalid state before loading runtime paths"),
+                    false,
+                    args::InspectionOutput::default(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )
+                .unwrap(),
+                exit_code
+            );
             for command in [
-                Command::Diff {
-                    output: args::InspectionOutput::default(),
-                    allow_observe: false,
-                },
                 Command::Plan {
                     config: Some(fixture.root.join("config.yaml").into_os_string()),
                     root: None,

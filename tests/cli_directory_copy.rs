@@ -25,23 +25,10 @@ const STATE: &str = "state/loadout/state.json";
 
 struct Fixture {
     root: PathBuf,
-    binary: PathBuf,
-}
-
-fn cargo_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_loadout"))
-}
-
-fn cutover_binary() -> PathBuf {
-    std::env::var_os("LOADOUT_DIRECTORY_COPY_CUTOVER_BIN").map_or_else(cargo_binary, |path| {
-        let path = PathBuf::from(path);
-        assert!(path.is_absolute(), "candidate binary path must be absolute");
-        path
-    })
 }
 
 impl Fixture {
-    fn new(binary: PathBuf) -> Self {
+    fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "loadout-directory-copy-cli-{}-{}",
@@ -58,7 +45,7 @@ impl Fixture {
                 None => PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path)),
             }
         };
-        let fixture = Self { root, binary };
+        let fixture = Self { root };
         for path in ["home", "cwd", "config", "state", "store/tree/empty"] {
             fs::create_dir_all(fixture.path(path)).unwrap();
         }
@@ -119,7 +106,7 @@ impl Fixture {
     }
 
     fn command(&self, arguments: &[&str], configured: bool) -> Command {
-        let mut command = Command::new(&self.binary);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loadout"));
         command
             .current_dir(self.path("cwd"))
             .env("HOME", self.path("home"))
@@ -220,7 +207,7 @@ fn report(output: Output, code: i32) -> Value {
 
 #[test]
 fn directory_copy_schema_gate_matches_the_public_report_generation() {
-    let fixture = Fixture::new(cargo_binary());
+    let fixture = Fixture::new();
     #[cfg(target_os = "macos")]
     if !fixture.is_nodev() {
         fs::remove_file(fixture.path("store/tree/data")).unwrap();
@@ -249,7 +236,7 @@ fn directory_copy_schema_gate_matches_the_public_report_generation() {
 #[test]
 #[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_preserves_legacy_migration_diagnostics() {
-    let fixture = Fixture::new(cutover_binary());
+    let fixture = Fixture::new();
     for schema in [6, 7] {
         fixture.literal(schema);
         expect(
@@ -278,7 +265,7 @@ fn directory_copy_cutover_preserves_legacy_migration_diagnostics() {
 #[test]
 #[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_accepts_a_composed_and_bound_declaration() {
-    let fixture = Fixture::new(cutover_binary());
+    let fixture = Fixture::new();
     #[cfg(target_os = "macos")]
     if !fixture.is_nodev() {
         fs::remove_file(fixture.path("store/tree/data")).unwrap();
@@ -348,7 +335,7 @@ fn directory_copy_cutover_creates_noops_replaces_and_recreates() {
     use std::fs::{File, FileTimes};
     use std::time::{Duration, SystemTime};
 
-    let fixture = Fixture::new(cutover_binary());
+    let fixture = Fixture::new();
     #[cfg(target_os = "macos")]
     if !fixture.is_nodev() {
         let home = fixture.snapshot("home");
@@ -506,7 +493,7 @@ fn directory_copy_ntfs_creates_distinct_missing_target_names() {
         &["設定", "編集"],
         &["café", "cafè", "cafê"],
     ] {
-        let fixture = Fixture::new(cutover_binary());
+        let fixture = Fixture::new();
         let mut profile = String::from("schema_version: 10\nid: base\nresources:\n");
         for (index, target) in targets.iter().enumerate() {
             profile.push_str(&format!(
@@ -554,7 +541,7 @@ fn directory_copy_ntfs_blocks_missing_case_and_short_name_collisions_before_writ
         ("café", "CAFÉ", "cannot establish disjointness"),
         ("Å", "Å", "cannot establish disjointness"),
     ] {
-        let fixture = Fixture::new(cutover_binary());
+        let fixture = Fixture::new();
         fixture.write(PROFILE, &format!(
             "schema_version: 10\nid: base\nresources:\n  first:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: files, path: tree }}, target: '~/{first}' }}\n  second:\n    type: file\n    properties: {{ kind: directory, operation: copy, source: {{ store: files, path: tree }}, target: '~/{second}' }}\n"
         ));
@@ -571,7 +558,7 @@ fn directory_copy_ntfs_blocks_missing_case_and_short_name_collisions_before_writ
 #[test]
 #[ignore = "requires a supported native filesystem and a disposable fixture"]
 fn directory_copy_capability_rejection_leaves_no_new_tree_or_operation() {
-    let fixture = Fixture::new(cutover_binary());
+    let fixture = Fixture::new();
     let source = fixture.snapshot(SOURCE);
     #[cfg(target_os = "linux")]
     let output = {
@@ -617,7 +604,7 @@ fn directory_copy_capability_rejection_leaves_no_new_tree_or_operation() {
 fn directory_copy_ext4_extra_payload_blocks_apply_before_target_or_state_writes() {
     use rustix::fs::{XattrFlags, setxattr};
 
-    let fixture = Fixture::new(cargo_binary());
+    let fixture = Fixture::new();
     fixture.apply("create_directory_copy base/tree", 1);
     fixture.write("store/tree/data", "changed source\n");
     let source = fixture.path("store/tree/data");
@@ -645,7 +632,7 @@ fn directory_copy_ext4_extra_payload_blocks_apply_before_target_or_state_writes(
 fn directory_copy_ext4_unavailable_observation_blocks_apply_before_target_or_state_writes() {
     use std::os::unix::fs::PermissionsExt;
 
-    let fixture = Fixture::new(cargo_binary());
+    let fixture = Fixture::new();
     fixture.apply("create_directory_copy base/tree", 1);
     fixture.write("store/tree/data", "changed source\n");
     let before = fixture.snapshot("");
@@ -748,7 +735,7 @@ fn directory_copy_cutover_uses_destination_security_inheritance() {
     const SOURCE_PRINCIPAL: &str = "S-1-5-4";
     const DESTINATION_PRINCIPAL: &str = "S-1-5-2";
 
-    let fixture = Fixture::new(cutover_binary());
+    let fixture = Fixture::new();
     for (path, principal) in [(SOURCE, SOURCE_PRINCIPAL), ("home", DESTINATION_PRINCIPAL)] {
         let mut command = Command::new("icacls.exe");
         command
@@ -775,7 +762,7 @@ fn directory_copy_cutover_uses_destination_security_inheritance() {
 #[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_withdraws_and_forgets_without_the_old_store() {
     for missing in [false, true] {
-        let fixture = Fixture::new(cutover_binary());
+        let fixture = Fixture::new();
         #[cfg(target_os = "macos")]
         if !fixture.is_nodev() {
             return;
@@ -817,7 +804,7 @@ fn directory_copy_cutover_withdraws_and_forgets_without_the_old_store() {
 #[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_blocks_stale_actions_when_the_protected_store_is_unprovable() {
     for missing in [false, true] {
-        let fixture = Fixture::new(cutover_binary());
+        let fixture = Fixture::new();
         #[cfg(target_os = "macos")]
         if !fixture.is_nodev() {
             return;
@@ -852,7 +839,7 @@ fn directory_copy_cutover_blocks_stale_actions_when_the_protected_store_is_unpro
 #[test]
 #[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_blocks_unmanaged_and_drifted_trees() {
-    let fixture = Fixture::new(cutover_binary());
+    let fixture = Fixture::new();
     #[cfg(target_os = "macos")]
     if !fixture.is_nodev() {
         return;
@@ -935,7 +922,7 @@ fn directory_copy_cutover_blocks_unmanaged_and_drifted_trees() {
 #[test]
 #[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_preserves_file_copy_apply() {
-    let file = Fixture::new(cutover_binary());
+    let file = Fixture::new();
     file.write(
         PROFILE,
         "schema_version: 10\nid: base\nresources:\n  file:\n    type: file\n    properties: { kind: file, operation: copy, source: { store: files, path: tree/data }, target: ~/target }\n",
@@ -956,7 +943,7 @@ fn directory_copy_cutover_preserves_file_copy_apply() {
 #[test]
 #[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_preserves_task_only_apply() {
-    let task = Fixture::new(cutover_binary());
+    let task = Fixture::new();
     task.write(
         PROFILE,
         "schema_version: 10\nid: base\nresources:\n  job:\n    type: task\n    properties:\n      observe:\n        run: { process: { executable: /bin/sh, arguments: [-c, 'test -f effect'] } }\n        working_directory: ~/\n      apply:\n        run: { process: { executable: /bin/sh, arguments: [-c, 'touch effect'] } }\n        working_directory: ~/\n      persistent: true\n",
@@ -979,7 +966,7 @@ fn directory_copy_cutover_preserves_task_only_apply() {
 #[test]
 #[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_reloads_migrated_and_mixed_task_audits() {
-    let fixture = Fixture::new(cutover_binary());
+    let fixture = Fixture::new();
     let task = |name: &str, dependencies: &str| {
         format!(
             "  {name}:\n    type: task\n{dependencies}    properties:\n      observe:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch {name}-observed; test -f {name}-effect'] }} }}\n        working_directory: ~/\n      apply:\n        run: {{ process: {{ executable: /bin/sh, arguments: [-c, 'touch {name}-effect; exit 3'] }} }}\n        working_directory: ~/\n      persistent: true\n"
@@ -1145,7 +1132,7 @@ fn action_id<'a>(operation: &'a Value, resource: &str) -> &'a str {
 #[test]
 #[ignore = "run in the targeted Directory Copy integration suite"]
 fn directory_copy_cutover_recovers_an_interrupted_withdrawal() {
-    let fixture = Fixture::new(cutover_binary());
+    let fixture = Fixture::new();
     #[cfg(target_os = "macos")]
     if !fixture.is_nodev() {
         return;

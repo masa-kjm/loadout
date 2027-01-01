@@ -27,11 +27,6 @@ cleanup() {
 
 trap cleanup EXIT
 
-if [ -z "${LOADOUT_DIRECTORY_COPY_CUTOVER_BIN:-}" ]; then
-  LOADOUT_DIRECTORY_COPY_CUTOVER_BIN="$(python3 .github/scripts/build-directory-copy-candidate.py "$fixture_root/candidate")"
-fi
-export LOADOUT_DIRECTORY_COPY_CUTOVER_BIN
-
 record_filesystem() {
   local device
   device="$(df -P "$1" | awk 'NR == 2 { print $1 }')"

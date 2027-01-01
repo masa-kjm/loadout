@@ -3,9 +3,9 @@ mod candidate_tests;
 mod inspection;
 mod json;
 
-#[allow(unused_imports)] // Selected by the CLI at cutover.
 pub(super) use inspection::candidate_inspection;
-pub(super) use inspection::{diff, status, task_inspection};
+#[cfg(test)]
+use inspection::{diff, status, task_inspection};
 
 use super::args::OutputFormat;
 use crate::application::queries::{
@@ -348,7 +348,8 @@ pub(super) fn profile_show(out: &mut impl Write, report: &ProfileShowReport) -> 
     Ok(())
 }
 
-pub(super) fn desired_resources(
+#[cfg(test)]
+fn desired_resources(
     out: &mut impl Write,
     report: &DesiredResourcesReport,
     format: OutputFormat,
@@ -382,7 +383,6 @@ impl<'a> DesiredListEntry<'a> {
     }
 }
 
-#[allow(dead_code)] // Selected by the CLI at cutover.
 pub(super) fn candidate_desired_resources(
     out: &mut impl Write,
     report: &CandidateDesiredResourcesReport,
@@ -447,7 +447,6 @@ pub(super) fn desired_resource(
     Ok(())
 }
 
-#[allow(dead_code)] // Selected by the CLI at cutover.
 pub(super) fn desired_directory_copy(
     out: &mut impl Write,
     root_profile: &crate::domain::ids::ProfileId,
@@ -509,7 +508,8 @@ impl<'a> KnownListEntry<'a> {
     }
 }
 
-pub(super) fn known_resources(
+#[cfg(test)]
+fn known_resources(
     out: &mut impl Write,
     report: &KnownResourcesReport,
     format: OutputFormat,
@@ -517,7 +517,6 @@ pub(super) fn known_resources(
     known_resources_with_directory_copies(out, report, &[], format, JsonVersion::CURRENT)
 }
 
-#[allow(dead_code)] // Selected by the CLI at cutover.
 pub(super) fn candidate_known_resources(
     out: &mut impl Write,
     report: &CandidateKnownResourcesReport,

@@ -177,10 +177,6 @@ pub(crate) fn profile(
         .map(|profile| ProfileShowReport { profile }))
 }
 
-fn configuration(context: &ResolverContext) -> Result<EnvironmentConfig, QueryError> {
-    validate_configuration(context, load_environment(context)?)
-}
-
 pub(super) fn validate_configuration(
     context: &ResolverContext,
     environment: EnvironmentConfig,
@@ -192,19 +188,6 @@ pub(super) fn validate_configuration(
         resolver::discovered_roots_for_generation(context, &environment, GENERATION)?;
     }
     Ok(environment)
-}
-
-pub(crate) fn configuration_report(
-    context: &ResolverContext,
-) -> Result<ConfigurationReport, QueryError> {
-    configuration_report_for(context, &configuration(context)?)
-}
-
-pub(crate) fn configuration_value(
-    context: &ResolverContext,
-    field: &str,
-) -> Result<ConfigurationValueReport, QueryError> {
-    configuration_value_for(context, &configuration(context)?, field)
 }
 
 pub(crate) fn desired_resources(

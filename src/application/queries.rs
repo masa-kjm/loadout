@@ -23,6 +23,7 @@ use crate::inspection::file_link::{FileLinkInspector, TargetInspectionError};
 use crate::inspection::task::{self as task_inspection, ObservationReporter, TaskObservation};
 use crate::inspection::task_approval::ApprovalSet;
 use crate::resolver::{self, ResolvedApplyInput, ResolverContext, ResolverError};
+#[cfg(test)]
 use crate::state::operation::OperationRecord;
 use crate::state::repository::{StateRepository, StateRepositoryError};
 use crate::state::task_artifact::verify_task_artifact;
@@ -53,6 +54,7 @@ pub(crate) struct ValidationReport {
     pub(crate) checked_instances: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct DiffReport {
     pub(crate) resources: Vec<StatusResource>,
@@ -96,6 +98,7 @@ pub(crate) struct KnownResourcesReport {
 }
 
 /// A status report that keeps Desired/Known association separate from Actual observation.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct StatusReport {
     pub(crate) active_operation: Option<OperationRecord>,
@@ -140,6 +143,7 @@ pub(crate) struct InspectionKnownTask {
 }
 
 /// The declaration portion of a status report.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum StatusDesired {
     Available {
@@ -318,21 +322,6 @@ fn task_declarations_present(request: &DeclarationRequest) -> bool {
     )
 }
 
-/// Validates state before probing the selected declaration for task support.
-pub(crate) fn status_task_command_required(
-    request: &DeclarationRequest,
-    repository: &StateRepository,
-) -> Result<bool, QueryError> {
-    match TaskStateDocument::load(repository.state_directory()) {
-        Ok(state) if state.contains_task_history() => return Ok(true),
-        Ok(_) => (),
-        Err(_) => {
-            repository.load().map_err(QueryError::State)?;
-        }
-    }
-    Ok(task_declarations_present(request))
-}
-
 pub(crate) fn task_state_present(state_directory: &crate::domain::paths::ResolvedPath) -> bool {
     task_state_for_queries(&StateRepository::new(state_directory.clone())).is_some()
 }
@@ -412,7 +401,7 @@ pub(super) fn task_apply_observe_requests(
 }
 
 /// Plans with task and file observations from one validated state snapshot.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn plan_task_request(
     request: &DeclarationRequest,
     approvals: &ApprovalSet,
@@ -473,45 +462,6 @@ pub(crate) fn plan_task_with_state(
             )
         },
     )
-}
-
-/// Prepares the complete prompt set for a task plan without launching observe or taking a lock.
-#[allow(dead_code)]
-pub(crate) fn prepare_task_plan_request(
-    request: &DeclarationRequest,
-) -> Result<Vec<TaskObserveRequest>, QueryError> {
-    let environment = load_environment(&request.context)?;
-    let resolved =
-        resolver::resolve_with_tasks(&request.context, &environment, request.root.as_deref())
-            .map_err(QueryError::Resolution)?;
-    let state = TaskStateDocument::load(request.context.state_directory())
-        .map_err(QueryError::TaskState)?;
-    if let Some(operation) = state.operation() {
-        return Err(QueryError::TaskOperationActive(operation.id().to_owned()));
-    }
-    let known = state.file_known().map_err(QueryError::TaskState)?;
-    let known_tasks = planner_known_tasks(&state, request.context.state_directory().as_path())
-        .map_err(QueryError::TaskState)?;
-    if !crate::planner::task::validate_task_identities(resolved.desired(), &known, &known_tasks)
-        .is_empty()
-    {
-        return Ok(Vec::new());
-    }
-    let environment_config = request
-        .context
-        .environment_config_path()
-        .as_path()
-        .to_str()
-        .ok_or(QueryError::TaskState(TaskDocumentError::Invalid(
-            "task environment configuration path is not UTF-8",
-        )))?;
-    collect_task_observes(
-        Some(resolved.desired()),
-        &state,
-        environment_config,
-        TaskObserveScope::Plan,
-    )
-    .map_err(QueryError::TaskRequest)
 }
 
 pub(super) fn observe_desired_task(
@@ -667,7 +617,7 @@ pub(super) fn load_environment(context: &ResolverContext) -> Result<EnvironmentC
 /// Reads and structurally validates the selected portable configuration without lifecycle access.
 pub(crate) fn configuration(context: &ResolverContext) -> Result<EnvironmentConfig, QueryError> {
     let configuration = load_environment(context)?;
-    validate_configuration(context, configuration)
+    directory_copy::validate_configuration(context, configuration)
 }
 
 /// Validates a complete candidate document without writing it.
@@ -676,23 +626,7 @@ pub(crate) fn configuration_candidate(
     yaml: &str,
 ) -> Result<EnvironmentConfig, QueryError> {
     let configuration = EnvironmentConfig::parse(yaml).map_err(QueryError::Configuration)?;
-    validate_configuration(context, configuration)
-}
-
-fn validate_configuration(
-    context: &ResolverContext,
-    configuration: EnvironmentConfig,
-) -> Result<EnvironmentConfig, QueryError> {
-    if crate::schema_generation::CURRENT_MANAGED_GENERATION >= 8 {
-        return directory_copy::validate_configuration(context, configuration);
-    }
-    if let Some(default_profile) = configuration.default_profile() {
-        resolver::resolve_with_tasks(context, &configuration, Some(default_profile))
-            .map_err(QueryError::Resolution)?;
-    } else {
-        resolver::discovered_roots(context, &configuration).map_err(QueryError::Resolution)?;
-    }
-    Ok(configuration)
+    directory_copy::validate_configuration(context, configuration)
 }
 
 pub(crate) fn configuration_report(
@@ -778,6 +712,7 @@ fn resolve_desired(request: &DeclarationRequest) -> Result<ResolvedDesired, Quer
 }
 
 /// Discovers strictly parsed profile declarations without lifecycle or state access.
+#[cfg(test)]
 pub(crate) fn profiles(context: &ResolverContext) -> Result<ProfileListReport, QueryError> {
     let environment = load_environment(context)?;
     Ok(ProfileListReport {
@@ -786,18 +721,8 @@ pub(crate) fn profiles(context: &ResolverContext) -> Result<ProfileListReport, Q
     })
 }
 
-/// Finds one strictly parsed profile declaration by its validated identity.
-pub(crate) fn profile(
-    context: &ResolverContext,
-    profile_id: &ProfileId,
-) -> Result<Option<ProfileShowReport>, QueryError> {
-    Ok(profiles(context)?
-        .profiles
-        .into_iter()
-        .find_map(|profile| (profile.id() == profile_id).then_some(ProfileShowReport { profile })))
-}
-
 /// Resolves Desired resources without state or managed-target observation.
+#[cfg(test)]
 pub(crate) fn desired_resources(
     request: &DeclarationRequest,
 ) -> Result<DesiredResourcesReport, QueryError> {
@@ -813,6 +738,7 @@ pub(crate) fn desired_resources(
 }
 
 /// Reads validated Known resources without declaration or target access.
+#[cfg(test)]
 pub(crate) fn known_resources(
     repository: &StateRepository,
 ) -> Result<KnownResourcesReport, QueryError> {
@@ -838,6 +764,7 @@ pub(crate) fn known_resources(
 }
 
 /// Reports Desired, Known, and Actual facts without planning, recovery, or mutation.
+#[cfg(test)]
 pub(crate) fn status(
     request: &DeclarationRequest,
     repository: &StateRepository,
@@ -846,7 +773,7 @@ pub(crate) fn status(
 }
 
 /// Reports task and file observations without planning, locking, or recovery.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn task_status(
     request: &DeclarationRequest,
     approvals: &ApprovalSet,
@@ -912,81 +839,6 @@ pub(crate) fn task_status(
     })
 }
 
-/// Lists task status permissions only after the normal state reader accepts the snapshot.
-#[allow(dead_code)]
-pub(crate) fn prepare_task_status_request(
-    request: &DeclarationRequest,
-) -> Result<Vec<TaskObserveRequest>, QueryError> {
-    let state = TaskStateDocument::load(request.context.state_directory())
-        .map_err(QueryError::TaskState)?;
-    let Ok(environment) = load_environment(&request.context) else {
-        return Ok(Vec::new());
-    };
-    let Ok(resolved) =
-        resolver::resolve_with_tasks(&request.context, &environment, request.root.as_deref())
-    else {
-        return Ok(Vec::new());
-    };
-    let environment_config = request
-        .context
-        .environment_config_path()
-        .as_path()
-        .to_str()
-        .ok_or(QueryError::TaskState(TaskDocumentError::Invalid(
-            "task environment configuration path is not UTF-8",
-        )))?;
-    required_task_observes(Some(resolved.desired()), &state, environment_config)
-        .map_err(QueryError::TaskRequest)
-}
-
-/// Reads only state and home; no portable configuration is needed for task diff.
-#[allow(dead_code)]
-pub(crate) fn task_diff(
-    home: &crate::domain::paths::ResolvedPath,
-    state_directory: &crate::domain::paths::ResolvedPath,
-    approvals: &ApprovalSet,
-    report_observation: &mut ObservationReporter<'_>,
-) -> Result<TaskInspectionReport, QueryError> {
-    let state = TaskStateDocument::load(state_directory).map_err(QueryError::TaskState)?;
-    let known = state.file_known().map_err(QueryError::TaskState)?;
-    let (file_resources, inspection_initialization_error) =
-        file_status_resources(None, &known, || FileLinkInspector::new(home.as_path()));
-    let task_resources = task_status_resources(
-        None,
-        &state,
-        &known,
-        None,
-        "",
-        state_directory.as_path(),
-        approvals,
-        report_observation,
-    );
-    let unavailable = file_resources.iter().any(StatusResource::is_unavailable)
-        || task_resources.iter().any(|resource| {
-            resource.known_actual.is_some_and(|actual| {
-                !matches!(actual, TaskActual::Satisfied | TaskActual::Unsatisfied)
-            })
-        });
-    Ok(TaskInspectionReport {
-        root_profile: None,
-        desired_error: None,
-        file_resources,
-        task_resources,
-        active_operation: state.operation().cloned(),
-        has_unavailable_observation: unavailable,
-        inspection_initialization_error,
-    })
-}
-
-/// Diff approval discovery has no portable declaration dependency.
-#[allow(dead_code)]
-pub(crate) fn prepare_task_diff_request(
-    state_directory: &crate::domain::paths::ResolvedPath,
-) -> Result<Vec<TaskObserveRequest>, QueryError> {
-    let state = TaskStateDocument::load(state_directory).map_err(QueryError::TaskState)?;
-    required_task_observes(None, &state, "").map_err(QueryError::TaskRequest)
-}
-
 fn unavailable_task_report(
     active_operation: Option<TaskOperationDocument>,
     error: QueryError,
@@ -1002,6 +854,7 @@ fn unavailable_task_report(
     }
 }
 
+#[cfg(test)]
 fn file_status_resources(
     desired: Option<&ResolvedDesired>,
     known: &KnownState,
@@ -1209,6 +1062,7 @@ fn task_status_resources(
         .collect()
 }
 
+#[cfg(test)]
 fn status_with_inspector(
     request: &DeclarationRequest,
     repository: &StateRepository,
@@ -1245,6 +1099,7 @@ fn status_with_inspector(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn validate(request: &ValidationRequest) -> Result<ValidationReport, QueryError> {
     let environment = load_environment(&request.context)?;
     let roots = match &request.selection {
@@ -1276,7 +1131,7 @@ pub(crate) fn validate(request: &ValidationRequest) -> Result<ValidationReport, 
 }
 
 /// Validates task declarations and source proofs without state or target access.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn validate_with_tasks(
     request: &ValidationRequest,
 ) -> Result<ValidationReport, QueryError> {
@@ -1310,6 +1165,7 @@ pub(crate) fn validate_with_tasks(
 }
 
 /// Has no declaration or source dependency and never reconciles operations.
+#[cfg(test)]
 pub(crate) fn diff(
     home: &crate::domain::paths::ResolvedPath,
     repository: &StateRepository,

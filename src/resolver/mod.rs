@@ -311,6 +311,7 @@ impl DeclaredFileLink {
 }
 
 /// Discovers and strictly parses profile declarations without resolving includes, stores, sources, or targets.
+#[cfg(test)]
 pub(crate) fn declared_profiles(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
@@ -771,6 +772,7 @@ pub(crate) fn resolve(
     resolve_desired_input(context, environment, selected_root_profile, false)
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_for_inspection(
     context: &ResolverContext,
     environment: &EnvironmentConfig,
